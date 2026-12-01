@@ -8,6 +8,14 @@ edition.workspace = true
 rust-version = "1.95"
 license.workspace = true
 
+[features]
+default = []
+# The wizard's voice step on an NVIDIA GPU (building needs the CUDA
+# toolkit's nvcc) or an Apple GPU; without either voices run on the CPU
+# (docs/design/voice.md, GPU). Native builds only.
+cuda = ["vts-voice/cuda"]
+metal = ["vts-voice/metal"]
+
 [dependencies]
 anyhow = "1.0.105"
 # The default features: the wgpu renderer (WebGPU and WebGL2 on the web),
@@ -25,11 +33,16 @@ getrandom = "0.4.3"
 # Pictures for the wizard come as PNG, JPEG or WebP.
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp"] }
 rfd = "0.18.0"
+# Playing the voice's clips on the system's audio output (cpal underneath:
+# ALSA on Linux, CoreAudio, WASAPI); no decoders, the clips are samples.
+rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 vts-layers.workspace = true
+vts-persona.workspace = true
 vts-project.workspace = true
 vts-rig.workspace = true
+vts-voice.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Browsers give randomness through `crypto.getRandomValues`; eframe already

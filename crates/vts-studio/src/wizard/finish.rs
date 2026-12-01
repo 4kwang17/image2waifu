@@ -26,7 +26,6 @@ impl Open {
                 common::chip(ui, status);
                 match &project.record(stage).output {
                     Some(output) => ui.weak(format_time(output.at)),
-                    None if matches!(stage, Stage::Persona | Stage::Voice) => ui.weak("coming next"),
                     None => ui.weak("—"),
                 };
                 ui.end_row();
@@ -52,7 +51,14 @@ impl Open {
         ui.add_space(8.0);
         egui::CollapsingHeader::new("Files").show(ui, |ui| {
             let layout = self.dir.layout();
-            for path in [layout.project_file(), layout.layers_dir(), layout.model(), layout.persona(), layout.voice()] {
+            for path in [
+                layout.project_file(),
+                layout.layers_dir(),
+                layout.model(),
+                layout.persona(),
+                layout.voice(),
+                layout.voice_clip(),
+            ] {
                 let present = path.exists();
                 let text = path.display().to_string();
                 if present {

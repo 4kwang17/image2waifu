@@ -12,6 +12,7 @@ use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use image::{Rgba, RgbaImage};
 use vts_layers::{LayerSet, Role, Side};
 use vts_project::{ProjectDir, Stage, Status};
+use vts_voice::Checkpoint;
 
 use super::config::Config;
 use super::{Step, Wizard};
@@ -164,9 +165,10 @@ fn each_step_records_its_result_and_an_approval_moves_on() {
     wizard.open(&root).unwrap();
     let mut harness = harness(wizard);
     assert_eq!(step(&mut harness), Step::Picture);
-    // A folder is not a picture.
+    // A folder is not a picture (its job is let finish, so a slow machine
+    // cannot have it report after the picture below).
     drop_path(&mut harness, &layers);
-    harness.run_steps(2);
+    settle(&mut harness);
     assert!(error(&mut harness).is_some() || status(&mut harness, Stage::Picture) == Status::Pending);
     drop_path(&mut harness, &picture);
     settle(&mut harness);
@@ -266,7 +268,7 @@ fn the_rig_step_rigs_real_layers_and_hands_the_model_to_the_viewer() {
     harness.run_steps(2);
     assert_eq!(status(&mut harness, Stage::Rig), Status::Approved);
     assert_eq!(step(&mut harness), Step::Persona, "on to the next step not approved");
-    harness.get_by_label_contains("vts-persona is being built");
+    harness.get_by_label("Draft the card");
 
     harness.get_by_label("Finish").click();
     harness.run_steps(3);
@@ -322,6 +324,275 @@ fn the_layer_split_command_runs_and_its_output_is_mapped() {
     harness.run_steps(3);
     if let Ok(image) = harness.render() {
         image.save(workspace().join("out/app/kittest-wizard-split.png")).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A minimal OpenAI-compatible server on a local port: answers
+/// `GET /models` with one model and each `POST /chat/completions` with the
+/// next of `replies` (as the message's content), keeping connections open.
+/// Returns its base URL and the request bodies it saw.
+fn mock_llm(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let replies = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(replies)));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let (log, replies) = (log.clone(), replies.clone());
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                loop {
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut length = 0usize;
+                    loop {
+                        let mut header = String::new();
+                        reader.read_line(&mut header).unwrap();
+                        if header.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = header.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let answer = if request_line.starts_with("GET") {
+                        serde_json::json!({"object": "list", "data": [{"id": "mock-vl", "object": "model"}]})
+                    } else {
+                        log.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
+                        let content = replies.lock().unwrap().pop_front().unwrap_or_default();
+                        serde_json::json!({"choices": [{"message": {"role": "assistant", "content": content},
+                            "finish_reason": "stop"}]})
+                    }
+                    .to_string();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        answer.len()
+                    );
+                    if writer.write_all(head.as_bytes()).and_then(|()| writer.write_all(answer.as_bytes())).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
+/// The sample card as a model writes it (without the fields the caller sets).
+fn card_reply() -> serde_json::Value {
+    let mut body: serde_json::Value =
+        serde_json::from_str(include_str!("../../../vts-persona/tests/data/card_ko.json")).unwrap();
+    for header in ["format", "version", "default_language"] {
+        body.as_object_mut().unwrap().remove(header);
+    }
+    body
+}
+
+/// A project whose picture is approved, opened at `step`.
+fn persona_project(dir: &Path, step: Step) -> (PathBuf, Wizard) {
+    let root = dir.join("lumi");
+    let mut project = ProjectDir::create(&root, "루미").unwrap();
+    let picture = dir.join("lumi.png");
+    RgbaImage::from_pixel(64, 48, Rgba([200, 210, 230, 255])).save(&picture).unwrap();
+    project.set_picture(&picture).unwrap();
+    project.approve(Stage::Picture).unwrap();
+    let mut wizard = wizard(dir);
+    wizard.open(&root).unwrap();
+    wizard.go(step);
+    (root, wizard)
+}
+
+/// The persona step against a mock LLM server: the models listed, a card
+/// drafted from the picture, edited by hand and saved, one field rewritten,
+/// the settings saved without the key, the approval moving on to the voice;
+/// and a draft that still breaks rules opened in the editor, unsaved.
+#[test]
+fn the_persona_step_drafts_edits_rewrites_and_approves_the_card() {
+    let dir = scratch("persona");
+    let new_pitch = serde_json::json!({"value": "a little lower, calm"}).to_string();
+    let (url, seen) = mock_llm(vec![card_reply().to_string(), new_pitch]);
+    let (root, mut wizard) = persona_project(&dir, Step::Persona);
+    let open = wizard.project.as_mut().unwrap();
+    open.drafts.llm.base_url = url;
+    open.drafts.llm.model = String::new();
+    open.drafts.api_key = "sk-test-only".into();
+    let mut harness = harness(wizard);
+    settle(&mut harness);
+    assert_eq!(step(&mut harness), Step::Persona);
+
+    harness.get_by_label("List models").click();
+    settle(&mut harness);
+    assert_eq!(error(&mut harness), None);
+    let open = the_wizard(&mut harness).project.as_ref().unwrap();
+    assert_eq!(open.persona.models, ["mock-vl"]);
+    assert_eq!(open.drafts.llm.model, "mock-vl", "the first model is picked when none was set");
+    harness.get_by_label("Save settings").click();
+    harness.run_steps(2);
+    let saved = std::fs::read_to_string(dir.join("wizard.json")).unwrap();
+    assert!(saved.contains("mock-vl") && !saved.contains("sk-test-only"), "the key is never saved: {saved}");
+    assert!(!std::fs::read_to_string(root.join("project.json")).unwrap().contains("sk-test-only"));
+
+    the_wizard(&mut harness).project.as_mut().unwrap().drafts.persona.vibe = "calm and kind".into();
+    harness.get_by_label("Draft the card").click();
+    settle(&mut harness);
+    assert_eq!(error(&mut harness), None);
+    assert_eq!(status(&mut harness, Stage::Persona), Status::Ready);
+    let request = seen.lock().unwrap()[0].clone();
+    assert!(request.contains("image_url") && request.contains("calm and kind"), "the picture and the vibe went");
+    let card = vts_persona::Card::load(&root.join("persona.json")).unwrap();
+    assert_eq!(card.name.ko, "루미");
+    let description = std::fs::read_to_string(root.join("voice-description.txt")).unwrap();
+    assert_eq!(description, card.voice.instruction());
+    let open = the_wizard(&mut harness).project.as_ref().unwrap();
+    let editor = open.persona.editor.as_ref().expect("the card is in the editor");
+    assert!(editor.issues.is_empty() && !editor.dirty());
+
+    // Edited by hand: a broken edit cannot be saved, a good one can.
+    let editor = the_wizard(&mut harness).project.as_mut().unwrap().persona.editor.as_mut().unwrap();
+    editor.value["speech_ko"]["examples"] = serde_json::json!(["하나뿐"]);
+    editor.issues = super::work::card_issues(&editor.value);
+    harness.run_steps(2);
+    assert!(harness.get_by_label("Save edits").accesskit_node().is_disabled(), "it breaks a rule");
+    let editor = the_wizard(&mut harness).project.as_mut().unwrap().persona.editor.as_mut().unwrap();
+    editor.value["speech_ko"]["examples"] = serde_json::to_value(&card.speech_ko.examples).unwrap();
+    editor.value["concept"] = "밤마다 등불을 드는 은발의 등불지기 버튜버".into();
+    editor.issues = super::work::card_issues(&editor.value);
+    harness.run_steps(2);
+    harness.get_by_label("Save edits").click();
+    harness.run_steps(2);
+    assert_eq!(error(&mut harness), None);
+    let edited = vts_persona::Card::load(&root.join("persona.json")).unwrap();
+    assert_eq!(edited.concept, "밤마다 등불을 드는 은발의 등불지기 버튜버");
+    let history = &ProjectDir::open(&root).unwrap().project().record(Stage::Persona).history.clone();
+    assert_eq!(history.last().unwrap().note, "edited in the wizard");
+
+    // One field rewritten from feedback; the rest stays.
+    let open = the_wizard(&mut harness).project.as_mut().unwrap();
+    open.drafts.persona.rewrite_path = "voice.pitch".into();
+    open.drafts.persona.rewrite_feedback = "lower, please".into();
+    harness.get_by_label("Rewrite").click();
+    settle(&mut harness);
+    assert_eq!(error(&mut harness), None);
+    let rewritten = vts_persona::Card::load(&root.join("persona.json")).unwrap();
+    assert_eq!(rewritten.voice.pitch, "a little lower, calm");
+    assert_eq!(rewritten.concept, edited.concept);
+    assert!(std::fs::read_to_string(root.join("voice-description.txt")).unwrap().contains("a little lower, calm"));
+
+    harness.get_by_label("Approve").click();
+    harness.run_steps(2);
+    assert_eq!(status(&mut harness, Stage::Persona), Status::Approved);
+    assert_eq!(step(&mut harness), Step::Layers, "on to the first step not approved");
+    harness.get_by_label("Voice").click();
+    harness.run_steps(2);
+    harness.get_by_label("Design the voice");
+    let open = the_wizard(&mut harness).project.as_ref().unwrap();
+    assert_eq!(open.drafts.voice.sample, rewritten.speech_ko.examples[0], "the sample is the card's first line");
+    assert_eq!(open.drafts.voice.say, rewritten.speech_ja.examples[0], "and the try is in the other language");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_draft_that_breaks_rules_opens_unsaved_in_the_editor() {
+    let dir = scratch("persona-unfinished");
+    let mut broken = card_reply();
+    broken["speech_ja"]["examples"] = serde_json::json!(["おはよう！"]);
+    let repair = serde_json::json!({"speech_ja": broken["speech_ja"]}).to_string();
+    let (url, _) = mock_llm(vec![broken.to_string(), repair.clone(), repair]);
+    let (root, mut wizard) = persona_project(&dir, Step::Persona);
+    let open = wizard.project.as_mut().unwrap();
+    open.drafts.llm.base_url = url;
+    open.drafts.llm.model = "mock-vl".into();
+    let mut harness = harness(wizard);
+    settle(&mut harness);
+    harness.get_by_label("Draft the card").click();
+    settle(&mut harness);
+    assert_eq!(status(&mut harness, Stage::Persona), Status::Pending, "nothing was written");
+    assert!(!root.join("persona.json").exists());
+    let message = the_wizard(&mut harness).message.clone().unwrap();
+    assert!(message.text.contains("still breaks"), "{}", message.text);
+    let editor = the_wizard(&mut harness).project.as_ref().unwrap().persona.editor.clone().unwrap();
+    assert!(editor.fingerprint.is_none() && editor.dirty());
+    assert!(editor.issues.iter().any(|i| i.starts_with("speech_ja.examples")), "{:?}", editor.issues);
+    assert!(harness.get_by_label("Save the card").accesskit_node().is_disabled());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With the Qwen3-TTS 0.6B Base checkpoint and a designed voice present
+/// (`workspace/out/integrate/voice/luna.voice.json`, from `vts voice
+/// design`): the voice step shows the voice's clip and says a Japanese line
+/// in it with the Base model. With `VTS_TEST_VOICE_DESIGN=1` it also
+/// designs a voice with the 1.7B VoiceDesign model (a minute or two).
+#[test]
+fn the_voice_step_plays_the_voice_and_reuses_it() {
+    let voices = workspace().join("out/integrate/voice");
+    let profile = voices.join("luna.voice.json");
+    if !profile.is_file() || Checkpoint::Base0_6B.locate().is_err() {
+        return eprintln!("skipped: no designed voice in {} or no 0.6B Base checkpoint", voices.display());
+    }
+    let dir = big_scratch("voice");
+    let (root, _) = persona_project(&dir, Step::Voice);
+    let mut project = ProjectDir::open(&root).unwrap();
+    let card = vts_persona::Card::from_json(include_str!("../../../vts-persona/tests/data/card_ko.json")).unwrap();
+    let output = super::work::persona_output(&card).unwrap();
+    project.set_persona(&output, "test").unwrap();
+    project.approve(Stage::Persona).unwrap();
+    let mut voice = vts_voice::VoiceProfile::load(&profile).unwrap();
+    let clip = std::fs::read(voices.join(&voice.reference.as_ref().unwrap().audio)).unwrap();
+    voice.reference.as_mut().unwrap().audio = vts_project::VOICE_CLIP.into();
+    let output = vts_project::VoiceOutput { profile: voice.to_json().into_bytes(), clip: Some(clip) };
+    project.set_voice(&output, "from the CLI").unwrap();
+
+    let mut wizard = wizard(&dir);
+    wizard.open(&root).unwrap();
+    wizard.go(Step::Voice);
+    let mut harness = harness(wizard);
+    settle(&mut harness);
+    assert_eq!(error(&mut harness), None);
+    let open = the_wizard(&mut harness).project.as_ref().unwrap();
+    let data = open.voice.data.as_ref().expect("the voice is shown");
+    assert!(data.clip.as_ref().is_some_and(|c| c.duration().as_secs_f32() > 1.0));
+    assert!(data.prepared.iter().any(|m| m.contains("0.6B")));
+    harness.get_by_label("▶ Play");
+
+    let open = the_wizard(&mut harness).project.as_mut().unwrap();
+    open.drafts.voice.say = "こんばんは。".into();
+    open.drafts.voice.say_language = super::voice::SayLanguage::Japanese;
+    harness.get_by_label("Say it").click();
+    settle(&mut harness);
+    let message = the_wizard(&mut harness).message.clone();
+    assert!(message.as_ref().is_none_or(|m| !m.error || m.text.contains("audio output")), "{message:?}");
+    let open = the_wizard(&mut harness).project.as_ref().unwrap();
+    assert_eq!(open.voice.takes.len(), 1);
+    assert!(open.voice.takes[0].clip.duration().as_secs_f32() > 0.3, "it said something");
+    assert_eq!(open.project().status(Stage::Voice), Status::Ready, "saying does not change the voice");
+
+    if std::env::var_os("VTS_TEST_VOICE_DESIGN").is_some() && Checkpoint::VoiceDesign1_7B.locate().is_ok() {
+        let open = the_wizard(&mut harness).project.as_mut().unwrap();
+        open.drafts.voice.sample = "안녕하세요, 루미예요.".into();
+        open.drafts.voice.seed = 3;
+        harness.get_by_label("Design again").click();
+        settle(&mut harness);
+        assert_eq!(error(&mut harness), None);
+        let open = the_wizard(&mut harness).project.as_ref().unwrap();
+        assert_eq!(open.project().status(Stage::Voice), Status::Ready);
+        assert_eq!(open.voice.data.as_ref().unwrap().text, "안녕하세요, 루미예요.");
+        let saved = vts_voice::VoiceProfile::load(root.join("voice.json")).unwrap();
+        assert!(saved.reference.unwrap().frames.len() > 5, "prepared for reuse");
+        harness.run_steps(3);
+        if let Ok(image) = harness.render() {
+            image.save(workspace().join("out/app/kittest-wizard-voice.png")).unwrap();
+        }
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

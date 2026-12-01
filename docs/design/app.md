@@ -3,9 +3,10 @@
 Status: v1. `vts-project` implements character projects (section 2);
 `vts-studio` implements the creation wizard on the desktop (section 3) next
 to the viewer and the desktop companion (`docs/design/rig.md` section 5), and
-runs as the player in the browser (section 4). The persona and voice steps
-show their status and boundary; vts-persona and vts-voice are wired in by
-the integration step.
+runs as the player in the browser (section 4). Every step of the wizard
+runs: the persona step drafts and edits the card with vts-persona, the voice
+step designs and plays the voice with vts-voice. `vts project` drives the
+same stages from the command line (2.6).
 
 ## 1. Overview
 
@@ -215,9 +216,46 @@ wizard carries out after drawing.
   poses the model lacks parameters for left out; idle off), or holds one,
   or runs idle motion. The report (`model.rig.json`): warnings and folds
   first, then what was left out and the measurements.
-- **Persona, Voice**: marked "coming next" with the stage's status, what
-  it reads and writes (2.5), the voice description when there is one, and
-  approve, feedback and history for a result found in the folder.
+- **Persona**: the LLM server (3.4), then *Draft*: the name, a vibe in the
+  user's words and the usual language (Korean or Japanese) as hints; the
+  picture and the feedback left since the last draft go with them
+  (`vts_persona::draft`, on a job). The card appears in the editor
+  (`wizard::card`) beside the picture: every field laid out by the card's
+  own schema (`card_schema`): one-line and multi-line text, choices
+  (반말 / 존댓말, です・ます / タメ口, the default expression), lists with
+  their counts and add/remove, the usual language; the rules the card
+  breaks show under their fields and as a count per section, and "Save
+  edits" is enabled only for a card that follows them (the save is a new
+  result, "edited in the wizard"). *Rewrite one part*: a section or field
+  (each field's ✎ picks it) and what should change; `vts_persona::refine`
+  rewrites only that part on a job (the picture goes along for the
+  appearance). A draft that still breaks rules after the repairs is not
+  written: it opens in the editor as an unsaved draft to finish by hand.
+- **Voice**: the persona's voice description (read-only, with a link to
+  the persona), the sample sentence (by default the card's first example
+  line in its language), the language, a seed ("another" steps it) and the
+  Base model the voice will be spoken by (0.6B or 1.7B). *Design* runs on a
+  job: Qwen3-TTS 1.7B VoiceDesign speaks the sample (the progress line
+  counts the seconds of audio; Stop ends generation), the designer is
+  dropped, and the Base model prepares the voice (speaker embedding and
+  the clip's codec frames); `voice.json` and `voice.wav` are written. The
+  middle shows the clip as a waveform with Play / Stop and a playhead, its
+  transcript, seed and the models it is ready for, and *Say something in
+  this voice*: a line (by default the card's first example in the other
+  language) said by the Base model in the stored voice, streamed in 0.32 s
+  pieces for the progress line and played when done; each take is listed
+  with its own player. Saying never changes the voice: a model it was not
+  prepared for prepares it in memory only. Feedback on the voice is added
+  to the description for the next design (in English, for the model).
+  The Base model stays loaded between takes (`work::VoiceCache`, one model
+  at a time; designing drops it first, so the 1.7B designer and a Base
+  model never share memory). Checkpoints missing from the Hugging Face
+  cache are named with the `hf download` command that fetches them.
+  *Runs on* chooses the device: auto (named after the GPU it finds, in a
+  build with `--features cuda`), the CPU or the GPU; the choice is kept in
+  the user's settings (`voice_device` in `wizard.json`), a changed choice
+  reloads the Base model there, and each job's progress line says where it
+  runs (`docs/design/voice.md`, GPU).
 - **Finish**: every stage's status and time, "Save project" (it is also
   saved after every change), and the model opened in the viewer or in
   companion mode; the puppet in idle motion beside it.
@@ -250,7 +288,27 @@ With See-through checked out in `~/see-through` and its environment in
 cd ~/see-through && .venv/bin/python inference/scripts/inference_psd_quantized.py --srcp {picture} --save_dir {out}
 ```
 
-### 3.4 Command line and screenshots
+### 3.4 The LLM server, keys and audio
+
+The persona step's server (address, model, the environment variable that
+holds the API key) is kept in the user's settings (`wizard.json`, 3.3),
+never in the project. Presets fill the address and key variable of
+Ollama, LM Studio, llama.cpp, vLLM, OpenRouter, OpenAI and Gemini; "List
+models" asks the server (`GET /models`) and picks the first model if none
+is set. A key typed into the step is kept in memory for the session only
+(it prints as `***` and is never written); without one, the named
+variable's key is used. Requests use vts-persona's `UreqTransport` with a
+20-minute request and 5-minute stream timeout (a local model reading a
+picture on a CPU is slow).
+
+Clips play through rodio on cpal (ALSA, which PipeWire and PulseAudio
+serve on Linux; CoreAudio; WASAPI). The output opens on the first play,
+so the wizard starts on machines without sound; a missing device is a
+message, not a crash. Checked on the development laptop: the test tone ran
+as a "PipeWire ALSA" stream on the default sink (`wpctl status`). The
+test suite plays nothing unless `VTS_TEST_AUDIO=1`.
+
+### 3.5 Command line and screenshots
 
 `vts-studio --wizard` starts on the start screen; `--project DIR [--step
 picture|layers|rig|persona|voice|finish]` opens a project at a step
@@ -258,7 +316,7 @@ picture|layers|rig|persona|voice|finish]` opens a project at a step
 while the wizard has a job running (loading the step's result) do not
 count, so the capture shows the result rather than a spinner.
 
-### 3.5 Tests
+### 3.6 Tests
 
 Jobs (progress, a panic as an error, stop), the command (quoting, the
 environment, the working folder, progress lines, failure, stop), settings,
@@ -270,7 +328,17 @@ moving on, a hidden layer, feedback saved, a new picture making the layers
 stale; with the real layer set present, rigging on a job, the puppet drawn,
 the approval and the hand-over to the viewer; with See-through's real
 output present, the layer split command (a stand-in that copies it) run
-from the layers step and mapped. Real-sized test data goes under
+from the layers step and mapped. The persona step against a mock
+OpenAI-compatible server on a local port: the models listed and the
+settings saved without the key, a draft from the picture and the vibe,
+a broken edit refused and a good one saved, one field rewritten with the
+rest kept, the approval, and the voice step's sentences filled from the
+card; a draft still breaking rules after the repairs opened unsaved. With
+a designed voice and the 0.6B Base checkpoint present, the voice step
+loads the clip and says a Japanese line in the voice; with
+`VTS_TEST_VOICE_DESIGN=1` it also designs a voice with the 1.7B model
+(about 20 s for a 2.7 s sample on the laptop, 5.5 GB peak for the test
+process). Real-sized test data goes under
 `workspace/out/app/`, not the small `/tmp`.
 
 ## 4. The web build (the player)
@@ -348,9 +416,12 @@ Chrome 158, driven over the DevTools protocol from a scratch script:
 
 ## 5. Deferred
 
-- vts-persona and vts-voice in the wizard (the integration step): drafting
-  and editing the card, designing and auditioning voices, both through the
-  boundaries of 2.5; `vts project` commands in the CLI.
+- Talking to the character: the chat runtime (vts-persona's `chat`) with
+  the voice streamed as it is generated and lip-sync driving the puppet,
+  in the viewer and companion mode.
+- Playing a take while it is generated (the pieces already arrive every
+  0.32 s); designing several candidate voices side by side.
+- Downloading missing checkpoints from the wizard.
 - The layer split on candle, replacing the command of 3.3; then the
   picture → layers step runs in the app, with progress.
 - Layer editing in the wizard (repaint a layer, move a role), beyond

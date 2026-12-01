@@ -233,15 +233,3 @@ pub fn notes(ui: &mut egui::Ui, title: &str, lines: &[String], open: bool, colou
         }
     });
 }
-
-/// "Reads … / writes …": a stage's boundary, for the steps still to come.
-pub fn boundary(ui: &mut egui::Ui, reads: &[&str], writes: &[&str]) {
-    egui::Grid::new("boundary").num_columns(2).show(ui, |ui| {
-        ui.weak("Reads");
-        ui.label(reads.join("\n"));
-        ui.end_row();
-        ui.weak("Writes");
-        ui.label(writes.join("\n"));
-        ui.end_row();
-    });
-}
