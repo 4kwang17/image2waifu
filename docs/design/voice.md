@@ -84,9 +84,16 @@ candle runs a grouped convolution one group at a time.
 
 Weights load from `model.safetensors` by reading its header and then only
 the `decoder.*` tensors (450 MB), with plain file reads (memory-mapping
-would need `unsafe`). The config is read from `config.json` with the Python
-defaults for missing fields; only `silu` MLPs and even head widths are
-accepted.
+would need `unsafe`). Without a filesystem (the browser),
+`CodecDecoder::from_var_builder` takes any candle `VarBuilder`, e.g.
+`VarBuilder::from_buffered_safetensors(bytes, ..).pp("decoder")`. The config
+is read from `config.json` with the Python defaults for missing fields; only
+`silu` MLPs and even head widths are accepted.
+
+Besides the parity tests below, a unit test runs a tiny decoder with
+pseudo-random weights (any name, any shape) to check, without the
+checkpoint, that pass size and streaming do not change the samples and that
+the restarts cut exactly where the reference's do.
 
 ### Codes and audio I/O
 

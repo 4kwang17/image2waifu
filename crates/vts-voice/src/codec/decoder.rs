@@ -376,3 +376,124 @@ pub fn find_speech_tokenizer() -> Option<PathBuf> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use candle_core::Shape;
+    use candle_nn::var_builder::SimpleBackend;
+
+    use super::*;
+    use crate::codec::config::DecoderConfig;
+
+    /// Deterministic pseudo-random weights for any name and shape, so the
+    /// whole decoder can be exercised without the checkpoint.
+    struct RandomWeights;
+
+    impl SimpleBackend for RandomWeights {
+        fn get(
+            &self,
+            s: Shape,
+            name: &str,
+            _: candle_nn::Init,
+            dtype: DType,
+            dev: &Device,
+        ) -> candle_core::Result<Tensor> {
+            if name.ends_with("cluster_usage") {
+                return Tensor::ones(s, dtype, dev);
+            }
+            let mut h = name.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+            let v: Vec<f32> = (0..s.elem_count())
+                .map(|_| {
+                    h ^= h << 13;
+                    h ^= h >> 7;
+                    h ^= h << 17;
+                    ((h >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.6
+                })
+                .collect();
+            Tensor::from_vec(v, s, dev)?.to_dtype(dtype)
+        }
+
+        fn get_unchecked(&self, name: &str, _: DType, _: &Device) -> candle_core::Result<Tensor> {
+            candle_core::bail!("no shape for {name}")
+        }
+
+        fn contains_tensor(&self, _: &str) -> bool {
+            true
+        }
+    }
+
+    fn tiny() -> CodecDecoder {
+        let decoder_config = DecoderConfig {
+            codebook_size: 8,
+            codebook_dim: 8,
+            latent_dim: 8,
+            hidden_size: 8,
+            intermediate_size: 12,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: Some(4),
+            sliding_window: 3,
+            num_quantizers: 3,
+            upsample_rates: vec![3, 2],
+            upsampling_ratios: vec![2],
+            decoder_dim: 8,
+            ..DecoderConfig::default()
+        };
+        let mut config: CodecConfig =
+            serde_json::from_str(r#"{"model_type": "qwen3_tts_tokenizer_12hz", "decode_upsample_rate": 12}"#).unwrap();
+        config.decoder_config = decoder_config;
+        let vb = VarBuilder::from_backend(Box::new(RandomWeights), DType::F32, Device::Cpu);
+        CodecDecoder::from_var_builder(config, vb).unwrap()
+    }
+
+    fn codes(frames: usize) -> Codes {
+        Codes::new(3, (0..frames * 3).map(|i| ((i * 5 + i / 3) % 8) as u32).collect()).unwrap()
+    }
+
+    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn pieces_and_chunks_follow_the_rules() {
+        let dec = tiny();
+        assert_eq!(dec.samples_per_frame(), 12);
+        let c = codes(23);
+        // One causal pass, whatever the pass size, and the stream API.
+        let whole = dec.decode_with(&c, &DecodeOptions { step_frames: 100, restart: None }).unwrap();
+        assert_eq!(whole.len(), 23 * 12);
+        assert!(whole.iter().any(|&s| s.abs() > 1e-4), "the tiny decoder outputs silence");
+        for step in [1, 2, 7] {
+            let pieces = dec.decode_with(&c, &DecodeOptions { step_frames: step, restart: None }).unwrap();
+            assert!(max_diff(&whole, &pieces) < 1e-5, "step {step}");
+        }
+        let mut stream = dec.stream();
+        let mut streamed = stream.push(&c.slice(0, 4)).unwrap();
+        streamed.extend(stream.push(&c.slice(4, 23)).unwrap());
+        assert!(max_diff(&whole, &streamed) < 1e-5);
+
+        // The reference's restarts: chunks of 10 after up to 3 frames of context.
+        let r = Restart { chunk_frames: 10, left_context_frames: 3 };
+        let chunked = dec.decode_with(&c, &DecodeOptions { step_frames: 4, restart: Some(r) }).unwrap();
+        let mut want = Vec::new();
+        for (start, end, ctx) in [(0, 10, 0), (10, 20, 3), (20, 23, 3)] {
+            let x = c.slice(start - ctx, end).to_tensor(&Device::Cpu).unwrap();
+            let y = dec.forward(&x, &mut dec.new_state()).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            want.extend_from_slice(&y[ctx * 12..]);
+        }
+        assert!(max_diff(&want, &chunked) < 1e-5);
+        // The first chunk is one pass; later ones differ from it (fresh state).
+        assert!(max_diff(&whole[..120], &chunked[..120]) < 1e-5);
+        assert!(max_diff(&whole[120..], &chunked[120..]) > 1e-4);
+    }
+
+    #[test]
+    fn rejects_bad_codes() {
+        let dec = tiny();
+        assert!(dec.decode(&Codes::new(3, vec![0, 1, 8]).unwrap()).is_err());
+        assert!(dec.decode(&Codes::new(2, vec![0, 1]).unwrap()).is_err());
+        assert!(dec.decode(&Codes::empty(3)).unwrap().is_empty());
+    }
+}
