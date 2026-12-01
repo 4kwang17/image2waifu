@@ -13,6 +13,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let (x0, y0, w, h, cols): (u32, u32, u32, u32, u32) =
         (x0.parse()?, y0.parse()?, w.parse()?, h.parse()?, cols.parse()?);
+    if cols == 0 || w == 0 || h == 0 {
+        return Err("cols, w and h must be at least 1".into());
+    }
     let rows = (inputs.len() as u32).div_ceil(cols);
     let mut sheet = RgbaImage::from_pixel(cols * w, rows * h, Rgba([128, 128, 128, 255]));
     for (i, path) in inputs.iter().enumerate() {

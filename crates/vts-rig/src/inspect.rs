@@ -82,7 +82,7 @@ pub(crate) fn warnings(layers: &Layers<'_>, m: &Measure) -> Vec<String> {
     }
     for role in ISLAND_ROLES {
         let Some(layer) = layers.get(role) else { continue };
-        let found = islands(layer.img, OPAQUE_ALPHA);
+        let found = islands(layer.img, OPAQUE_ALPHA, layer.crop);
         let total: u32 = found.iter().map(|i| i.pixels).sum();
         let Some(main) = found.first() else { continue };
         for island in &found[1..] {

@@ -21,42 +21,58 @@ pub(crate) fn alpha_box(img: &RgbaImage, threshold: u8) -> Option<Bounds> {
 }
 
 /// A summed-area table of the pixels with alpha at least a threshold, for
-/// "is any such pixel in this rectangle" in O(1).
+/// "is any such pixel in this rectangle" in O(1). It covers one region of
+/// the image (a layer's crop box, which holds every pixel the threshold
+/// keeps), so a small feature on a large canvas costs a small table.
 pub(crate) struct Coverage {
+    x0: usize,
+    y0: usize,
     width: usize,
     height: usize,
     /// `(width + 1) × (height + 1)`, row-major; entry `(x, y)` counts the
-    /// covered pixels left of `x` and above `y`.
+    /// covered pixels of the region left of `x` and above `y`.
     sums: Vec<u32>,
 }
 
 impl Coverage {
+    /// The table over the whole image.
+    #[cfg(test)]
     pub fn new(img: &RgbaImage, threshold: u8) -> Self {
-        let (width, height) = (img.width() as usize, img.height() as usize);
+        Self::within(img, threshold, Bounds::new(0.0, 0.0, img.width() as f32, img.height() as f32))
+    }
+
+    /// The table over the pixels of `region` (clipped to the image); pixels
+    /// outside it count as uncovered.
+    pub fn within(img: &RgbaImage, threshold: u8, region: Bounds) -> Self {
+        let clip = |v: f32, max: u32| v.clamp(0.0, max as f32) as usize;
+        let (x0, x1) = (clip(region.x0.floor(), img.width()), clip(region.x1.ceil(), img.width()));
+        let (y0, y1) = (clip(region.y0.floor(), img.height()), clip(region.y1.ceil(), img.height()));
+        let (width, height) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
         let stride = width + 1;
         let mut sums = vec![0u32; stride * (height + 1)];
         for y in 0..height {
             let mut row = 0u32;
             for x in 0..width {
-                // In range: x < width, y < height.
-                row += u32::from(img.get_pixel(x as u32, y as u32)[3] >= threshold);
+                // In range: the region is clipped to the image.
+                row += u32::from(img.get_pixel((x0 + x) as u32, (y0 + y) as u32)[3] >= threshold);
                 sums[(y + 1) * stride + x + 1] = sums[y * stride + x + 1] + row;
             }
         }
-        Self { width, height, sums }
+        Self { x0, y0, width, height, sums }
     }
 
-    /// How many covered pixels lie in `x0..x1` by `y0..y1` (clipped to the
-    /// image; empty ranges count none).
+    /// How many covered pixels lie in `x0..x1` by `y0..y1`, image pixels
+    /// (clipped to the region; empty ranges count none).
     pub fn count(&self, x0: i64, y0: i64, x1: i64, y1: i64) -> u32 {
-        let clip = |v: i64, max: usize| v.clamp(0, max as i64) as usize;
-        let (x0, x1) = (clip(x0, self.width), clip(x1, self.width));
-        let (y0, y1) = (clip(y0, self.height), clip(y1, self.height));
+        let clip = |v: i64, origin: usize, max: usize| (v - origin as i64).clamp(0, max as i64) as usize;
+        let (x0, x1) = (clip(x0, self.x0, self.width), clip(x1, self.x0, self.width));
+        let (y0, y1) = (clip(y0, self.y0, self.height), clip(y1, self.y0, self.height));
         if x0 >= x1 || y0 >= y1 {
             return 0;
         }
         let s = self.width + 1;
-        self.sums[y1 * s + x1] + self.sums[y0 * s + x0] - self.sums[y0 * s + x1] - self.sums[y1 * s + x0]
+        // Each difference is a non-negative count, so nothing wraps.
+        (self.sums[y1 * s + x1] - self.sums[y0 * s + x1]) - (self.sums[y1 * s + x0] - self.sums[y0 * s + x0])
     }
 
     /// Whether any covered pixel touches the box `b` grown by `reach`.
@@ -126,11 +142,20 @@ pub(crate) struct Island {
     pub mean: [f32; 3],
 }
 
-/// The islands of `img` (alpha >= `threshold`), largest first.
-pub(crate) fn islands(img: &RgbaImage, threshold: u8) -> Vec<Island> {
-    let (w, h) = (img.width() as usize, img.height() as usize);
+/// The islands of `img` (alpha >= `threshold`) inside `region` (clipped to
+/// the image; a layer's crop box holds all of them, and searching only it
+/// keeps the work and memory to the layer's size, not the canvas's),
+/// largest first.
+pub(crate) fn islands(img: &RgbaImage, threshold: u8, region: Bounds) -> Vec<Island> {
+    let clip = |v: f32, max: u32| v.clamp(0.0, max as f32) as usize;
+    let (rx0, rx1) = (clip(region.x0.floor(), img.width()), clip(region.x1.ceil(), img.width()));
+    let (ry0, ry1) = (clip(region.y0.floor(), img.height()), clip(region.y1.ceil(), img.height()));
+    let (w, h) = (rx1.saturating_sub(rx0), ry1.saturating_sub(ry0));
+    let stride = img.width() as usize;
     let raw = img.as_raw();
-    let solid = |i: usize| raw[i * 4 + 3] >= threshold;
+    // Region index -> image index.
+    let at = |i: usize| (ry0 + i / w.max(1)) * stride + rx0 + i % w.max(1);
+    let solid = |i: usize| raw[at(i) * 4 + 3] >= threshold;
     let mut seen = vec![false; w * h];
     let mut stack = Vec::new();
     let mut out = Vec::new();
@@ -147,7 +172,7 @@ pub(crate) fn islands(img: &RgbaImage, threshold: u8) -> Vec<Island> {
             let (x, y) = (i % w, i / w);
             count += 1;
             for (c, s) in sum.iter_mut().enumerate() {
-                *s += f64::from(raw[i * 4 + c]);
+                *s += f64::from(raw[at(i) * 4 + c]);
             }
             x0 = x0.min(x);
             y0 = y0.min(y);
@@ -175,7 +200,7 @@ pub(crate) fn islands(img: &RgbaImage, threshold: u8) -> Vec<Island> {
         let n = f64::from(count);
         out.push(Island {
             pixels: count,
-            bounds: Bounds::new(x0 as f32, y0 as f32, x1 as f32, y1 as f32),
+            bounds: Bounds::new((rx0 + x0) as f32, (ry0 + y0) as f32, (rx0 + x1) as f32, (ry0 + y1) as f32),
             mean: [(sum[0] / n) as f32, (sum[1] / n) as f32, (sum[2] / n) as f32],
         });
     }
@@ -209,6 +234,23 @@ mod tests {
         assert_eq!(cov.count(2, 0, 4, 5), 0);
         assert!(cov.any_near(Bounds::new(2.5, 2.5, 3.5, 3.0), 1.0));
         assert!(!cov.any_near(Bounds::new(2.5, 2.5, 3.0, 3.0), 0.0));
+        // Over a region only: the same counts inside it, none outside.
+        let part = Coverage::within(&img, 8, Bounds::new(3.0, 2.0, 6.0, 5.0));
+        assert_eq!(part.count(0, 0, 6, 5), 1);
+        assert_eq!(part.count(4, 3, 5, 4), 1);
+        assert_eq!(part.count(0, 0, 3, 5), 0);
+        assert!(part.any_near(Bounds::new(4.5, 3.5, 4.6, 3.6), 0.0));
+    }
+
+    #[test]
+    fn islands_are_found_inside_a_region_in_image_pixels() {
+        let mut img = RgbaImage::new(20, 10);
+        img.put_pixel(15, 6, Rgba([9, 9, 9, 255]));
+        img.put_pixel(16, 6, Rgba([9, 9, 9, 255]));
+        img.put_pixel(2, 2, Rgba([9, 9, 9, 255]));
+        let found = islands(&img, 128, Bounds::new(12.0, 4.0, 20.0, 9.0));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].bounds, Bounds::new(15.0, 6.0, 17.0, 7.0));
     }
 
     #[test]
@@ -218,7 +260,7 @@ mod tests {
             img.put_pixel(x, 0, Rgba([10, 10, 10, 255]));
         }
         img.put_pixel(6, 3, Rgba([200, 200, 200, 255]));
-        let found = islands(&img, 128);
+        let found = islands(&img, 128, Bounds::new(0.0, 0.0, 8.0, 4.0));
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].pixels, 3);
         assert_eq!(found[1].bounds, Bounds::new(6.0, 3.0, 7.0, 4.0));

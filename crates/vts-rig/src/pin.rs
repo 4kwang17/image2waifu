@@ -288,6 +288,15 @@ impl Pin<'_> {
                 if a.param == param::ANGLE_X && b.param == param::ANGLE_Y {
                     continue; // already one 2D morph
                 }
+                let roll = |p: &str| p == param::ANGLE_Z || p == param::BODY_ANGLE_Z;
+                if a.param == param::ANGLE_X && !roll(b.param) && !self.turn.even_turn(self.family) {
+                    // Where the turn varies across a row (the bangs' edge
+                    // band), its pairs change sharply from column to column,
+                    // and with the slides and the sway stacked as well they
+                    // folded a narrow lock there at a corner of the parameter
+                    // box; with the rolls alone they do not.
+                    continue;
+                }
                 let held = a.held && b.held;
                 let mut keys = Vec::with_capacity(a.pair_stops.len() * b.pair_stops.len());
                 let mut largest = 0.0f32;

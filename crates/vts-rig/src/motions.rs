@@ -59,13 +59,15 @@ pub(crate) fn blink(side: Side, pos: &[[f32; 2]], crease: f32) -> Morph {
 
 /// Upper lash: shut, its bottom lands just under the crease, its thickness
 /// halves and its middle sags, so the closed lid does not read as a smile.
+/// `u` is clamped to the landmark box (`lash`): the vertices span the crop,
+/// and a faint tail past the box would otherwise swing up by `u²`.
 pub(crate) fn lash_blink(side: Side, pos: &[[f32; 2]], crease: f32, eye_h: f32, lash: Bounds) -> Morph {
     let half = (lash.w() / 2.0).max(1e-3);
     morph_1d(eye_open_param(side), &[0.0, 1.0], pos, |v, p| {
         if v != 0.0 {
             return [0.0, 0.0];
         }
-        let u = (p[0] - lash.cx()) / half;
+        let u = ((p[0] - lash.cx()) / half).clamp(-1.0, 1.0);
         let y = crease + LASH_UNDER * eye_h - LASH_THIN * (lash.y1 - p[1]) + LASH_SAG * lash.h() * (1.0 - u * u);
         [0.0, y - p[1]]
     })
@@ -141,14 +143,15 @@ pub(crate) fn mouth_inner_open(pos: &[[f32; 2]], v: &[f32], mouth: Bounds, open_
 }
 
 /// `MouthForm`: a smile lifts the corners and widens a little, a frown the
-/// reverse.
+/// reverse. `u` is clamped to the landmark box, as in `lash_blink`: soft lip
+/// shading past it lifts as the corner does.
 pub(crate) fn mouth_form(pos: &[[f32; 2]], mouth: Bounds) -> Morph {
     let (cx, half, lift) = (mouth.cx(), (mouth.w() / 2.0).max(1e-3), MOUTH_FORM_LIFT * mouth.h());
     morph_1d(param::MOUTH_FORM, &[-1.0, 0.0, 1.0], pos, |v, p| {
         if v == 0.0 {
             return [0.0, 0.0];
         }
-        let u = (p[0] - cx) / half;
+        let u = ((p[0] - cx) / half).clamp(-1.0, 1.0);
         let widen = if v > 0.0 { MOUTH_FORM_WIDEN_SMILE } else { MOUTH_FORM_WIDEN_FROWN };
         [v * widen * (p[0] - cx), -v * lift * (u * u - MOUTH_FORM_PIVOT)]
     })
@@ -204,6 +207,22 @@ mod tests {
         let [_, tilt] = brow(Side::Right, &pos, 100.0, [100.0, 50.0]);
         let raised = &tilt.keys[2].offsets;
         assert!(raised[0][1] < 0.0 && raised[1][1] > 0.0, "{raised:?}");
+    }
+
+    #[test]
+    fn faint_tails_past_the_landmark_box_do_not_swing_out() {
+        // Vertices span the crop (alpha >= 8), the boxes are landmark boxes
+        // (alpha >= 128): a faint lash tail or soft lip shading reaches far
+        // past them, where u² grew without bound.
+        let lash = Bounds::new(90.0, 40.0, 110.0, 46.0);
+        let (crease, eye_h) = (60.0, 20.0);
+        let pos = [[110.0, 44.0], [160.0, 44.0]];
+        let shut = &lash_blink(Side::Left, &pos, crease, eye_h, lash).keys[0].offsets;
+        assert!((shut[0][1] - shut[1][1]).abs() < 1e-4, "the tail moves as the box's end: {shut:?}");
+        let mouth = Bounds::new(95.0, 100.0, 105.0, 104.0);
+        let pos = [[105.0, 102.0], [200.0, 102.0]];
+        let smile = &mouth_form(&pos, mouth).keys[2].offsets;
+        assert!((smile[0][1] - smile[1][1]).abs() < 1e-4, "the shading lifts as the corner: {smile:?}");
     }
 
     #[test]

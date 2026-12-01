@@ -160,7 +160,7 @@ pub(crate) fn build(cx: &Context<'_>, dropped: &mut Vec<String>) -> Vec<PartBuil
     let (layers, m) = (cx.layers, cx.m);
     let mut parts = Vec::new();
     for (role, layer) in layers.iter() {
-        let cov = Coverage::new(layer.img, CROP_ALPHA);
+        let cov = Coverage::within(layer.img, CROP_ALPHA, layer.crop);
         let grid = if role == Role::Mouth {
             mesh::mouth_mesh(&cov, layer.crop, cells(role), m.hh, &m.lip).map(|(grid, parting)| {
                 parts.push(mouth_inner(layer, m, &parting));
@@ -296,12 +296,15 @@ fn open_height(m: &Measure) -> f32 {
     (MOUTH_OPEN_HEIGHT * m.mouth.w()).min(MOUTH_OPEN_MAX * m.hh)
 }
 
-/// Whether every opaque pixel of `layer` lies on an opaque pixel of `under`.
+/// Whether every opaque pixel of `layer` lies on an opaque pixel of `under`;
+/// for a faint layer (none reaches alpha 128, so "every opaque pixel" would
+/// hold of none), every pixel of its crop (alpha >= 8).
 fn covered_by(layer: &Layer<'_>, under: &Layer<'_>) -> bool {
     let c = layer.crop;
+    let own = if layer.faint { CROP_ALPHA } else { OPAQUE_ALPHA };
     (c.y0 as u32..c.y1 as u32).all(|y| {
         (c.x0 as u32..c.x1 as u32)
-            .all(|x| layer.img.get_pixel(x, y)[3] < OPAQUE_ALPHA || under.img.get_pixel(x, y)[3] >= OPAQUE_ALPHA)
+            .all(|x| layer.img.get_pixel(x, y)[3] < own || under.img.get_pixel(x, y)[3] >= OPAQUE_ALPHA)
     })
 }
 
@@ -313,7 +316,9 @@ fn covered_by(layer: &Layer<'_>, under: &Layer<'_>) -> bool {
 /// bottom; each vertex samples it by its column and row, so the shading
 /// follows the lens however it opens.
 fn mouth_inner(mouth: &Layer<'_>, m: &Measure, parting: &[[f32; 2]]) -> PartBuild {
-    let h = open_height(m).max(2.0);
+    // It opens exactly as the lips do; only its sprite needs 2 px at least.
+    let open_h = open_height(m);
+    let h = open_h.max(2.0);
     let (x0, x1) = (parting[0][0], parting[parting.len() - 1][0]);
     let band = Bounds::new(
         x0,
@@ -340,7 +345,7 @@ fn mouth_inner(mouth: &Layer<'_>, m: &Measure, parting: &[[f32; 2]]) -> PartBuil
             indices.extend([bl, br, tl, tl, br, tr]);
         }
     }
-    let morphs = vec![motions::mouth_inner_open(&pos, &v, m.mouth, h), motions::mouth_form(&pos, m.mouth)];
+    let morphs = vec![motions::mouth_inner_open(&pos, &v, m.mouth, open_h), motions::mouth_form(&pos, m.mouth)];
     PartBuild {
         id: "mouth_inner".to_owned(),
         warp: WarpId::MouthTurn,

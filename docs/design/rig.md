@@ -567,7 +567,9 @@ box below (`lash.y1`, `lash_w`, the brow's centre, ...) is an `lbox`.
 | `shoulder_y` | first body row, from the top, whose span from leftmost to rightmost pixel with alpha ≥ 128 exceeds `1.5 · face_w`; else `chin_y + 0.5 · hh`, or the body crop's middle row when that lies at or below the body's bottom (a close-up), so the body's weight still falls to 0 there (3.7) |
 | `root_y[s]` | for `hair_side_s`: first row with an opaque pixel not covered by opaque `hair_front`, else top + ¼ of its box |
 
-Reject (with `RigError`) a required layer with no pixel of alpha ≥ 8, a face
+Reject (with `RigError`) a canvas side outside `1..=16384` (the format's
+limit, checked before any work; it used to surface as an invalid model
+after all of it), a required layer with no pixel of alpha ≥ 8, a face
 narrower than 24 px, `eye_L` not to the right of `eye_R` (the character's
 left eye is on the viewer's right), or a mouth above the eyes. An optional
 layer with no pixel of alpha ≥ 8 is treated as absent, and so are arms
@@ -685,7 +687,9 @@ side the head turns toward: a feature with centre `cx` is far when
 | hair_front | `0.12 − 0.084·smoothstep(inner, outer, |x − axis_x|)` (`0.12` if `outer ≤ inner`) | `y ≥ face_top`: `−0.10`; above: `−0.10 + 0.05·c` | `y ≥ face_top`: `0.18`; above: `0.18 − 0.126·c` | — |
 | hair_back | `0.036` | `−0.03` | `0.054` | — |
 
-Here `mouth_y = mouth_c.y`, `inner` is the larger distance from `axis_x` to
+Here `mouth_y = mouth_c.y` (with a chin measured at or above it, a
+degenerate face, the plate gets no jaw lead rather than a reversed ramp that
+made the forehead lead), `inner` is the larger distance from `axis_x` to
 an eye box's outer edge, `outer` half the `hair_front` crop width, and
 `c = smoothstep(face_top, hair_top, y)` with `hair_top` the top of the
 `hair_front` crop (the cap eases from the plate's motion to its own). A
@@ -741,7 +745,11 @@ edge rose 2.7 px at `AngleZ ±15`. Morph offsets add but the chain does not
 of these parameters and the part's sway whose combined pose needs at least
 0.05 px more than the sum of its two single keys somewhere gets a 2D morph
 on stops `[min, 0, max]` holding that difference at its corners (the
-products are close to bilinear, so its corners carry it). Measured on both
+products are close to bilinear, so its corners carry it). One exception:
+where the turn varies across a row (the bangs' family, over their edge
+band), the turn pairs only with the rolls; its pairs with the slides and the
+sway change sharply from column to column there, and stacked at a corner of
+the parameter box they folded a narrow lock cut by the bottom. Measured on both
 real sets, the cut bottom then stays within 0.4 px of the frame at every
 key, between keys and at any combination, every head and body angle, the
 breath and the sways at their extremes together included (24 px before).
@@ -785,7 +793,9 @@ likewise for the brow parameters.
 - **lower lash**: the same, onto its eye's crease.
 - **upper lash**: key 0: `dy = y' − y` with
   `y' = crease + 0.04·eye_h − 0.5·(lash.y1 − y) + 0.3·lash_h·(1 − u²)`,
-  `u = (x − lash.cx)/(lash_w/2)`: the bottom edge lands just under the crease,
+  `u = (x − lash.cx)/(lash_w/2)` clamped to `±1` (the vertices span the
+  crop, the box is the landmark box, and a faint tail past it swung up by
+  `u²`): the bottom edge lands just under the crease,
   the thickness halves and the middle sags so the closed lid does not read as
   a smile.
 - **iris**: `clip: [eye_s]`. `ParamEyeBallX` stops `[-1, 1]`:
@@ -794,8 +804,10 @@ likewise for the brow parameters.
 - **brow**: `BrowY` stops `[-1, 1]`: `dy = −v·0.15·hh`. `BrowAngle` stops
   `[-1, 0, 1]`: offsets of a rotation about the brow box's centre by
   `θ = −v·15°` for `brow_L`, `+v·15°` for `brow_R` (`+1` raises the outer end).
-  If every brow pixel with alpha ≥ 128 lies on a face pixel with alpha ≥ 128,
-  add `clip: [face]` so a turned brow never shows over the hair beside the face.
+  If every brow pixel with alpha ≥ 128 (≥ 8 for a brow with none that
+  opaque, such as one drawn translucent through the bangs) lies on a face
+  pixel with alpha ≥ 128, add `clip: [face]` so a turned brow never shows
+  over the hair beside the face.
 - **mouth** (a closed drawing opens in two parts along its drawn line;
   `H = min(0.6·mouth_w, 0.12·hh)` is the open height). `H`, the widening
   `dx = 0.1·(x − mouth_c.x)` and the taper below are this design's own
@@ -834,8 +846,8 @@ likewise for the brow parameters.
     Drawn before `mouth`.
   - Both: `ParamMouthForm` stops `[-1, 0, 1]`, key at `v`:
     `dx = v·(v > 0 ? 0.05 : 0.03)·(x − mouth_c.x)`,
-    `dy = −v·0.3·mouth_h·(u² − 0.3)`, `u = (x − mouth_c.x)/(mouth_w/2)` (a
-    smile lifts the corners). Every offset depends on `x` alone, so the
+    `dy = −v·0.3·mouth_h·(u² − 0.3)`, `u = (x − mouth_c.x)/(mouth_w/2)`
+    clamped to `±1` as for the lash (a smile lifts the corners). Every offset depends on `x` alone, so the
     interior and the islands stay together.
   - Later layer sets with `mouth_open` or lip roles replace this path.
 - **blush**: base opacity 1; `ParamCheek` stops `[0, 1]`: key opacities
@@ -916,12 +928,19 @@ left empty is dropped. `L/R` means both sides.
   `vts-rig` then depends on; skipped with `Options::check_folds = false`):
   evaluate, as Iki's `foldPoses` does, the rest pose, every parameter alone
   at its min and its max, every corner of the parameter box (head angles ×
-  body angles × eyes × mouth) and the head-angle corners with every hair
-  sway at its min, then its max (569 poses for the sample), and report
-  triangles whose signed area flips or falls below 10 % of rest, one line per
-  part (how many triangles, the worst one, its ratio and pose). Skip the
-  intended closures (eye whites and lower lashes at a pose where their eye is
-  not fully open, `mouth_inner`) and triangles of rest area below 0.01 px².
+  body angles × eyes × mouth open × mouth form × breath: a smile while
+  lip-syncing, the breath on a bowing body) and the corners of the head and
+  body angles and the breath with every hair sway at its min, then its max
+  (what the sway stacks on, on hair cut by the frame above all; 2345 poses
+  for the sample, 569 before the form, the breath and the body joined), and
+  report triangles whose signed area flips or falls below 10 % of rest (a
+  NaN ratio, which finite frames cannot give, would count as the worst),
+  one line per part (how many triangles, the worst one, its ratio and
+  pose). Skip the intended closures (eye whites and lower lashes at a pose
+  where their eye is not fully open, `mouth_inner`) and triangles of rest
+  area below 0.01 px². The check tests part triangles, not warp lattice
+  cells (Iki's `refuseFold` tests those for the body): a folded cell shows
+  only through the vertices it moves, which the triangles see.
 - Fill the `Report` (`vts_rig::Report`, `#[non_exhaustive]`): the
   measurements, each part (parent, vertex and triangle counts, page), the
   atlas page sizes, the warps, every dropped role or motion (absent roles,
@@ -956,7 +975,12 @@ left empty is dropped. `L/R` means both sides.
   locks stay on the frame, with and without a body, between keys and at
   every pair of motions, hair cut by a side never moves in from it, a cut
   lock still hangs from its root, and a short body keeps its cut bottom
-  planted; a curved mouth parts along
+  planted; a canvas too large for the format is refused first; faint lash
+  tails and lip shading past their landmark boxes do not swing out; a dot
+  mouth's interior opens with its lips; a faint brow past the face is not
+  clipped to it; the fold check finds a fold that only the mouth form with
+  the open mouth, or the breath with a bow, makes, tells a collapse from a
+  flip, and skips the intended closures; a curved mouth parts along
   its line, its corners stay shut and the interior's edges lie on the lips;
   a planted fold is found); the real sets when present (`sample-layers`,
   `silver-layers`): rig them, validate, evaluate every corner of the head,

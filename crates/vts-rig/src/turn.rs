@@ -83,6 +83,17 @@ impl Turn {
         }
     }
 
+    /// Whether family `fam`'s turn moves every point of a row alike. The
+    /// bangs' turn falls off across their edge band (unless it is too narrow
+    /// for it), an eye's narrows or widens it, a nose's swings it.
+    pub fn even_turn(&self, fam: Family) -> bool {
+        match fam {
+            Family::HairFront => self.bangs.is_none_or(|b| b.flat_edge),
+            Family::Eye(_) | Family::Nose => false,
+            Family::Face | Family::Brow(_) | Family::Mouth | Family::HairBack => true,
+        }
+    }
+
     /// Whether a feature centred at `cx` is on the side the head turns
     /// toward (`a` the turn, `−1..1`).
     fn far(&self, cx: f32, a: f32) -> bool {
@@ -97,7 +108,11 @@ impl Turn {
         // (T, U, D) for this family at p, and any extra offset of the turn.
         let (t, up, down, extra) = match fam {
             Family::Face => {
-                let t = FACE_SLIDE + FACE_CHIN_LEAD * smoothstep(self.mouth_y, self.chin_y, y);
+                // The jaw (mouth row to chin) leads; a chin measured above the
+                // mouth (a degenerate face) has no jaw, rather than a reversed
+                // ramp that would make the forehead lead.
+                let jaw = if self.chin_y > self.mouth_y { smoothstep(self.mouth_y, self.chin_y, y) } else { 0.0 };
+                let t = FACE_SLIDE + FACE_CHIN_LEAD * jaw;
                 let k = ((y - self.face_top) / (self.chin_y - self.face_top).max(1e-3)).clamp(0.0, 1.0);
                 (t, FACE_UP, FACE_DOWN_TOP + (FACE_DOWN_CHIN - FACE_DOWN_TOP) * k, [0.0, 0.0])
             }
@@ -158,5 +173,37 @@ impl Turn {
             }
         }
         Morph { axes: vec![axis(param::ANGLE_X, &HEAD_STOPS), axis(param::ANGLE_Y, &HEAD_STOPS)], keys }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(mouth_y: f32, chin_y: f32) -> Turn {
+        Turn {
+            axis_x: 100.0,
+            hh: 100.0,
+            mouth_y,
+            chin_y,
+            face_top: 0.0,
+            eye_cx: [130.0, 70.0],
+            brow_cx: [130.0, 70.0],
+            nose_pivot: [100.0, 60.0],
+            bangs: None,
+        }
+    }
+
+    #[test]
+    fn the_jaw_leads_the_plate_and_a_chin_above_the_mouth_has_no_jaw() {
+        let t = turn(150.0, 200.0);
+        let forehead = t.offset(Family::Face, [100.0, 20.0], 1.0, 0.0)[0];
+        let chin = t.offset(Family::Face, [100.0, 200.0], 1.0, 0.0)[0];
+        assert!((forehead - FACE_SLIDE * 100.0).abs() < 1e-3 && (chin - 22.0).abs() < 1e-3, "{forehead} {chin}");
+        let t = turn(200.0, 150.0);
+        for y in [20.0, 150.0, 175.0, 260.0] {
+            let dx = t.offset(Family::Face, [100.0, y], 1.0, 0.0)[0];
+            assert!((dx - FACE_SLIDE * 100.0).abs() < 1e-3, "y {y}: {dx}");
+        }
     }
 }

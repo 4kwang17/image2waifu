@@ -29,7 +29,10 @@ pub(crate) struct FoldCheck {
 /// A pose: parameter indices and values; every other parameter rests.
 type Pose = Vec<(usize, f32)>;
 
-const CORNER_GROUPS: [&str; 9] = [
+/// Crossed corner by corner: the head and body angles, the eyes, the mouth
+/// (open, and its form: a smile while lip-syncing) and the breath (which
+/// stacks on the body's motions).
+const CORNER_GROUPS: [&str; 11] = [
     param::ANGLE_X,
     param::ANGLE_Y,
     param::ANGLE_Z,
@@ -39,13 +42,25 @@ const CORNER_GROUPS: [&str; 9] = [
     param::EYE_L_OPEN,
     param::EYE_R_OPEN,
     param::MOUTH_OPEN,
+    param::MOUTH_FORM,
+    param::BREATH,
 ];
-const HEAD_ANGLES: [&str; 3] = [param::ANGLE_X, param::ANGLE_Y, param::ANGLE_Z];
+/// What the hair's sway stacks on, on hair cut by the frame above all.
+const SWAY_CORNERS: [&str; 7] = [
+    param::ANGLE_X,
+    param::ANGLE_Y,
+    param::ANGLE_Z,
+    param::BODY_ANGLE_X,
+    param::BODY_ANGLE_Y,
+    param::BODY_ANGLE_Z,
+    param::BREATH,
+];
 const SWAYS: [&str; 3] = [param::HAIR_FRONT, param::HAIR_SIDE, param::HAIR_BACK];
 
 /// The poses checked: rest; each parameter alone at its min and max; every
-/// min/max corner of the head angles, body angles, eyes and mouth; and the
-/// head-angle corners with every hair sway at its min, then its max.
+/// min/max corner of the head angles, body angles, eyes, mouth (open and
+/// form) and breath; and the corners of the head and body angles and the
+/// breath with every hair sway at its min, then its max.
 pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
     let infos = params.infos();
     let ends = |i: usize| [infos[i].min, infos[i].max];
@@ -73,11 +88,11 @@ pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
     out.extend(corners);
     let sways = declared(&SWAYS);
     if !sways.is_empty() {
-        let mut head = vec![Vec::new()];
-        for i in declared(&HEAD_ANGLES) {
-            head = expand(head, &[i]);
+        let mut stacked = vec![Vec::new()];
+        for i in declared(&SWAY_CORNERS) {
+            stacked = expand(stacked, &[i]);
         }
-        out.extend(expand(head, &sways));
+        out.extend(expand(stacked, &sways));
     }
     // Deduplicate by content, keeping the first.
     let mut seen = BTreeSet::new();
@@ -144,7 +159,12 @@ pub(crate) fn fold_check(rig: &Rig, closes: &[Closes]) -> FoldCheck {
                 if r.abs() < FOLD_MIN_AREA {
                     continue;
                 }
-                let ratio = area / r;
+                // A NaN ratio (the engine's frames are finite, so it cannot
+                // arise; were it to) counts as the worst fold, not a pass.
+                let ratio = match area / r {
+                    r if r.is_nan() => f32::NEG_INFINITY,
+                    r => r,
+                };
                 if ratio < FOLD_COLLAPSE {
                     flagged[i].insert(t);
                     if worst.get(&i).is_none_or(|w| ratio < w.ratio) {

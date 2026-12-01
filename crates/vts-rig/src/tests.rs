@@ -119,6 +119,28 @@ fn reports_missing_roles_before_anything_else() {
 }
 
 #[test]
+fn refuses_a_canvas_the_model_format_cannot_hold_before_any_work() {
+    let set = |w: u32, h: u32| {
+        let mut set = LayerSet::new(w, h);
+        for role in Role::REQUIRED {
+            set.insert(role, RgbaImage::new(w, h)).unwrap();
+        }
+        set
+    };
+    let err = rig(&set(MAX_CANVAS + 16, 4), &Options::default()).unwrap_err();
+    assert!(matches!(err, RigError::CanvasSize { width: 16_400, height: 4, max: MAX_CANVAS }), "{err}");
+    assert_eq!(err.to_string(), "the canvas is 16400 x 4 px; a model's sides must be 1..=16384 px");
+    assert!(matches!(rig(&set(0, 0), &Options::default()), Err(RigError::CanvasSize { .. })));
+    // The largest side passes the check (and then fails on its empty face).
+    assert!(matches!(rig(&set(MAX_CANVAS, 4), &Options::default()), Err(RigError::EmptyLayer(Role::Face))));
+    // The constant is the format's own limit.
+    let mut model = Model::new("probe", MAX_CANVAS, 1);
+    assert!(model.validate().is_ok());
+    model.canvas.width += 1;
+    assert!(model.validate().is_err());
+}
+
+#[test]
 fn rigs_a_full_set_into_a_valid_model_with_every_motion() {
     let Rigged { model, report } = rigged(&full_set());
     model.validate().unwrap();
@@ -252,6 +274,14 @@ fn brows_rise_and_clip_to_the_face_only_when_inside_it() {
     set.insert(Role::Brow(Side::Left), layer(|i| rect(i, 225, 158, 330, 164, [70, 50, 40, 255]))).unwrap();
     let Rigged { model, .. } = rigged(&set);
     assert!(model.part("brow_L").unwrap().clip.is_empty(), "a brow reaching past the face is not clipped to it");
+    // A translucent brow (drawn through the bangs) has no pixel at alpha
+    // 128, so its own faint pixels decide.
+    set.insert(Role::Brow(Side::Left), layer(|i| rect(i, 225, 158, 330, 164, [70, 50, 40, 100]))).unwrap();
+    let Rigged { model, .. } = rigged(&set);
+    assert!(model.part("brow_L").unwrap().clip.is_empty(), "a faint brow past the face is not clipped to it");
+    set.insert(Role::Brow(Side::Left), layer(|i| rect(i, 225, 158, 265, 164, [70, 50, 40, 100]))).unwrap();
+    let Rigged { model, .. } = rigged(&set);
+    assert_eq!(model.part("brow_L").unwrap().clip, ["face"], "a faint brow inside the face is");
 }
 
 #[test]
@@ -329,6 +359,24 @@ fn a_curved_mouth_parts_along_its_line_and_the_interior_fills_the_lens() {
     assert!((bottom[0][1] - top[0][1]).abs() < 0.5 && (bottom[cols - 1][1] - top[cols - 1][1]).abs() < 0.5);
     let gap = |c: usize| bottom[c][1] - top[c][1];
     assert!(gap(cols / 2) > 5.0 && gap(cols / 2) > gap(1), "{:?}", (0..cols).map(gap).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_dot_mouth_opens_its_interior_no_wider_than_its_lips() {
+    // A 3 px mouth opens H = 0.6 * 3 = 1.8 px; the interior's sprite needs
+    // 2 px, but its opening must still be the lips' own.
+    let mut set = full_set();
+    set.insert(Role::Mouth, layer(|i| rect(i, 199, 272, 202, 276, [150, 50, 60, 255]))).unwrap();
+    let Rigged { model, .. } = rigged(&set);
+    let rig = Rig::new(model).unwrap();
+    let (mouth, inner) = (rig.part_index("mouth").unwrap(), rig.part_index("mouth_inner").unwrap());
+    let open = pose(&rig, &[(param::MOUTH_OPEN, 1.0)]);
+    let (lips, lens) = (open.part(mouth).positions, open.part(inner).positions);
+    let cols = lens.len() / 3;
+    for p in lens[..cols].iter().chain(&lens[2 * cols..]) {
+        let d = lips.iter().map(|q| (q[0] - p[0]).hypot(q[1] - p[1])).fold(f32::INFINITY, f32::min);
+        assert!(d < 0.01, "lens point {p:?} is {d} px from the lips");
+    }
 }
 
 #[test]
@@ -776,6 +824,80 @@ fn the_fold_check_finds_a_planted_fold() {
     let found = checks::fold_check(&rig, &closes);
     assert_eq!(found.folds.len(), 1, "{:?}", found.folds);
     assert!(found.folds[0].starts_with("face: ") && found.folds[0].contains("flips"), "{}", found.folds[0]);
+}
+
+/// When each part of a model closes by design, as `rig` decides it.
+fn closes_of(model: &Model) -> Vec<parts::Closes> {
+    model
+        .parts
+        .iter()
+        .map(|p| match p.id.as_str() {
+            "eye_L" | "lash_lower_L" => parts::Closes::WithEye(Side::Left),
+            "eye_R" | "lash_lower_R" => parts::Closes::WithEye(Side::Right),
+            "mouth_inner" => parts::Closes::Always,
+            _ => parts::Closes::Never,
+        })
+        .collect()
+}
+
+/// A morph squeezing `part` sideways about x 200 by `share` of its width at
+/// `param`'s max (`share` -0.6 leaves 0.4 of each triangle's area).
+fn squeeze(model: &mut Model, part: &str, param: &str, share: f32) {
+    let part = model.parts.iter_mut().find(|p| p.id == part).unwrap();
+    let max = vts_model::param::standard(param).unwrap().max;
+    let offsets: Vec<[f32; 2]> = part.mesh.positions.iter().map(|p| [share * (p[0] - 200.0), 0.0]).collect();
+    part.morphs.push(Morph {
+        axes: vec![motions::axis(param, &[0.0, max])],
+        keys: vec![vts_model::MorphKey::default(), vts_model::MorphKey { offsets, opacity: None }],
+    });
+}
+
+#[test]
+fn the_fold_check_crosses_the_mouth_form_and_the_breath_with_the_corners() {
+    // Each squeeze alone leaves 0.4 of the area; two together flip it. The
+    // smile with the open mouth (lip-sync over an expression) and the
+    // breath with a bowing body are poses a puppet takes.
+    let Rigged { mut model, .. } = rigged(&full_set());
+    squeeze(&mut model, "face", param::MOUTH_FORM, -0.6);
+    squeeze(&mut model, "face", param::MOUTH_OPEN, -0.6);
+    squeeze(&mut model, "body", param::BREATH, -0.6);
+    squeeze(&mut model, "body", param::BODY_ANGLE_Y, -0.6);
+    let closes = closes_of(&model);
+    let rig = Rig::new(model).unwrap();
+    let found = checks::fold_check(&rig, &closes);
+    assert!(found.folds.iter().any(|f| f.starts_with("face: ") && f.contains("flips")), "{:?}", found.folds);
+    assert!(found.folds.iter().any(|f| f.starts_with("body: ") && f.contains("flips")), "{:?}", found.folds);
+}
+
+#[test]
+fn the_fold_check_reports_collapse_and_skips_intended_closures() {
+    let Rigged { mut model, .. } = rigged(&full_set());
+    // Squeezed to 0.05 of its area at a turn: collapsed, not flipped.
+    squeeze(&mut model, "nose", param::ANGLE_X, -0.95);
+    squeeze(&mut model, "eye_R", param::ANGLE_Y, -2.0);
+    let closes = closes_of(&model);
+    let rig = Rig::new(model).unwrap();
+    let found = checks::fold_check(&rig, &closes);
+    let line = |id: &str| found.folds.iter().find(|f| f.starts_with(&format!("{id}: "))).cloned();
+    let nose = line("nose").expect("the nose collapses");
+    assert!(nose.contains("collapses to 0.05"), "{nose}");
+    // A flip in an open eye is reported; the whites, lower lashes and the
+    // mouth interior closing by design are not, though they would be.
+    assert!(line("eye_R").is_some_and(|l| l.contains("flips")), "{:?}", found.folds);
+    for id in ["eye_L", "lash_lower_L", "lash_lower_R", "mouth_inner"] {
+        assert!(line(id).is_none(), "{:?}", found.folds);
+    }
+    let all = checks::fold_check(&rig, &vec![parts::Closes::Never; rig.part_count()]);
+    for id in ["eye_L", "lash_lower_L"] {
+        assert!(all.folds.iter().any(|f| f.starts_with(&format!("{id}: "))), "{id}: {:?}", all.folds);
+    }
+    // Without the check: no poses, no folds.
+    let Rigged { report, .. } = rig_with(&full_set(), Options { check_folds: false, ..Options::default() });
+    assert_eq!((report.fold_poses, report.folds.len()), (0, 0));
+}
+
+fn rig_with(set: &LayerSet, options: Options) -> Rigged {
+    rig(set, &options).unwrap_or_else(|e| panic!("rig failed: {e}"))
 }
 
 #[test]

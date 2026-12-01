@@ -73,10 +73,16 @@ impl Default for Options {
     }
 }
 
+/// The largest canvas side a model may have (`vts-model`'s rule, rig.md
+/// 1.11): a larger layer set is refused before any work is done.
+pub const MAX_CANVAS: u32 = 16_384;
+
 #[derive(Debug, thiserror::Error)]
 pub enum RigError {
     #[error("the layer set lacks required roles: {}", names(.0))]
     MissingRoles(Vec<Role>),
+    #[error("the canvas is {width} x {height} px; a model's sides must be 1..={max} px")]
+    CanvasSize { width: u32, height: u32, max: u32 },
     #[error("required layer {0} has no pixel with alpha >= 8")]
     EmptyLayer(Role),
     #[error("the face is {width:.0} px wide; at least {min:.0} px are needed to mesh it")]
@@ -109,6 +115,10 @@ pub fn rig(layers: &LayerSet, options: &Options) -> Result<Rigged, RigError> {
     let missing = layers.missing_required();
     if !missing.is_empty() {
         return Err(RigError::MissingRoles(missing));
+    }
+    let (width, height) = (layers.width(), layers.height());
+    if !(1..=MAX_CANVAS).contains(&width) || !(1..=MAX_CANVAS).contains(&height) {
+        return Err(RigError::CanvasSize { width, height, max: MAX_CANVAS });
     }
     let scale = options.texture_scale;
     if !(scale > 0.0 && scale <= 1.0) {
