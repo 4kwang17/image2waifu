@@ -31,52 +31,58 @@ impl View {
     }
 
     /// Target pixels per canvas pixel; 0 when the view is degenerate (an
-    /// area without a positive, finite size, or an empty target), which
-    /// draws nothing.
+    /// area without a positive, finite size or centre, an empty target, or a
+    /// fit too large or small for `f32`), which draws nothing.
     pub fn scale(&self) -> f32 {
-        let Rect { x, y, width, height } = self.area;
-        let [tw, th] = self.target_size;
-        let finite = x.is_finite() && y.is_finite();
-        if !finite || !(width > 0.0 && height > 0.0) || !width.is_finite() || !height.is_finite() || tw == 0 || th == 0
-        {
-            return 0.0;
-        }
-        (tw as f32 / width).min(th as f32 / height)
+        self.fit().map_or(0.0, |(scale, _)| scale)
     }
 
     /// A canvas point's position on the target, in pixels from its top-left
-    /// corner.
+    /// corner; the target's centre for a degenerate view.
     pub fn to_target(&self, p: [f32; 2]) -> [f32; 2] {
-        let s = self.scale();
-        let ([cx, cy], [tw, th]) = (self.centre(), self.target_size);
-        [(p[0] - cx) * s + tw as f32 / 2.0, (p[1] - cy) * s + th as f32 / 2.0]
+        let [tw, th] = self.target_size;
+        let half = [tw as f32 / 2.0, th as f32 / 2.0];
+        let Some((s, [cx, cy])) = self.fit() else {
+            return half;
+        };
+        [(p[0] - cx) * s + half[0], (p[1] - cy) * s + half[1]]
     }
 
     /// The canvas point under a target pixel position (the inverse of
     /// [`View::to_target`]), e.g. for the mouse; `None` for a degenerate view.
     pub fn to_model(&self, p: [f32; 2]) -> Option<[f32; 2]> {
-        let s = self.scale();
-        if s == 0.0 {
-            return None;
-        }
-        let ([cx, cy], [tw, th]) = (self.centre(), self.target_size);
+        let (s, [cx, cy]) = self.fit()?;
+        let [tw, th] = self.target_size;
         Some([(p[0] - tw as f32 / 2.0) / s + cx, (p[1] - th as f32 / 2.0) / s + cy])
     }
 
     /// `(scale, offset)` with `clip = p · scale + offset`: canvas pixels to
-    /// clip space, `y` flipped (clip space points up).
+    /// clip space, `y` flipped (clip space points up). All zero, drawing
+    /// nothing, for a degenerate view or one whose transform is not finite.
     pub(crate) fn clip_transform(&self) -> ([f32; 2], [f32; 2]) {
-        let s = self.scale();
-        if s == 0.0 {
-            return ([0.0; 2], [0.0; 2]);
-        }
-        let ([cx, cy], [tw, th]) = (self.centre(), self.target_size);
+        const NOTHING: ([f32; 2], [f32; 2]) = ([0.0; 2], [0.0; 2]);
+        let Some((s, [cx, cy])) = self.fit() else {
+            return NOTHING;
+        };
+        let [tw, th] = self.target_size;
         let (sx, sy) = (2.0 * s / tw as f32, -2.0 * s / th as f32);
-        ([sx, sy], [-cx * sx, -cy * sy])
+        let transform = ([sx, sy], [-cx * sx, -cy * sy]);
+        let finite = transform.0.iter().chain(&transform.1).all(|v| v.is_finite());
+        if finite { transform } else { NOTHING }
     }
 
-    fn centre(&self) -> [f32; 2] {
-        [self.area.x + self.area.width / 2.0, self.area.y + self.area.height / 2.0]
+    /// The fit's scale and the area's centre, each finite and the scale
+    /// positive; `None` for a degenerate view.
+    fn fit(&self) -> Option<(f32, [f32; 2])> {
+        let Rect { x, y, width, height } = self.area;
+        let [tw, th] = self.target_size;
+        if tw == 0 || th == 0 || !(width > 0.0 && height > 0.0) {
+            return None;
+        }
+        let scale = (tw as f32 / width).min(th as f32 / height);
+        let centre = [x + width / 2.0, y + height / 2.0];
+        let finite = [x, y, width, height, scale, centre[0], centre[1]].iter().all(|v| v.is_finite());
+        (finite && scale > 0.0).then_some((scale, centre))
     }
 }
 
@@ -131,5 +137,26 @@ mod tests {
         assert_eq!(flat.scale(), 0.0);
         let nan = View::new(Rect { x: f32::NAN, y: 0.0, width: 10.0, height: 10.0 }, [10, 10]);
         assert_eq!(nan.scale(), 0.0);
+        assert_eq!(nan.to_target([3.0, 4.0]), [5.0, 5.0], "the target's centre, not NaN");
+        assert_eq!(nan.clip_transform(), ([0.0; 2], [0.0; 2]));
+    }
+
+    /// Finite areas whose fit overflows `f32` are degenerate too, rather
+    /// than handing the GPU infinities or NaN.
+    #[test]
+    fn a_view_whose_fit_overflows_draws_nothing() {
+        let nothing = ([0.0; 2], [0.0; 2]);
+        // A tiny area: 100 / 1e-38 overflows the scale.
+        let tiny = View::new(Rect { x: 0.0, y: 0.0, width: 1e-38, height: 1e-38 }, [100, 100]);
+        assert_eq!((tiny.scale(), tiny.clip_transform()), (0.0, nothing));
+        assert_eq!(tiny.to_model([1.0, 1.0]), None);
+        // A huge one: its centre overflows.
+        let huge = View::new(Rect { x: 3e38, y: 0.0, width: 3e38, height: 3e38 }, [100, 100]);
+        assert_eq!((huge.scale(), huge.clip_transform()), (0.0, nothing));
+        assert_eq!(huge.to_target([0.0, 0.0]), [50.0, 50.0]);
+        // A finite scale and centre whose offset overflows: 1e30 · 2e10.
+        let far = View::new(Rect { x: 1e30, y: 0.0, width: 1e-10, height: 1e-10 }, [100, 100]);
+        assert!(far.scale() > 0.0);
+        assert_eq!(far.clip_transform(), nothing);
     }
 }

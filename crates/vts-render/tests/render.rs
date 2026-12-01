@@ -227,6 +227,46 @@ fn sizes_areas_and_errors() {
     assert!(matches!(err, RenderError::FrameMismatch { .. }), "{err}");
 }
 
+/// A frame whose totals match but whose parts split the vertices
+/// differently ([3, 4, 20] here, [4, 3, 20] there) is another model's too:
+/// drawn, it would garble every triangle.
+#[test]
+fn a_frame_with_the_same_totals_split_differently_is_refused() {
+    let rig = Rig::new(overlap_model()).unwrap();
+    let Some(mut gpu) = offscreen(&rig) else { return };
+    let mut swapped = overlap_model();
+    let (tri, red) = (swapped.parts[0].mesh.clone(), swapped.parts[1].mesh.clone());
+    swapped.parts[0].mesh = red;
+    swapped.parts[1].mesh = tri;
+    let other = Rig::new(swapped).unwrap();
+    assert_eq!(other.vertex_count(), rig.vertex_count());
+    let err = gpu.render(&other.new_frame(), &RenderOptions::default()).unwrap_err();
+    assert!(matches!(err, RenderError::FrameMismatch { .. }), "{err}");
+}
+
+/// A part with the format's maximum of 65 536 vertices whose triangles use
+/// the last one, vertex 65 535: the index WebGL2 would take for a primitive
+/// restart if it reached the GPU as a 16-bit index.
+#[test]
+fn a_part_with_65536_vertices_draws_its_last_vertex() {
+    let mut m = model(16, 16);
+    m.textures.push(page(4, 4, |_, _| [0, 200, 0, 255]));
+    let n = usize::from(u16::MAX) + 1;
+    let mut mesh =
+        vts_model::Mesh { texture: 0, positions: vec![[0.0, 0.0]; n], uvs: vec![[0.5, 0.5]; n], indices: vec![] };
+    let last = u16::MAX;
+    mesh.positions[n - 3] = [16.0, 16.0];
+    mesh.positions[n - 2] = [16.0, 0.0];
+    mesh.positions[n - 1] = [0.0, 16.0];
+    mesh.indices = vec![0, last - 1, last, last, last - 1, last - 2];
+    m.parts.push(part("dense", mesh));
+    let Some(image) = check("dense-part", m, [0.0; 4]) else { return };
+    // Both triangles use vertex 65 535: the top-left one and the
+    // bottom-right one.
+    assert_eq!(pixel(&image, 2, 10), [0, 200, 0, 255]);
+    assert_eq!(pixel(&image, 13, 13), [0, 200, 0, 255]);
+}
+
 #[test]
 fn a_model_without_parts_renders_the_background() {
     let Some(image) = check("empty", model(8, 4), [1.0, 0.0, 0.0, 0.5]) else { return };

@@ -13,7 +13,7 @@ use crate::panels;
 use crate::render;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::screenshot::Screenshot;
-use crate::state::{Studio, gaze_from_pointer};
+use crate::state::{Loaded, Studio, gaze_from_pointer};
 
 /// What the app starts with.
 pub struct Startup {
@@ -28,7 +28,8 @@ pub struct Startup {
 pub struct StudioApp {
     studio: Studio,
     companion: Companion,
-    /// The last load error, shown in the side panel.
+    /// The last load error, shown in the side panel, or over the top of the
+    /// companion window until clicked.
     error: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     screenshot: Option<Screenshot>,
@@ -44,9 +45,27 @@ pub struct StudioApp {
 type DroppedBytes = (String, Result<Vec<u8>, String>);
 
 impl StudioApp {
+    /// The app on eframe's wgpu renderer, with the startup model (if any)
+    /// uploaded.
+    ///
+    /// # Errors
+    ///
+    /// No wgpu renderer; a startup model that cannot be drawn (a corrupt
+    /// page, a page beyond the device's texture limit, a GPU error), so a
+    /// model given on the command line fails the run as a model that does
+    /// not parse does; and a `--screenshot` run on a framebuffer egui-wgpu
+    /// cannot capture.
     pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> anyhow::Result<Self> {
         let render_state =
             cc.wgpu_render_state.as_ref().context("vts-studio needs eframe's wgpu renderer, which did not start")?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if startup.screenshot.is_some() && !crate::screenshot::capturable(render_state.target_format) {
+            anyhow::bail!(
+                "--screenshot cannot capture this window: its framebuffer is {:?}, and egui-wgpu captures only \
+                 Rgba8Unorm and Bgra8Unorm ones",
+                render_state.target_format
+            );
+        }
         render::install(render_state);
         let mut app = Self {
             studio: startup.studio,
@@ -57,37 +76,24 @@ impl StudioApp {
             #[cfg(target_arch = "wasm32")]
             dropped: std::sync::mpsc::channel(),
         };
-        if app.studio.loaded.is_some() {
-            if let Err(error) = app.upload(render_state) {
-                app.error = Some(format!("{error:#}"));
-            }
+        if let Some(loaded) = &app.studio.loaded {
+            upload(render_state, loaded)?;
             app.loaded_changed(&cc.egui_ctx);
         }
         Ok(app)
     }
 
-    /// Uploads the loaded model to the GPU; on failure the model is dropped,
-    /// since it could not be drawn.
-    fn upload(&mut self, render_state: &RenderState) -> anyhow::Result<()> {
-        let Some(loaded) = &self.studio.loaded else {
-            render::clear_model(render_state);
-            return Ok(());
-        };
-        let result = render::set_model(render_state, loaded.generation, loaded.puppet.rig())
-            .with_context(|| format!("cannot draw {}", loaded.source));
-        if result.is_err() {
-            self.studio.unload();
-        }
-        result
-    }
-
     /// Loads `model` (or reports why it could not be read) as the running
-    /// model.
+    /// model. The model replaces the running one only once it is uploaded,
+    /// so a model that fails to load or to upload leaves the running model,
+    /// its GPU side and the title as they were, and shows why.
     fn open(&mut self, ctx: &egui::Context, frame: &eframe::Frame, model: anyhow::Result<Model>, source: String) {
         let result = model.and_then(|model| {
-            self.studio.load(model, source.clone()).map_err(anyhow::Error::from)?;
+            let loaded = self.studio.prepare(model, source.clone())?;
             let render_state = frame.wgpu_render_state().context("no wgpu renderer")?;
-            self.upload(render_state)
+            upload(render_state, &loaded)?;
+            self.studio.commit(loaded);
+            Ok(())
         });
         match result {
             Ok(()) => {
@@ -102,13 +108,14 @@ impl StudioApp {
         self.studio.touch(ctx.input(|i| i.time));
     }
 
-    fn loaded_changed(&self, ctx: &egui::Context) {
+    fn loaded_changed(&mut self, ctx: &egui::Context) {
         let title = match &self.studio.loaded {
             Some(loaded) => format!("{} — vts-studio", loaded.puppet.rig().model().name),
             None => "vts-studio".to_owned(),
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
-        self.companion.fit(ctx, self.framing());
+        let framing = self.framing();
+        self.companion.fit(ctx, framing);
     }
 
     fn framing(&self) -> Option<vts_model::Rect> {
@@ -211,16 +218,24 @@ impl StudioApp {
             .show(ui, |ui| {
                 let response = self.puppet_view(ui, egui::Sense::click_and_drag());
                 if self.studio.loaded.is_none() {
-                    companion::empty_hint(ui, response.rect);
+                    companion::empty_hint(ui, response.rect, "Drop a .vts.json model here");
+                } else if self.studio.shows_nothing() {
+                    companion::empty_hint(ui, response.rect, "This model shows no part");
+                }
+                if let Some(error) = &self.error
+                    && companion::error_banner(ui.ctx(), response.rect, error)
+                {
+                    self.error = None;
                 }
                 self.companion.interact(ui, &response)
             })
             .inner;
         let ctx = ui.ctx();
+        let framing = self.framing();
         match action {
             Some(Action::Resize(size)) => {
                 self.companion.size = size;
-                self.companion.fit(ctx, self.framing());
+                self.companion.fit(ctx, framing);
             }
             Some(Action::Leave) => self.companion.leave(ctx),
             Some(Action::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -245,14 +260,16 @@ impl eframe::App for StudioApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
             self.open_dialog(&ctx, frame);
         }
+        let framing = self.framing();
         #[cfg(not(target_arch = "wasm32"))]
         if self.screenshot.as_ref().is_some_and(Screenshot::toggle_now) {
             if self.companion.active {
                 self.companion.leave(&ctx);
             } else {
-                self.companion.enter(&ctx, self.framing());
+                self.companion.enter(&ctx, framing);
             }
         }
+        self.companion.refit_when_settled(&ctx, framing);
 
         if self.companion.active {
             self.companion(ui);
@@ -290,6 +307,13 @@ impl eframe::App for StudioApp {
     }
 }
 
+/// Uploads `loaded`'s rig as the puppet's GPU side; on failure the running
+/// model's GPU side stays.
+fn upload(render_state: &RenderState, loaded: &Loaded) -> anyhow::Result<()> {
+    render::set_model(render_state, loaded.generation, loaded.puppet.rig())
+        .with_context(|| format!("cannot draw {}", loaded.source))
+}
+
 /// A path's file name for the title and messages.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn display_name(path: &std::path::Path) -> String {
@@ -307,9 +331,14 @@ mod tests {
     /// The whole app on a headless wgpu device, `size` points large, with
     /// the small test model (red quads) loaded and idle motion off.
     fn harness(size: egui::Vec2) -> Harness<'static, StudioApp> {
+        harness_with(small_model(), size)
+    }
+
+    /// [`harness`] with `model` loaded as `small.vts.json`.
+    fn harness_with(model: Model, size: egui::Vec2) -> Harness<'static, StudioApp> {
         let mut studio = Studio::new(Some(1));
         studio.idle_on_load = false;
-        studio.load(small_model(), "small.vts.json").unwrap();
+        studio.load(model, "small.vts.json").unwrap();
         let startup = Startup { studio, companion: Companion::new(false), screenshot: None };
         let mut harness = Harness::builder()
             .with_size(size)
@@ -327,6 +356,57 @@ mod tests {
     /// mode resizes it with `ViewportCommand::InnerSize`).
     fn window(harness: &Harness<'_, StudioApp>) -> egui::Rect {
         harness.ctx.content_rect()
+    }
+
+    /// The small model with page 0 cut after its PNG header: it validates
+    /// (validation reads only the header) but cannot be decoded.
+    fn broken_model() -> Model {
+        let mut model = small_model();
+        model.textures[0].png.truncate(33);
+        model.validate().expect("the header still validates");
+        model
+    }
+
+    /// Saves `model` to a fresh file named `name` and returns its path.
+    fn saved(model: &Model, name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vts-studio-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        model.save(&path).unwrap();
+        path
+    }
+
+    /// A file dropped on the window, as the native integration hands it on.
+    #[derive(Debug)]
+    struct Dropped(std::path::PathBuf);
+
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Drops the file at `path` on the window and runs one frame.
+    fn drop_file(harness: &mut Harness<'_, StudioApp>, path: &std::path::Path) {
+        harness.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(path.to_owned())));
+        harness.step();
+    }
+
+    /// The title commands the last frame sent.
+    fn titles(harness: &Harness<'_, StudioApp>) -> Vec<String> {
+        let output = harness.output().viewport_output.get(&egui::ViewportId::ROOT);
+        output
+            .into_iter()
+            .flat_map(|v| &v.commands)
+            .filter_map(|c| match c {
+                egui::ViewportCommand::Title(title) => Some(title.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn right_click(harness: &mut Harness<'_, StudioApp>, at: egui::Pos2) {
@@ -383,7 +463,15 @@ mod tests {
         harness.run_steps(2);
         assert!(harness.state().companion.active);
 
+        // With the menu open, Esc only closes the menu.
         let centre = window(&harness).center();
+        right_click(&mut harness, centre);
+        harness.get_by_label("Large");
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Large").is_none(), "Esc closed the menu");
+        assert!(harness.state().companion.active, "and stayed in companion mode");
+
         right_click(&mut harness, centre);
         harness.get_by_label("Large").click();
         harness.run_steps(2);
@@ -402,6 +490,110 @@ mod tests {
         harness.key_press(egui::Key::Escape);
         harness.run_steps(2);
         assert!(!harness.state().companion.active, "Esc leaves companion mode");
+    }
+
+    /// rig.md section 5: a failed load shows its error and keeps the running
+    /// model. A page that cannot be decoded fails only at the GPU upload,
+    /// after the model has parsed and been set up.
+    #[test]
+    fn a_model_that_fails_to_upload_keeps_the_running_model_its_picture_and_title() {
+        let mut harness = harness(egui::vec2(900.0, 600.0));
+        let ppp = harness.ctx.pixels_per_point();
+        let centre = egui::pos2(360.0 + (900.0 - 360.0) / 2.0, 300.0);
+        let broken = saved(&broken_model(), "broken.vts.json");
+        drop_file(&mut harness, &broken);
+        let state = harness.state();
+        assert_eq!(state.studio.loaded.as_ref().map(|l| l.source.as_str()), Some("small.vts.json"));
+        let error = state.error.clone().expect("the error is shown");
+        assert!(error.contains("cannot draw broken.vts.json: texture page 0 cannot be decoded"), "{error}");
+        assert_eq!(error.matches("cannot encode or decode a PNG texture").count(), 1, "each cause once: {error}");
+        assert!(titles(&harness).is_empty(), "the title stays: {:?}", titles(&harness));
+        harness.get_by_label_contains("texture page 0 cannot be decoded");
+        harness.run_steps(2);
+        if let Ok(image) = harness.render() {
+            assert_eq!(pixel(&image, centre, ppp), [255, 0, 0, 255], "the running model is still drawn");
+        }
+
+        // A good model still loads afterwards, and clears the error.
+        let mut other = small_model();
+        other.name = "other".into();
+        let good = saved(&other, "other.vts.json");
+        drop_file(&mut harness, &good);
+        assert_eq!(harness.state().studio.loaded.as_ref().unwrap().source, "other.vts.json");
+        assert!(harness.state().error.is_none());
+        assert_eq!(titles(&harness), ["other — vts-studio"]);
+        for path in [broken, good] {
+            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        }
+    }
+
+    /// A model given on the command line that cannot be drawn fails the
+    /// app (and so a `--screenshot` run) instead of opening an empty window.
+    #[test]
+    fn a_startup_model_that_cannot_be_drawn_fails_the_app() {
+        let mut studio = Studio::new(Some(1));
+        studio.load(broken_model(), "broken.vts.json").unwrap();
+        let startup = Startup { studio, companion: Companion::new(false), screenshot: None };
+        let mut failure = None;
+        let harness = Harness::builder().wgpu().build_eframe(|cc| {
+            StudioApp::new(cc, startup).unwrap_or_else(|error| {
+                failure = Some(format!("{error:#}"));
+                let empty =
+                    Startup { studio: Studio::new(Some(1)), companion: Companion::new(false), screenshot: None };
+                StudioApp::new(cc, empty).expect("the app starts without a model")
+            })
+        });
+        drop(harness);
+        let failure = failure.expect("the broken startup model is an error");
+        assert!(failure.starts_with("cannot draw broken.vts.json: texture page 0 cannot be decoded"), "{failure}");
+    }
+
+    /// Companion mode has no side panel: a failed load shows its error over
+    /// the window until clicked, and the running model stays.
+    #[test]
+    fn companion_mode_shows_load_errors_until_clicked() {
+        let mut harness = harness(egui::vec2(900.0, 600.0));
+        harness.get_by_label("Companion mode").click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Click to dismiss").is_none(), "no error yet");
+        let broken = saved(&broken_model(), "broken.vts.json");
+        drop_file(&mut harness, &broken);
+        harness.run_steps(2);
+        assert!(harness.state().companion.active);
+        assert_eq!(harness.state().studio.loaded.as_ref().unwrap().source, "small.vts.json");
+        harness.get_by_label_contains("texture page 0 cannot be decoded");
+        if let Ok(image) = harness.render() {
+            let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workspace/out/studio");
+            if std::fs::create_dir_all(&out).is_ok() {
+                image.save(out.join("kittest-companion-error.png")).ok();
+            }
+        }
+        harness.get_by_label("Click to dismiss").click();
+        harness.run_steps(2);
+        assert!(harness.state().error.is_none(), "dismissed");
+        assert!(harness.query_by_label("Click to dismiss").is_none());
+        assert!(harness.state().companion.active, "the click did not leave companion mode");
+        std::fs::remove_dir_all(broken.parent().unwrap()).ok();
+    }
+
+    /// A model whose parts are all invisible gets the hint card in companion
+    /// mode, like an empty window, instead of a fully transparent window.
+    #[test]
+    fn a_companion_window_of_an_invisible_model_shows_the_hint() {
+        let mut hidden = small_model();
+        for part in &mut hidden.parts {
+            part.opacity = 0.0;
+        }
+        let mut harness = harness_with(hidden, egui::vec2(900.0, 600.0));
+        let ppp = harness.ctx.pixels_per_point();
+        harness.get_by_label("Companion mode").click();
+        harness.run_steps(2);
+        let Ok(image) = harness.render() else {
+            return eprintln!("skipped: no graphics adapter");
+        };
+        let rect = window(&harness);
+        assert!(pixel(&image, rect.center(), ppp)[3] > 128, "the card is drawn");
+        assert_eq!(pixel(&image, egui::pos2(2.0, 2.0), ppp)[3], 0, "outside the card stays see-through");
     }
 
     #[test]

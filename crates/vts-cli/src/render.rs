@@ -99,7 +99,11 @@ pub fn run(args: &RenderArgs) -> Result<()> {
         let image = gpu.render(&rig.evaluate(&base), &options)?;
         RgbaImage::from_raw(image.width, image.height, image.rgba).context("render size")?
     };
-    image.save(&args.out).with_context(|| format!("cannot write {}", args.out.display()))?;
+    // PNG whatever the file is named: `save` would pick the format from the
+    // extension and fail on any other (after all the cells were rendered).
+    image
+        .save_with_format(&args.out, image::ImageFormat::Png)
+        .with_context(|| format!("cannot write {}", args.out.display()))?;
     println!("{}x{} px → {}", image.width(), image.height(), args.out.display());
     Ok(())
 }
@@ -174,7 +178,9 @@ fn parse_background(s: &str) -> Result<[f32; 4], String> {
         return Ok([0.0; 4]);
     }
     let bad = || format!("expected #rrggbb or transparent, found {s:?}");
-    let hex = s.strip_prefix('#').filter(|h| h.len() == 6 && h.is_ascii()).ok_or_else(bad)?;
+    // Hex digits only: `from_str_radix` alone would also take a sign (`+f`).
+    let hex =
+        s.strip_prefix('#').filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(bad)?;
     let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map(|c| f32::from(c) / 255.0).map_err(|_| bad());
     Ok([channel(0)?, channel(2)?, channel(4)?, 1.0])
 }
@@ -215,6 +221,8 @@ mod tests {
         assert!(parse_background("#gg0000").is_err());
         assert!(parse_background("#ff8000aa").is_err());
         assert!(parse_background("#é0000").is_err());
+        assert!(parse_background("#+f+a+0").is_err(), "a sign is not a hex digit");
+        assert!(parse_background("# f a 0").is_err());
     }
 
     #[test]
@@ -273,7 +281,8 @@ mod tests {
         });
         let path = dir.join("dot.vts.json");
         model.save(&path).unwrap();
-        let out = dir.join("sheet.png");
+        // No .png extension: the output is a PNG whatever its name.
+        let out = dir.join("sheet.out");
         let args = RenderArgs {
             model: path,
             out: out.clone(),
@@ -291,7 +300,9 @@ mod tests {
             Err(e) => panic!("{e:?}"),
         }
         // Neutral and the two head turns, in one row.
-        let img = image::open(&out).unwrap().into_rgba8();
+        let img = image::load_from_memory_with_format(&std::fs::read(&out).unwrap(), image::ImageFormat::Png)
+            .expect("a PNG file")
+            .into_rgba8();
         assert_eq!(img.dimensions(), (3 * 16 + 2 * SHEET_GAP, 16));
         assert_eq!(img.get_pixel(8, 8), &Rgba([0, 0, 255, 255]));
         assert_eq!(img.get_pixel(1, 1), &Rgba([255, 255, 255, 255]));

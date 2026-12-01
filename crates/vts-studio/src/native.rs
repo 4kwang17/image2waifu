@@ -3,10 +3,13 @@
 //! eframe's native runner.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, anyhow, bail};
 use clap::Parser;
+use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetupCreateNew};
 use vts_model::Model;
+use vts_render::wgpu;
 
 use crate::app::{Startup, StudioApp, display_name};
 use crate::companion::Companion;
@@ -40,6 +43,10 @@ pub struct Args {
     /// screenshot run, to check the switch in a real window.
     #[arg(long, value_name = "N", hide = true, requires = "screenshot")]
     pub toggle_companion_at: Option<u32>,
+    /// Start the editor maximized (with `--toggle-companion-at`, to check
+    /// that companion mode leaves a maximized window).
+    #[arg(long, hide = true, conflicts_with = "companion")]
+    pub maximized: bool,
 }
 
 pub fn main() -> anyhow::Result<()> {
@@ -56,17 +63,40 @@ pub fn main() -> anyhow::Result<()> {
         studio.load(model, display_name(path)).with_context(|| format!("cannot run {}", path.display()))?;
     }
     let companion = Companion::new(args.companion);
-    let viewport = companion.root_viewport(studio.loaded.as_ref().map(|l| l.framing));
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    let mut viewport = companion.root_viewport(studio.loaded.as_ref().map(|l| l.framing));
+    if args.maximized {
+        viewport = viewport.with_maximized(true);
+    }
+    let options = eframe::NativeOptions { viewport, wgpu_options: wgpu_options(), ..Default::default() };
 
     let outcome = Outcome::default();
     let screenshot = args
         .screenshot
         .clone()
         .map(|path| Screenshot::new(path, args.frames, args.toggle_companion_at, outcome.clone()));
+    if let Some(screenshot) = &screenshot {
+        screenshot.spawn_watchdog();
+    }
     let startup = Startup { studio, companion, screenshot };
-    eframe::run_native("vts-studio", options, Box::new(|cc| Ok(Box::new(StudioApp::new(cc, startup)?))))
-        .map_err(|e| anyhow!("the window failed: {e}"))?;
+    // eframe flattens the app's error into one line; keep it whole.
+    let startup_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::default();
+    let slot = Arc::clone(&startup_error);
+    let run = eframe::run_native(
+        "vts-studio",
+        options,
+        Box::new(move |cc| match StudioApp::new(cc, startup) {
+            Ok(app) => Ok(Box::new(app)),
+            Err(error) => {
+                let message = format!("{error:#}");
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                Err(message.into())
+            }
+        }),
+    );
+    if let Some(error) = startup_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Err(error);
+    }
+    run.map_err(|e| anyhow!("the window failed: {e}"))?;
 
     if args.screenshot.is_some() {
         match outcome.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -78,9 +108,72 @@ pub fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// eframe's wgpu setup: the device limits vts-render is written against
+/// (WebGL2's, with the adapter's texture sizes, rather than egui's default
+/// with 8192 px textures), so the viewer checks what the web build needs
+/// and opens every model `vts render` can; and on Windows a DX12 swapchain
+/// that can be transparent for companion mode (`WGPU_BACKEND` and
+/// `WGPU_DX12_PRESENTATION_SYSTEM` still override both choices).
+fn wgpu_options() -> WgpuConfiguration {
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("vts-studio"),
+        required_limits: vts_render::required_limits(&adapter.limits()),
+        ..Default::default()
+    });
+    let instance = &mut setup.instance_descriptor;
+    // wgpu's default DX12 swapchain is made from the window handle and only
+    // offers an opaque alpha mode, so the companion window would show its
+    // cleared background; one made from a DirectComposition visual can be
+    // transparent.
+    instance.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual.with_env();
+    if let Some(backends) = default_backends(cfg!(windows), wgpu::Backends::from_env()) {
+        instance.backends = backends;
+    }
+    WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() }
+}
+
+/// The backends to offer instead of egui-wgpu's default, if any: on
+/// Windows DX12 (and GL as a fallback) without Vulkan, which wgpu would
+/// otherwise prefer and whose Windows swapchains are opaque, unless
+/// `WGPU_BACKEND` (`from_env`) chose.
+fn default_backends(windows: bool, from_env: Option<wgpu::Backends>) -> Option<wgpu::Backends> {
+    (windows && from_env.is_none()).then_some(wgpu::Backends::DX12 | wgpu::Backends::GL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wgpu_setup_asks_for_a_transparent_dx12_swapchain_and_webgl2_limits() {
+        let options = wgpu_options();
+        let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &options.wgpu_setup else {
+            panic!("a new wgpu setup");
+        };
+        if std::env::var_os("WGPU_DX12_PRESENTATION_SYSTEM").is_none() {
+            let dx12 = &setup.instance_descriptor.backend_options.dx12;
+            assert_eq!(dx12.presentation_system, wgpu::Dx12SwapchainKind::DxgiFromVisual);
+        }
+        assert_eq!(default_backends(true, None), Some(wgpu::Backends::DX12 | wgpu::Backends::GL));
+        assert_eq!(default_backends(true, Some(wgpu::Backends::VULKAN)), None, "WGPU_BACKEND wins");
+        assert_eq!(default_backends(false, None), None, "egui-wgpu's default elsewhere");
+
+        let adapter = pollster::block_on(async {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.ok()
+        });
+        let Some(adapter) = adapter else {
+            return eprintln!("skipped the device check: no graphics adapter");
+        };
+        let descriptor = (setup.device_descriptor)(&adapter);
+        assert_eq!(descriptor.required_limits, vts_render::required_limits(&adapter.limits()));
+        assert!(
+            descriptor.required_limits.max_texture_dimension_2d >= 8192,
+            "at least egui's own 8192: {:?}",
+            descriptor.required_limits.max_texture_dimension_2d
+        );
+    }
 
     #[test]
     fn parses_the_screenshot_flags() {
@@ -96,5 +189,7 @@ mod tests {
         let args =
             Args::try_parse_from(["vts-studio", "--screenshot", "o.png", "--toggle-companion-at", "10"]).unwrap();
         assert_eq!(args.toggle_companion_at, Some(10));
+        assert!(Args::try_parse_from(["vts-studio", "--maximized"]).unwrap().maximized);
+        assert!(Args::try_parse_from(["vts-studio", "--maximized", "--companion"]).is_err());
     }
 }

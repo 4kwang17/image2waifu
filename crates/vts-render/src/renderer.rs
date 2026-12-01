@@ -30,6 +30,16 @@ const PART_UNIFORM_SIZE: u64 = 16;
 /// Bytes of one vertex position or UV, `[f32; 2]`.
 const VERTEX_SIZE: u64 = 8;
 
+/// The GPU index format. The model's indices are `u16`, but WebGL2 always
+/// treats the format's largest value as a primitive restart, even in
+/// triangle lists (WebGL 2.0 section 5.18), so a part with 65 536 vertices
+/// would lose every triangle that uses vertex 65 535 in the browser. Widened
+/// to `u32`, no model index can reach the restart value.
+const INDEX_FORMAT: wgpu::IndexFormat = wgpu::IndexFormat::Uint32;
+
+/// Bytes of one index in [`INDEX_FORMAT`].
+const INDEX_SIZE: u64 = 4;
+
 /// The highest stencil reference a clip group can take before the stencil is
 /// reset (an 8-bit stencil).
 const MAX_STENCIL_REFERENCE: u32 = 255;
@@ -58,7 +68,11 @@ pub struct Renderer {
     pages: Vec<wgpu::BindGroup>,
     /// `None` for a model without parts: nothing to upload or draw.
     geometry: Option<Geometry>,
+    /// Indexed by part, like the frame's opacities and the clip masks.
     parts: Vec<PartDraw>,
+    /// Part indices back to front ([`Rig::draw_order`]), kept apart from
+    /// the part indices so a draw order other than `0..parts` stays right.
+    order: Vec<usize>,
     vertex_count: usize,
     /// Bytes between per-part uniform slots: [`PART_UNIFORM_SIZE`] rounded up
     /// to the device's `min_uniform_buffer_offset_alignment` (256 on WebGL2).
@@ -95,7 +109,10 @@ struct PartDraw {
     page: usize,
     /// Byte range of the part's vertices in the position and UV buffers.
     vertices: Range<u64>,
-    /// Byte range of the part's `u16` indices in the index buffer.
+    /// The part's vertex count, checked against each frame.
+    vertex_count: usize,
+    /// Byte range of the part's indices ([`INDEX_FORMAT`]) in the index
+    /// buffer.
     indices: Range<u64>,
     index_count: u32,
     masks: Vec<usize>,
@@ -205,6 +222,7 @@ impl Renderer {
             pages: Vec::new(),
             geometry: None,
             parts: Vec::new(),
+            order: rig.draw_order().collect(),
             vertex_count: rig.vertex_count(),
             slot,
             opacities: vec![0.0; part_count],
@@ -238,26 +256,23 @@ impl Renderer {
             }));
         }
 
-        // One UV and one index array for all parts. Each part's indices
-        // start on a 4-byte boundary (an odd count is padded), and its
-        // vertices are bound as a slice of the shared buffers, so its own
-        // u16 indices work with `base_vertex = 0` (WebGL2 has no base
-        // vertex, and offset indices would overflow u16).
+        // One UV and one index array for all parts, in part order (the
+        // frame's positions are too). Each part's vertices are bound as a
+        // slice of the shared buffers, so its own indices work with
+        // `base_vertex = 0` (WebGL2 has no base vertex).
         let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(rig.vertex_count());
-        let mut indices: Vec<u16> = Vec::new();
-        for i in rig.draw_order() {
+        let mut indices: Vec<u32> = Vec::new();
+        for i in 0..part_count {
             let mesh = rig.mesh(i);
             uvs.extend_from_slice(&mesh.uvs);
-            if indices.len() % 2 == 1 {
-                indices.push(0);
-            }
             let start = indices.len() as u64;
-            indices.extend_from_slice(&mesh.indices);
+            indices.extend(mesh.indices.iter().map(|&k| u32::from(k)));
             let vertices = rig.vertex_range(i);
             renderer.parts.push(PartDraw {
                 page: mesh.texture as usize,
                 vertices: vertices.start as u64 * VERTEX_SIZE..vertices.end as u64 * VERTEX_SIZE,
-                indices: start * 2..indices.len() as u64 * 2,
+                vertex_count: vertices.len(),
+                indices: start * INDEX_SIZE..indices.len() as u64 * INDEX_SIZE,
                 index_count: mesh.indices.len() as u32,
                 masks: rig.clip_masks(i).to_vec(),
             });
@@ -290,10 +305,14 @@ impl Renderer {
     /// # Errors
     ///
     /// [`RenderError::FrameMismatch`] for a frame of another model (its
-    /// vertex or part count differs); after a model swap, build a new
-    /// renderer.
+    /// vertex or part count differs, or a part's vertex count does); after
+    /// a model swap, build a new renderer. A frame of another model with
+    /// the very same counts is not detected.
     pub fn prepare(&mut self, queue: &wgpu::Queue, frame: &Frame, view: &View) -> Result<(), RenderError> {
-        if frame.positions().len() != self.vertex_count || frame.part_count() != self.parts.len() {
+        let fits = frame.positions().len() == self.vertex_count
+            && frame.part_count() == self.parts.len()
+            && self.parts.iter().enumerate().all(|(i, part)| frame.part(i).positions.len() == part.vertex_count);
+        if !fits {
             return Err(RenderError::FrameMismatch {
                 vertices: frame.positions().len(),
                 parts: frame.part_count(),
@@ -351,7 +370,8 @@ impl Renderer {
         };
         let covers = |mask: usize| self.opacities[mask] >= MASK_ALPHA_CUTOFF;
         let mut reference = 0;
-        for (i, part) in self.parts.iter().enumerate() {
+        for &i in &self.order {
+            let part = &self.parts[i];
             // Frame opacities are finite and clamped to 0..=1.
             if self.opacities[i] <= 0.0 {
                 continue;
@@ -387,7 +407,7 @@ impl Renderer {
         pass.set_bind_group(1, &self.pages[part.page], &[]);
         pass.set_vertex_buffer(0, geometry.positions.slice(part.vertices.clone()));
         pass.set_vertex_buffer(1, geometry.uvs.slice(part.vertices.clone()));
-        pass.set_index_buffer(geometry.indices.slice(part.indices.clone()), wgpu::IndexFormat::Uint16);
+        pass.set_index_buffer(geometry.indices.slice(part.indices.clone()), INDEX_FORMAT);
         pass.draw_indexed(0..part.index_count, 0, 0..1);
     }
 }
@@ -541,4 +561,21 @@ fn upload_page(
 
 fn align_up(value: u32, alignment: u32) -> u32 {
     value.div_ceil(alignment.max(1)) * alignment.max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_model_index_can_be_the_primitive_restart_value() {
+        // WebGL2 restarts primitives at the index format's largest value in
+        // every topology; model indices go up to u16::MAX (65 536 vertices).
+        let restart = match INDEX_FORMAT {
+            wgpu::IndexFormat::Uint16 => u64::from(u16::MAX),
+            wgpu::IndexFormat::Uint32 => u64::from(u32::MAX),
+        };
+        assert!(u64::from(u16::MAX) < restart);
+        assert_eq!(INDEX_SIZE, INDEX_FORMAT.byte_size() as u64);
+    }
 }

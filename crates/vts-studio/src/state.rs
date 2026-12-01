@@ -164,18 +164,38 @@ impl Studio {
     }
 
     /// Replaces the running model with `model`, set up at rest. On error the
-    /// previous model keeps running.
+    /// previous model keeps running. For a model the GPU has not seen yet;
+    /// the app opens models with [`Studio::prepare`] and [`Studio::commit`].
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(dead_code, reason = "the web build has no startup model; it opens models through the app")
+    )]
     pub fn load(&mut self, model: Model, source: impl Into<String>) -> Result<&Loaded, EngineError> {
+        let loaded = self.prepare(model, source)?;
+        Ok(self.commit(loaded))
+    }
+
+    /// Sets `model` up at rest as [`Studio::load`] does, with a new
+    /// generation, but leaves the running model in place: the app commits
+    /// it ([`Studio::commit`]) only once its GPU side exists, so a model
+    /// that cannot be drawn never replaces one that can.
+    pub fn prepare(&mut self, model: Model, source: impl Into<String>) -> Result<Loaded, EngineError> {
         self.generation += 1;
         let mut loaded = Loaded::new(model, source.into(), self.seeds.next(), self.generation)?;
         loaded.puppet.set_idle_enabled(self.idle_on_load);
-        self.talk_clock = 0.0;
-        Ok(self.loaded.insert(loaded))
+        Ok(loaded)
     }
 
-    /// Drops the running model.
-    pub fn unload(&mut self) {
-        self.loaded = None;
+    /// Makes a [`Studio::prepare`]d model the running one.
+    pub fn commit(&mut self, loaded: Loaded) -> &Loaded {
+        self.talk_clock = 0.0;
+        self.loaded.insert(loaded)
+    }
+
+    /// Whether the running model shows nothing in its current frame (no
+    /// parts, or every part at opacity 0); false without a model.
+    pub fn shows_nothing(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| l.puppet.frame().opacities().iter().all(|&o| o <= 0.0))
     }
 
     /// Advances the puppet by `dt` seconds: applies the lip-sync input and,
@@ -337,9 +357,12 @@ fn gaze_origin(rig: &Rig) -> Option<[f32; 2]> {
 }
 
 /// A window size (logical points) that shows `area` at `height` points tall
-/// with its aspect kept, shrunk to fit inside `max` when given.
+/// with its aspect kept (square for an area without a positive, finite
+/// size), shrunk to fit inside `max` when given.
 pub fn fit_size(area: Rect, height: f32, max: Option<[f32; 2]>) -> [f32; 2] {
-    let aspect = if area.width > 0.0 && area.height > 0.0 { area.width / area.height } else { 1.0 };
+    let sized = area.width > 0.0 && area.height > 0.0 && area.width.is_finite() && area.height.is_finite();
+    let aspect = if sized { area.width / area.height } else { 1.0 };
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
     let mut size = [height * aspect, height];
     if let Some([mw, mh]) = max.filter(|[w, h]| *w > 0.0 && *h > 0.0) {
         let shrink = (mw / size[0]).min(mh / size[1]).min(1.0);
@@ -573,11 +596,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_prepared_model_replaces_the_running_one_only_when_committed() {
+        let mut studio = Studio::new(Some(1));
+        studio.lip_sync = LipSync::Talk;
+        studio.load(small_model(), "first").unwrap();
+        let first = studio.loaded.as_ref().unwrap().generation;
+        studio.step(0.5, None);
+        let next = studio.prepare(small_model(), "second").unwrap();
+        assert!(next.generation > first);
+        assert_eq!(studio.loaded.as_ref().unwrap().source, "first", "still running");
+        assert!(studio.talk_clock > 0.0, "the running model's talk clock is kept");
+        studio.commit(next);
+        assert_eq!(studio.loaded.as_ref().unwrap().source, "second");
+        assert_eq!(studio.talk_clock, 0.0);
+    }
+
+    #[test]
+    fn a_model_that_shows_nothing_is_noticed() {
+        let mut studio = Studio::new(Some(1));
+        assert!(!studio.shows_nothing(), "no model");
+        studio.load(small_model(), "small").unwrap();
+        assert!(!studio.shows_nothing());
+        let mut hidden = small_model();
+        for part in &mut hidden.parts {
+            part.opacity = 0.0;
+        }
+        studio.load(hidden, "hidden").unwrap();
+        assert!(studio.shows_nothing());
+    }
+
+    #[test]
     fn companion_sizes_keep_the_aspect_and_fit_the_monitor() {
         let area = Rect { x: 0.0, y: 0.0, width: 100.0, height: 200.0 };
         assert_eq!(fit_size(area, 400.0, None), [200.0, 400.0]);
         assert_eq!(fit_size(area, 400.0, Some([1000.0, 300.0])), [150.0, 300.0]);
         let flat = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
         assert_eq!(fit_size(flat, 300.0, None), [300.0, 300.0]);
+        // An infinite side gives no aspect: square, not infinitely wide.
+        let endless = Rect { x: 0.0, y: 0.0, width: f32::INFINITY, height: 10.0 };
+        assert_eq!(fit_size(endless, 300.0, None), [300.0, 300.0]);
+        let both = Rect { x: 0.0, y: 0.0, width: f32::INFINITY, height: f32::INFINITY };
+        assert_eq!(fit_size(both, 300.0, Some([200.0, 200.0])), [200.0, 200.0]);
+        // A ratio that overflows: 1e30 / 1e-30.
+        let thin = Rect { x: 0.0, y: 0.0, width: 1e30, height: 1e-30 };
+        assert_eq!(fit_size(thin, 300.0, None), [300.0, 300.0]);
     }
 }

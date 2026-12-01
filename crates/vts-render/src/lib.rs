@@ -12,11 +12,14 @@
 //! - [`View`]: which model area to show, fitted into the target.
 //! - [`render_image`] and [`Offscreen`] (native only): render to an
 //!   [`Image`] on a headless device, for `vts render` and tests.
+//! - [`catch_gpu_errors`] (native only): GPU errors as [`RenderError::Gpu`]
+//!   instead of wgpu's default handler, which panics.
 //!
 //! Everything the renderer does stays inside WebGL2's limits
-//! ([`required_limits`]): `u16` indices without base vertex, uniform buffers
-//! with 256-byte dynamic offsets, no storage buffers. The plan is section 4 of
-//! `docs/design/rig.md`.
+//! ([`required_limits`]): no base vertex, uniform buffers with 256-byte
+//! dynamic offsets, no storage buffers, and `u32` indices, so no index can
+//! be the primitive restart value WebGL2 always applies. The plan is
+//! section 4 of `docs/design/rig.md`.
 //!
 //! ```no_run
 //! # fn frame(device: &wgpu::Device, queue: &wgpu::Queue, rig: &vts_engine::Rig, target: &wgpu::TextureView)
@@ -66,6 +69,70 @@ pub use wgpu;
 /// The depth-stencil format of the passes [`Renderer::draw`] records into.
 /// Only the stencil is used, for clip masks; WebGL2 and WebGPU both have it.
 pub const DEPTH_STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
+
+/// Runs `f` inside error scopes for every kind of GPU error (validation, out
+/// of memory, internal), so none of them reaches wgpu's default
+/// uncaptured-error handler, which panics. Returns `f`'s own error first,
+/// else the first GPU error the scopes caught as [`RenderError::Gpu`].
+///
+/// Native only: it blocks on the scopes' results, which on the web arrive
+/// from the event loop. Error scopes belong to the calling thread, so call it
+/// on the thread that does the GPU work.
+///
+/// # Errors
+///
+/// `f`'s error, or [`RenderError::Gpu`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn catch_gpu_errors<T>(
+    device: &wgpu::Device,
+    f: impl FnOnce() -> Result<T, RenderError>,
+) -> Result<T, RenderError> {
+    let scopes = ErrorScopes::push(device);
+    let result = f();
+    let caught = scopes.pop();
+    match (result, caught) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Some(error)) => Err(RenderError::Gpu(error.to_string())),
+        (Ok(value), None) => Ok(value),
+    }
+}
+
+/// Every kind of error a wgpu error scope can catch.
+#[cfg(not(target_arch = "wasm32"))]
+const ERROR_FILTERS: [wgpu::ErrorFilter; 3] =
+    [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal];
+
+/// One error scope per [`ERROR_FILTERS`] entry, popped innermost first as
+/// wgpu requires (it panics on any other order), also when dropped early.
+#[cfg(not(target_arch = "wasm32"))]
+struct ErrorScopes(Vec<wgpu::ErrorScopeGuard>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ErrorScopes {
+    fn push(device: &wgpu::Device) -> Self {
+        Self(ERROR_FILTERS.iter().map(|&filter| device.push_error_scope(filter)).collect())
+    }
+
+    /// Pops every scope and returns the first error one of them caught.
+    fn pop(mut self) -> Option<wgpu::Error> {
+        let mut first = None;
+        while let Some(scope) = self.0.pop() {
+            let caught = pollster::block_on(scope.pop());
+            first = first.or(caught);
+        }
+        first
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ErrorScopes {
+    fn drop(&mut self) {
+        // A guard pops its scope when dropped; drop the innermost first.
+        while let Some(scope) = self.0.pop() {
+            drop(scope);
+        }
+    }
+}
 
 /// The device limits the renderer is written against: WebGL2's
 /// ([`wgpu::Limits::downlevel_webgl2_defaults`]) with the adapter's texture
@@ -131,8 +198,9 @@ pub struct Image {
 /// Why a model cannot be rendered.
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
-    /// An atlas page's PNG data is corrupt.
-    #[error("texture page {page} cannot be decoded: {source}")]
+    /// An atlas page's PNG data is corrupt. The decoder's message is the
+    /// error's source, not part of its text, so error chains print it once.
+    #[error("texture page {page} cannot be decoded")]
     Texture {
         page: usize,
         #[source]
@@ -141,10 +209,12 @@ pub enum RenderError {
     /// An atlas page is larger than the device supports.
     #[error("texture page {page} is {width}x{height} px; this device supports at most {max} px per side")]
     TextureTooLarge { page: usize, width: u32, height: u32, max: u32 },
-    /// [`Renderer::prepare`] got a frame of another model.
+    /// [`Renderer::prepare`] got a frame of another model: its vertex or part
+    /// count differs, or a part's vertex count does.
     #[error(
         "the frame has {vertices} vertices in {parts} parts, but the renderer was built for \
-         {expected_vertices} vertices in {expected_parts} parts (a frame of another model?)"
+         {expected_vertices} vertices in {expected_parts} parts, each part with as many vertices as \
+         uploaded (a frame of another model?)"
     )]
     FrameMismatch { vertices: usize, parts: usize, expected_vertices: usize, expected_parts: usize },
     /// An output size of 0 or beyond the device's texture limit.
@@ -154,10 +224,92 @@ pub enum RenderError {
     /// lavapipe or llvmpipe) is available.
     #[error("no graphics adapter is available: {0}")]
     NoAdapter(String),
+    /// `WGPU_ADAPTER_NAME` names no adapter of this machine: a setup error,
+    /// not a missing GPU, so tests that skip without an adapter fail on it.
+    #[error("WGPU_ADAPTER_NAME={name:?} matches none of this machine's adapters: {available:?}")]
+    AdapterNotFound { name: String, available: Vec<String> },
     /// The adapter refused to create a device.
     #[error("cannot create a graphics device: {0}")]
     Device(String),
     /// The GPU reported an error while rendering or reading back.
     #[error("the GPU reported an error: {0}")]
     Gpu(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    #[test]
+    fn a_texture_error_prints_its_cause_once() {
+        let png = vec![0x89, b'P', b'N', b'G'];
+        let source = vts_model::Texture { width: 1, height: 1, png }.decode().unwrap_err();
+        let cause = source.to_string();
+        let error = RenderError::Texture { page: 2, source };
+        assert_eq!(error.to_string(), "texture page 2 cannot be decoded");
+        assert_eq!(error.source().map(ToString::to_string), Some(cause));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn error_scopes_catch_every_kind_of_gpu_error() {
+        // The match has no wildcard: a new kind of error makes this fail to
+        // compile until it is caught too.
+        let kind = |filter: wgpu::ErrorFilter| match filter {
+            wgpu::ErrorFilter::Validation => 0,
+            wgpu::ErrorFilter::OutOfMemory => 1,
+            wgpu::ErrorFilter::Internal => 2,
+        };
+        let mut kinds: Vec<usize> = ERROR_FILTERS.iter().map(|&f| kind(f)).collect();
+        kinds.sort_unstable();
+        assert_eq!(kinds, [0, 1, 2]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn caught_gpu_errors_are_returned_and_the_scopes_stay_balanced() {
+        let Some(device) = test_device() else {
+            eprintln!("skipped: no graphics adapter");
+            return;
+        };
+        let too_big = device.limits().max_buffer_size + 4;
+        let make = || {
+            catch_gpu_errors(&device, || {
+                Ok(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("too big"),
+                    size: too_big,
+                    usage: wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }))
+            })
+        };
+        let error = make().unwrap_err();
+        assert!(matches!(&error, RenderError::Gpu(m) if m.contains("too big")), "{error}");
+        // `f`'s own error wins; then a clean run. Unbalanced scopes would
+        // panic or swallow the next error.
+        let own = catch_gpu_errors(&device, || -> Result<(), _> { Err(RenderError::NoAdapter("own".into())) });
+        assert!(matches!(own, Err(RenderError::NoAdapter(_))));
+        assert!(catch_gpu_errors(&device, || Ok(1)).is_ok());
+        assert!(make().is_err(), "the scopes still catch after earlier runs");
+        // An early return inside drops the scopes in the right order.
+        let early: Result<(), RenderError> = catch_gpu_errors(&device, || {
+            let _nested = ErrorScopes::push(&device);
+            Err(RenderError::Gpu("early".into()))
+        });
+        assert!(early.is_err());
+        assert!(make().is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_device() -> Option<wgpu::Device> {
+        pollster::block_on(async {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.ok()?;
+            let descriptor =
+                wgpu::DeviceDescriptor { required_limits: required_limits(&adapter.limits()), ..Default::default() };
+            adapter.request_device(&descriptor).await.ok().map(|(device, _)| device)
+        })
+    }
 }

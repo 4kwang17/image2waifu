@@ -63,7 +63,8 @@ impl PuppetGpu {
     }
 
     /// Uploads `rig` for frames of model `generation`, replacing the previous
-    /// model's renderer.
+    /// model's renderer. The new renderer is built first: when that fails,
+    /// the previous model's stays and keeps drawing its frames.
     pub fn set_model(
         &mut self,
         device: &wgpu::Device,
@@ -71,13 +72,9 @@ impl PuppetGpu {
         generation: u64,
         rig: &Rig,
     ) -> Result<(), RenderError> {
-        self.model = None;
-        self.model = Some((generation, Renderer::new(device, queue, rig, PUPPET_FORMAT)?));
+        let renderer = catch_gpu_errors(device, || Renderer::new(device, queue, rig, PUPPET_FORMAT))?;
+        self.model = Some((generation, renderer));
         Ok(())
-    }
-
-    pub fn clear_model(&mut self) {
-        self.model = None;
     }
 
     /// Renders `shot` into the offscreen target, recording into `encoder`.
@@ -105,7 +102,15 @@ impl PuppetGpu {
             return;
         }
         if self.target.as_ref().is_none_or(|t| t.size != size) {
-            self.target = Some(Target::new(device, &self.blit, size));
+            // Free the old target before allocating its successor.
+            self.target = None;
+            match catch_gpu_errors(device, || Ok(Target::new(device, &self.blit, size))) {
+                Ok(target) => self.target = Some(target),
+                Err(error) => {
+                    log::warn!("puppet view of {}x{} px skipped: {error}", size[0], size[1]);
+                    return;
+                }
+            }
         }
         let Some(target) = &self.target else {
             return;
@@ -282,11 +287,19 @@ pub fn set_model(render_state: &RenderState, generation: u64, rig: &Rig) -> Resu
     gpu.set_model(&render_state.device, &render_state.queue, generation, rig)
 }
 
-/// Frees the current model's GPU resources.
-pub fn clear_model(render_state: &RenderState) {
-    if let Some(gpu) = render_state.renderer.write().callback_resources.get_mut::<PuppetGpu>() {
-        gpu.clear_model();
-    }
+/// Runs GPU work `f`, with GPU errors (validation, out of memory) coming
+/// back as [`RenderError::Gpu`] instead of reaching wgpu's default handler,
+/// which panics.
+#[cfg(not(target_arch = "wasm32"))]
+fn catch_gpu_errors<T>(device: &wgpu::Device, f: impl FnOnce() -> Result<T, RenderError>) -> Result<T, RenderError> {
+    vts_render::catch_gpu_errors(device, f)
+}
+
+/// On the web, error scopes report from the event loop, so `f` runs
+/// without them and GPU errors stay with wgpu's handler.
+#[cfg(target_arch = "wasm32")]
+fn catch_gpu_errors<T>(_device: &wgpu::Device, f: impl FnOnce() -> Result<T, RenderError>) -> Result<T, RenderError> {
+    f()
 }
 
 /// Paints `frame` of model `generation` over `rect`, showing `area` of the
@@ -517,6 +530,31 @@ mod tests {
                 .collect();
             assert!(close(got, [expected[0], expected[1], expected[2], 255], 2), "{format:?}: {got:?} vs {expected:?}");
         }
+    }
+
+    /// A model whose page cannot be decoded fails to upload and leaves the
+    /// running model's renderer drawing.
+    #[test]
+    fn a_failed_upload_keeps_the_running_models_renderer() {
+        let Some((device, queue)) = device() else {
+            eprintln!("skipped: no graphics adapter");
+            return;
+        };
+        let puppet = Puppet::new(small_model(), 1).unwrap();
+        let mut gpu = PuppetGpu::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        gpu.set_model(&device, &queue, 1, puppet.rig()).unwrap();
+        let mut broken = small_model();
+        // Signature and header only: validation passes, decoding does not.
+        broken.textures[0].png.truncate(33);
+        let broken = Puppet::new(broken, 1).unwrap();
+        let error = gpu.set_model(&device, &queue, 2, broken.rig()).unwrap_err();
+        assert!(matches!(error, RenderError::Texture { page: 0, .. }), "{error}");
+        let area = Rect { x: 0.0, y: 0.0, width: 200.0, height: 300.0 };
+        let shot = PuppetShot { generation: 1, frame: puppet.frame().clone(), area, size: [20, 30] };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        gpu.render(&device, &queue, &mut encoder, &shot);
+        assert!(gpu.drawn, "the first model still draws");
+        queue.submit([encoder.finish()]);
     }
 
     #[test]

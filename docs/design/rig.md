@@ -1006,29 +1006,45 @@ aspect-preserving view fit are ported from Iki's `player.ts` and `view.ts`.
   on the CPU (2 × 2 box filter on premultiplied texels; an odd last row or
   column is averaged in; the sampler's `lod_max_clamp` is 3, matching the
   atlas's 8 px sprite gaps) and uploaded as `Rgba8Unorm`; one index buffer,
-  one UV buffer and one position buffer for all parts, drawn per part by
-  binding that part's slices of the vertex buffers (`set_vertex_buffer(..,
-  slice)`, the slice from `Rig::vertex_range(i)`) with the part's own `u16`
-  indices and `base_vertex = 0` — WebGL2 has no base vertex, and offsetting
-  the indices would overflow `u16` past 65 536 model vertices. Each part's
-  indices start on a 4-byte boundary (an odd count is padded). `new` returns
-  an error, not a panic, for a page that fails to decode or exceeds the
-  device's `max_texture_dimension_2d` (validation reads only the PNG header,
-  1.4). Bind groups: per page `{texture, sampler (linear, mipmapped, clamp
-  to edge)}`; shared `{view uniform, per-part uniform with dynamic offset}`.
+  one UV buffer and one position buffer for all parts, in part order,
+  drawn per part by binding that part's slices of the vertex buffers
+  (`set_vertex_buffer(.., slice)`, the slice from `Rig::vertex_range(i)`)
+  with the part's own indices and `base_vertex = 0` — WebGL2 has no base
+  vertex. The indices are widened to `u32` on upload *(revised after
+  review: they were uploaded as `u16`)*: WebGL2 always treats the index
+  format's largest value as a primitive restart, in triangle lists too
+  (WebGL 2.0 section 5.18), and a part may have 65 536 vertices (1.11), so
+  every triangle using vertex 65 535 would vanish in the browser; no model
+  index reaches `u32::MAX`. Parts are kept by part index (the frame's
+  opacities and the clip masks use it) and drawn in `Rig::draw_order()`,
+  so a draw order other than `0..parts` (draw-order keyforms, 6) needs no
+  change here. `new` returns an error, not a panic, for a page that fails
+  to decode or exceeds the device's `max_texture_dimension_2d` (validation
+  reads only the PNG header, 1.4); the decoder's message is the error's
+  source, not part of its text, so error chains print it once. Bind
+  groups: per page `{texture, sampler (linear, mipmapped, clamp to
+  edge)}`; shared `{view uniform, per-part uniform with dynamic offset}`.
   A model with no parts uploads no textures or geometry and draws nothing.
 - **Per frame** (`prepare(&mut self, &Queue, &Frame, &View)`): all positions
   in one `write_buffer(.., cast_slice(frame.positions()))`, after checking
-  that the frame's vertex and part counts are the uploaded ones (a frame of
-  another model is `RenderError::FrameMismatch`; after a model swap the
-  viewer builds a new renderer); per-part uniforms (opacity, padded to
+  that the frame's vertex and part counts and each part's vertex count are
+  the uploaded ones (a frame of another model is
+  `RenderError::FrameMismatch`; after a model swap the viewer builds a new
+  renderer). A frame of another model with the very same counts (the same
+  layer set rigged again with other options) still passes; closing that
+  needs a cheap identity on `Frame`, such as the rig's shared `starts`
+  array, which is the engine's to expose (deferred; the viewer's model
+  generation already guards it). Per-part uniforms (opacity, padded to
   `vec4<f32>`, each slot aligned to `min_uniform_buffer_offset_alignment`,
   256 B on WebGL2) in one dynamic-offset buffer — WebGL2 has no storage
   buffers. `View { area: Rect, target_size: [u32; 2] }` maps a model rect
   (`View::canvas` for the whole canvas) to the target with aspect-preserving
   fit, centred, and a `y` flip into clip space; `to_target` / `to_model`
   convert points (mouse follow, hit tests). A degenerate view (empty target,
-  area without positive finite size) draws nothing.
+  area without positive finite size or centre, or a fit or transform that
+  overflows `f32`, e.g. a 1e-38 px wide area) draws nothing, `to_model`
+  gives `None` and `to_target` the target's centre: no infinity or NaN
+  reaches the GPU.
 - **Draw** (`draw(&self, &mut RenderPass)`, into the caller's pass) back to
   front with premultiplied blending, `(One, OneMinusSrcAlpha, Add)` on both
   colour and alpha so a transparent target (offscreen, companion window)
@@ -1062,12 +1078,23 @@ aspect-preserving view fit are ported from Iki's `player.ts` and `view.ts`.
   &RenderOptions) -> Result<Image, RenderError>` does both for one picture.
   `RenderOptions { size, background, area }`. Each render clears to the
   background premultiplied, renders into an `Rgba8Unorm` texture, copies out
-  with 256-byte-aligned rows, maps, and un-premultiplies to straight alpha
-  (alpha 0 stays transparent black). GPU validation errors are caught with
-  an error scope and returned as `RenderError::Gpu`; no adapter at all is
-  `RenderError::NoAdapter`. Used by `vts render` and by tests.
+  with 256-byte-aligned rows in bands of rows that each fit one read-back
+  buffer (`max_buffer_size`: WebGL2's limits allow 256 MiB, less than a
+  picture over about 8192 × 8192 px, so before this every side up to the
+  texture limit passed the size check and then failed in `create_buffer`),
+  maps, and un-premultiplies to straight alpha (alpha 0 stays transparent
+  black). GPU errors of every kind (validation, out of memory, internal)
+  are caught with error scopes and returned as `RenderError::Gpu`, from the
+  upload and from each render (`catch_gpu_errors`, native only since it
+  blocks on the scopes, also used by the viewer); wgpu's default handler
+  would panic on them. No adapter at all is `RenderError::NoAdapter`; a
+  `WGPU_ADAPTER_NAME` that names no adapter is
+  `RenderError::AdapterNotFound`, a setup error, so tests that skip without
+  an adapter fail on it instead of passing having tested nothing. Used by
+  `vts render` and by tests.
 - **`vts render`**: `--param ID=VALUE` (repeatable), `--size WxH` (fitted,
-  aspect kept), `--background #rrggbb|transparent`, and `--sheet`: a grid
+  aspect kept), `--background #rrggbb|transparent` (six hex digits; Rust's
+  `from_str_radix` alone would also take a sign), and `--sheet`: a grid
   (5 columns, 8 px gaps) of the check poses — neutral, eyes closed, mouth
   open, smile (`MouthForm` 1), `AngleX`/`Y`/`Z` ±30, look left/right/up/down
   (viewer's; `EyeBallX`/`Y` ±1) — each included only when the model has all
@@ -1075,7 +1102,9 @@ aspect-preserving view fit are ported from Iki's `player.ts` and `view.ts`.
   mouth open [ParamMouthOpenY=1]`). With `--sheet`, `--size` is a cell's
   size (default: the canvas fitted into 384 × 384) and `--param` values are
   every cell's starting pose. Physics outputs stay at their defaults (a
-  still pose is what settled springs show for lag inputs).
+  still pose is what settled springs show for lag inputs). The output is a
+  PNG whatever the file is called (`save_with_format`; the format is not
+  guessed from the extension).
 - **Tests**: synthetic models compared pixel by pixel (tolerance 2 per
   channel, premultiplied) against a CPU reference of the same semantics: a
   striped quad clipped to a soft circle mask (the clip edge at the 0.5
@@ -1084,8 +1113,11 @@ aspect-preserving view fit are ported from Iki's `player.ts` and `view.ts`.
   parts on two pages over transparent and opaque backgrounds (with an
   odd-index-count part before them), 300 clip groups that each clip a
   full-canvas quad to their own cell (a stale stencil value would paint
-  outside a cell), and a model without parts; plus opacity morphs, output
-  sizes and areas, and errors (bad size, foreign frame, corrupt page). With
+  outside a cell), a part with 65 536 vertices whose triangles use the
+  last one, and a model without parts; plus opacity morphs, output sizes
+  and areas, a picture read back in 7-row bands equal to one read at once,
+  and errors (bad size, foreign frame, a frame with the same totals split
+  differently, corrupt page, GPU errors caught by the scopes). With
   the real layer sets present, a hand-built model renders at rest exactly as
   the layers' own composite (unclipped: max difference 8, from faint pixels
   outside the alpha-8 crops) and, clipped, differs only inside the irises.
@@ -1093,7 +1125,13 @@ aspect-preserving view fit are ported from Iki's `player.ts` and `view.ts`.
   software Vulkan). They pass on Vulkan (Intel Arc integrated, NVIDIA RTX
   5070, lavapipe) and on wgpu's GL backend through Mesa
   (`WGPU_BACKEND=gl`), the backend WebGL2 runs on. (NVIDIA's own EGL
-  driver here fails to create a GL device in wgpu: "Parent device is lost".)
+  driver here fails to create a GL device in wgpu: "Parent device is lost";
+  GL reaches Mesa only with
+  `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json`.)
+  A CI job should set `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` explicitly,
+  so a run cannot pass on skipped tests. The WebGL2-only behaviour (the
+  primitive restart above, the browser's framebuffer format) cannot be
+  tested natively; the web build has not run in a browser yet (5).
 - Later: per-part tint and blend modes. Soft clip edges (raised in review,
   1.8): the stencil test is binary, so feathered mask edges alias; before the
   visual check step relies on clipping, try alpha-to-coverage under 4× MSAA,
@@ -1123,7 +1161,19 @@ Modules: `state` (the puppet and how the host drives it; no GPU, no egui),
   egui's pass) and copies it into egui's pass in `paint` with a full-screen
   triangle and premultiplied blending (`blit.wgsl`). The callback carries a
   model generation, bumped on every load, so a frame is never drawn with
-  another model's renderer. One puppet view is drawn per frame.
+  another model's renderer. One puppet view is drawn per frame (one target
+  and one renderer: a second view or a thumbnail needs a target per view,
+  later). The paint callback carries a clone of the frame, one allocation
+  per frame; harmless at today's sizes, a double buffer can replace it
+  when the web build needs it. eframe's device is requested with
+  `vts_render::required_limits` *(revised after review)* instead of
+  egui-wgpu's default (`Limits::default()` with 8192 px textures), so the
+  viewer exercises what the web build will have and opens every model
+  `vts render` can (pages up to the adapter's texture limit). Natively,
+  `Renderer::new` and the offscreen target are built inside
+  `catch_gpu_errors`, so running out of GPU memory is a load error or a
+  skipped frame, not a panic; on the web the scopes report from the event
+  loop, so GPU errors stay with wgpu's handler there.
 - **sRGB, checked against egui 0.37** (this corrects the plan, which said
   egui treats texture values as linear): egui 0.37 treats texture and vertex
   colours as sRGB-encoded, like ours, and blends them as they are on a
@@ -1142,7 +1192,9 @@ Modules: `state` (the puppet and how the host drives it; no GPU, no egui),
   `Puppet::update(dt)`, render; `ctx.request_repaint()` while the puppet
   moves on its own (idle on, or the talk oscillator), otherwise for 2 s
   after the last change (any input event, a load) so fades and springs
-  settle, then the app sleeps until input.
+  settle, then the app sleeps until input. Later: ask the engine whether a
+  fade or a spring is still moving instead of a fixed 2 s (a fade over 2 s
+  or a lightly damped spring is cut off).
 - **Framing**: the view shows the rest pose's bounding box (visible parts)
   with a margin of 6 % of its larger side, kept inside the canvas, so art
   cut off at the canvas edge (a bust's bottom) ends at the view's edge
@@ -1153,7 +1205,15 @@ Modules: `state` (the puppet and how the host drives it; no GPU, no egui),
   `Model::load`; on the web the browser reads the dropped file's bytes
   asynchronously, `DroppedFile::bytes_async`, loaded with
   `Model::from_slice`; a fetched URL comes with the web build); a failed load
-  shows its error and keeps the running model. Parameter sliders grouped
+  shows its error and keeps the running model. *(Revised after review: a
+  model whose upload failed, e.g. a page whose pixels do not decode, had
+  already replaced the running one.)* `Studio::prepare` sets the new model
+  up beside the running one, the renderer is built for it (and replaces
+  the old one only when that succeeded), and only then `Studio::commit`
+  makes it the running model and the title changes. A model given on the
+  command line that cannot be loaded or drawn ends the run with its error,
+  so a `--screenshot` run fails rather than capturing an empty window.
+  Parameter sliders grouped
   head / eyes / mouth / brows / body / other (the standard ids by what they
   move; `Breath` and `AmbientSway` under body; non-standard ids under
   other), each driving the base value and showing the live value next to
@@ -1182,45 +1242,86 @@ Modules: `state` (the puppet and how the host drives it; no GPU, no egui),
   `with_transparent(true)`; the editor paints it opaque (`clear_color` is the
   panel fill), and companion mode switches that same window:
   `Decorations(false)`, `WindowLevel(AlwaysOnTop)` and an `InnerSize` fitted
-  to the framing (small / medium / large: 320 / 480 / 720 points tall, kept
-  inside the monitor); `--companion` starts the window that way. In it
+  to the framing (small / medium / large: 320 / 480 / 720 points tall, at
+  least 200 points wide so the menu fits beside a thin puppet, 3 : 4
+  without a model, kept inside the monitor); `--companion` starts the
+  window that way, and since the monitor's size is unknown before the
+  first frame, the window is fitted once more when it is known. A
+  maximized or fullscreen editor ignores `InnerSize` and would stay a
+  screen-sized, borderless, always-on-top, mostly see-through window
+  taking every click meant for the windows under it *(found in review)*:
+  entering sends `Fullscreen(false)` / `Maximized(false)` first and fits
+  again once the window reports the restore (on Wayland the restore
+  brings back the old size after the first fit), and leaving restores the
+  editor maximized or fullscreen (at `EDITOR_SIZE` underneath, its own
+  restored size being unknown). In it
   `App::clear_color` returns `[0.0; 4]`, the central panel uses
   `egui::Frame::NONE` and the side panel is hidden; dragging the puppet
   sends `ViewportCommand::StartDrag`; a right-click menu resizes, returns to
-  the editor or quits; Esc returns to the editor, which restores
-  decorations, the normal level and the editor's size (its content rect:
-  Wayland reports no inner rect). Neither a minimum size nor a resizable
-  switch is set, since either would hold back the size changes. Without a
-  model the window shows a translucent card saying to drop one. Later:
-  click-through on transparent pixels with `ViewportCommand::MousePassthrough`,
-  hit-tested on the CPU against the frame's triangles. Platform notes:
+  the editor or quits; Esc returns to the editor (with the menu open it
+  only closes the menu), which restores decorations, the normal level and
+  the editor's size (its content rect: Wayland reports no inner rect).
+  Neither a minimum size nor a resizable switch is set, since either would
+  hold back the size changes. Without a model, or with a model that shows
+  no part, the window shows a translucent card saying so. A load error
+  shows over the top of the window until clicked (there is no side panel).
+  Later: click-through on transparent pixels with
+  `ViewportCommand::MousePassthrough`, hit-tested on the CPU against the
+  frame's triangles; it then needs a way out the OS provides (a tray icon
+  or a global shortcut, or no passthrough while nothing is opaque), since
+  a see-through window that ignores clicks cannot be found. Platform notes:
   transparency needs a compositor on X11; Wayland compositors may ignore
   always-on-top (the protocol has no such request). On GNOME (Mutter,
   Wayland) the Vulkan surface offers a transparent alpha mode, but wgpu's GL
   backend surface does not (egui-wgpu warns), so a companion window there
   would show an opaque background; and Mutter opens a new window it finds
   too big for the screen smaller (the 1024 × 640 editor opened at 960 × 540
-  points on a 1536 × 864 one).
+  points on a 1536 × 864 one). On Windows wgpu's default DX12 swapchain is
+  made from the window handle and offers only an opaque alpha mode, and
+  Vulkan swapchains there are usually opaque too, so vts-studio asks for a
+  swapchain made from a DirectComposition visual
+  (`Dx12SwapchainKind::DxgiFromVisual`) and offers DX12 with GL as a
+  fallback, not Vulkan (`WGPU_BACKEND` and `WGPU_DX12_PRESENTATION_SYSTEM`
+  override both). This follows wgpu's code and documentation and has not
+  been checked on a Windows machine yet.
 - **Headless verification** (`--screenshot <PNG> [--frames N]`, default 30):
   after N frames the app sends `ViewportCommand::Screenshot`, writes the
-  capture as a straight-alpha PNG, prints its size and its share of fully
-  transparent pixels, and closes; a watchdog ends the run after 60 s (a
-  window the compositor never shows). The capture is what the app rendered
-  into the surface before compositing, so in companion mode the pixels
-  around the puppet are alpha 0 whatever the compositor does with them.
-  `--seed N` and `--no-idle` make runs repeatable, and a hidden
-  `--toggle-companion-at N` switches modes during the run to check the
-  switch in a real window. `RUST_LOG` sets the log level (`vts_studio=info`
-  reports the adapter, the framebuffer format and the window at capture).
+  capture as a straight-alpha PNG (whatever the file is called), prints its
+  size and its share of fully transparent pixels, and closes; a watchdog
+  ends the run (status 2) after 60 s without progress: no new frame before
+  the capture is requested (a window the compositor never shows), no
+  capture after. *(Revised after review: it ended every run after 60 s,
+  however many frames were asked for.)* egui-wgpu captures only
+  `Rgba8Unorm` and `Bgra8Unorm` framebuffers and never answers on any
+  other, so a screenshot run on another one fails at startup. The capture
+  is what the app rendered into the surface before compositing, so in
+  companion mode the pixels around the puppet are alpha 0 whatever the
+  compositor does with them. `--seed N` and `--no-idle` make runs
+  repeatable, and a hidden `--toggle-companion-at N` switches modes during
+  the run to check the switch in a real window (with the hidden
+  `--maximized`, from a maximized editor: here 509 × 600 px afterwards, as
+  from a normal one, where it stayed 1920 × 996 before the fix). `RUST_LOG`
+  sets the log level (`vts_studio=info` reports the adapter, the
+  framebuffer format and the window at capture).
 - **Tests**: the state logic (grouping, framing, gaze mapping, the talk
   envelope, the lip-sync modes, the repaint policy, seeds, loads that fail),
   the blit's sRGB handling on `Unorm` and `*Srgb` framebuffers, and the
   whole app driven headlessly on wgpu with `egui_kittest`: the puppet drawn
   through the paint callback in the editor, companion mode fitted to the
-  puppet with nothing else drawn, the menu and Esc back to the editor, and
-  the side panel's controls (and, with the rigger's sample model present in
-  `workspace/out`, that an expression and the lip-sync slider visibly move
-  it). GPU tests skip when no adapter exists.
+  puppet with nothing else drawn, the menu and Esc back to the editor (Esc
+  with the menu open only closing it), the side panel's controls (and,
+  with the rigger's sample model present in `workspace/out`, that an
+  expression and the lip-sync slider visibly move it), a dropped model
+  whose page does not decode leaving the running model, its picture and
+  the title in place, such a model at startup failing the app, the error
+  banner in companion mode, and the card for a model that shows nothing;
+  the companion window's commands (maximized and fullscreen editors, the
+  refit once the monitor is known) on a bare `egui::Context`; the
+  watchdog; and the wgpu setup (the DX12 swapchain kind, the device
+  limits). GPU tests skip when no adapter exists. The web build compiles
+  for `wasm32-unknown-unknown` but has not run in a browser: the WebGL2
+  framebuffer format, the primitive restart (4) and file drops there are
+  untested.
 
 ## 6. Deferred
 
