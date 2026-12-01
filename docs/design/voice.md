@@ -243,8 +243,9 @@ then one of:
 (codebook 0 through the talker's table, codebooks 1–15 through the code
 predictor's), formed as the reference's one `cat(...).sum(1)` reduction:
 accumulated in f32 and rounded once to the working precision (a running
-sum in bf16 rounded 15 times: 3.3 times the error, measured on a voice's
-83 frames). Every code of a reference clip's frames must be in its
+sum in bf16 rounded 15 times: on a voice's 83 frames the review measured
+5 times the largest relative error of one rounding; the
+`frame_inputs_round_once_in_bf16` test now finds them equal). Every code of a reference clip's frames must be in its
 codebook (they come from a profile file, and a GPU would index past the
 table unchecked). VoiceDesign speaks non-streaming and Base streaming, the
 reference's defaults.
@@ -284,8 +285,8 @@ layer's keys and values in buffers with room to grow (doubling up to 1024
 positions, then 1024 at a time) and writes each step in place; the cos and
 sin of RoPE are a table on the device, grown the same way. Concatenating
 the history at every step had copied all of it each time: on the GPU in
-bf16 a 1430-frame (114 s) utterance took 21 ms per frame against 18 ms for
-a short one; now 17 ms against 16 ms. The attention softmax runs in f32
+bf16 a 114 s utterance (1430 frames) took 21 ms per frame against 18 ms
+for a 13 s one; now a 101 s one takes 17 ms per frame against 16 ms. The attention softmax runs in f32
 and its weights are rounded once, as the reference's
 `softmax(..., dtype=torch.float32)` does (candle's bf16 softmax rounds each
 exponential, and on the CPU sums in bf16).
