@@ -1,0 +1,449 @@
+//! Every tunable number of the auto-rigger, in one place, so the rig can be
+//! retuned by eye without hunting through the modules (`docs/design/rig.md`
+//! section 3). Lengths are in the head unit `hh` (eye row to chin tip) unless
+//! a name says pixels; angles are degrees, clockwise on screen.
+//!
+//! Ported from Iki (MIT): `packages/editor/src/auto-rig/profile.ts` (the
+//! turn, nod, roll and amplitude values), `drivers.ts` (sway, hang, blink,
+//! lash, gaze, brow and mouth-form shapes), `body.ts` (body motions) and
+//! `generate.ts` (physics springs). Values marked "own" are this design's,
+//! not Iki's.
+
+use vts_model::param;
+
+// --- 3.2 measurements -------------------------------------------------------
+
+/// Crop boxes: pixels with at least this alpha.
+pub const CROP_ALPHA: u8 = 8;
+/// Landmark boxes and "opaque": pixels with at least this alpha.
+pub const OPAQUE_ALPHA: u8 = 128;
+/// The chin is searched within this share of the face width of the axis.
+pub const CHIN_BAND: f32 = 0.15;
+/// The shoulder row is the first body row wider than this many face widths.
+pub const SHOULDER_SPAN: f32 = 1.5;
+/// Without such a row, the shoulders sit this far below the chin, hh.
+pub const SHOULDER_FALLBACK: f32 = 0.5;
+/// Without an iris layer, an iris is this share of its eye white's width.
+pub const IRIS_FALLBACK: f32 = 0.46;
+/// A side lock without an uncovered opaque row roots this far down its box.
+pub const SIDE_ROOT_FALLBACK: f32 = 0.25;
+/// A face narrower than this many pixels cannot be meshed (Iki's `MIN_FACE_PX`).
+pub const MIN_FACE_PX: f32 = 24.0;
+
+// --- 3.3 meshes and atlas ---------------------------------------------------
+
+/// Atlas pages are at most this many pixels a side (what every WebGL2
+/// device supports).
+pub const MAX_PAGE: u32 = 2048;
+/// Sprite origins and padded sizes are multiples of this, and sprites keep
+/// at least this much transparent gap, so the renderer's four mip levels
+/// (1/8 at the last) never blend two sprites.
+pub const ATLAS_ALIGN: u32 = 8;
+/// A mesh cell is kept when a texel of alpha >= `CROP_ALPHA` lies within this
+/// many pixels of it.
+pub const CELL_REACH: f32 = 2.0;
+
+/// How finely a mesh or lattice is cut: about `hh / per_hh` pixels per cell,
+/// `min..=max` cells a side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cells {
+    pub per_hh: f32,
+    pub min: u16,
+    pub max: u16,
+}
+
+const fn cells(per_hh: f32, min: u16, max: u16) -> Cells {
+    Cells { per_hh, min, max }
+}
+
+/// Eyes, irises, lashes, brows, nose, blush and the mouth.
+pub const FEATURE_CELLS: Cells = cells(12.0, 2, 12);
+pub const FACE_CELLS: Cells = cells(7.0, 4, 24);
+pub const HAIR_FRONT_CELLS: Cells = cells(6.0, 3, 24);
+/// Rows matter for a lock's sway.
+pub const HAIR_SIDE_CELLS: Cells = cells(10.0, 3, 24);
+pub const HAIR_BACK_CELLS: Cells = cells(3.5, 3, 18);
+pub const BODY_CELLS: Cells = cells(4.0, 2, 16);
+/// The synthesized mouth interior's grid, columns by rows.
+pub const MOUTH_INNER_GRID: (u16, u16) = (4, 2);
+/// The mouth's lip line takes over the nearest interior row within this
+/// share of a cell; otherwise a row is added.
+pub const LIP_SNAP: f32 = 0.25;
+
+// --- 3.4 deformer tree ------------------------------------------------------
+
+/// Every warp's rect is grown by this much past what its members can reach.
+pub const WARP_GROW: f32 = 0.05;
+
+/// A warp lattice: cut by `hh` or fixed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lattice {
+    ByHead(Cells),
+    Fixed(u16, u16),
+}
+
+pub const BODY_WARP: Lattice = Lattice::ByHead(cells(4.0, 2, 8));
+pub const FACE_TURN: Lattice = Lattice::ByHead(cells(6.0, 4, 12));
+pub const EYE_TURN: Lattice = Lattice::ByHead(cells(8.0, 2, 8));
+pub const BROW_TURN: Lattice = Lattice::Fixed(2, 2);
+pub const NOSE_TURN: Lattice = Lattice::Fixed(2, 2);
+pub const MOUTH_TURN: Lattice = Lattice::Fixed(3, 2);
+pub const HAIR_FRONT_TURN: Lattice = Lattice::ByHead(cells(6.0, 3, 12));
+pub const HAIR_BACK_TURN: Lattice = Lattice::ByHead(cells(4.0, 3, 10));
+
+// --- 3.5 head turn, nod and roll -------------------------------------------
+
+/// `AngleX` / `AngleY` / `AngleZ` stops of every turn, nod and roll morph.
+pub const HEAD_STOPS: [f32; 3] = [-30.0, 0.0, 30.0];
+
+/// One parallax family at the head's extremes, hh: `turn` along `AngleX`
+/// (far and near side), `up` at `AngleY` +30, `down` at -30 (screen y,
+/// + down).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Depth {
+    pub far: f32,
+    pub near: f32,
+    pub up: f32,
+    pub down: f32,
+}
+
+/// The face plate slides `FACE_SLIDE`, its jaw (from the mouth row to the
+/// chin) leading by up to `FACE_CHIN_LEAD`.
+pub const FACE_SLIDE: f32 = 0.12;
+pub const FACE_CHIN_LEAD: f32 = 0.10;
+pub const FACE_UP: f32 = -0.10;
+/// Looking down, the plate's top drops this far and its chin `FACE_DOWN_CHIN`.
+pub const FACE_DOWN_TOP: f32 = 0.18;
+pub const FACE_DOWN_CHIN: f32 = 0.135;
+pub const EYE: Depth = Depth { far: 0.21, near: 0.23, up: -0.16, down: 0.2175 };
+/// At a full turn the far eye narrows to this share of its width, the near
+/// eye widens to `EYE_NEAR_SCALE`, each about its own centre.
+pub const EYE_FAR_SCALE: f32 = 0.8;
+pub const EYE_NEAR_SCALE: f32 = 1.1;
+pub const BROW: Depth = Depth { far: 0.21, near: 0.23, up: -0.16, down: 0.2175 };
+pub const NOSE: Depth = Depth { far: 0.32, near: 0.32, up: -0.22, down: 0.2775 };
+/// At a full turn the nose tip swings this many degrees to the far side.
+pub const NOSE_SWING_DEG: f32 = 6.0;
+pub const MOUTH: Depth = Depth { far: 0.22, near: 0.22, up: -0.16, down: 0.2175 };
+/// The bangs ride the face plate; past the eyes their sides follow less, by
+/// up to `HAIR_FRONT_EDGE_DROP`.
+pub const HAIR_FRONT_SLIDE: f32 = 0.12;
+pub const HAIR_FRONT_EDGE_DROP: f32 = 0.084;
+pub const HAIR_FRONT_UP: f32 = -0.10;
+pub const HAIR_FRONT_DOWN: f32 = 0.18;
+/// On the cap (above the face's top) the nod eases by these at the crown.
+pub const HAIR_CAP_UP: f32 = 0.05;
+pub const HAIR_CAP_DOWN: f32 = -0.126;
+/// A transition squeezed into less room than this would fold the lattice:
+/// the bangs' edge drop needs `outer - inner` of at least this, hh.
+pub const HAIR_EDGE_MIN: f32 = 0.2;
+/// ... and the cap needs `face_top - hair_top` of at least this, hh.
+pub const HAIR_CAP_MIN: f32 = 0.15;
+pub const HAIR_BACK: Depth = Depth { far: 0.036, near: 0.036, up: -0.03, down: 0.054 };
+
+/// `AngleZ` ±30 rolls the head this far in the world.
+pub const ROLL_DEG: f32 = 14.0;
+/// Long back hair gives back this share of the roll by hanging, rising from
+/// the chin to its tips.
+pub const HAIR_BACK_HANG: f32 = 0.35;
+/// A side lock gives back this share, rising over `SIDE_HANG_BAND` below its
+/// root.
+pub const HAIR_SIDE_HANG: f32 = 0.45;
+pub const SIDE_HANG_BAND: f32 = 0.2;
+
+// --- 3.6 per-role motions ---------------------------------------------------
+
+/// The lid comes down this share of the eye's height: the crease.
+pub const BLINK: f32 = 0.6;
+/// The closed upper lash's bottom lands this share of the eye's height
+/// under the crease, ...
+pub const LASH_UNDER: f32 = 0.04;
+/// ... keeps this share of its thickness ...
+pub const LASH_THIN: f32 = 0.5;
+/// ... and its middle sags this share of its height.
+pub const LASH_SAG: f32 = 0.3;
+/// The iris travels this many iris widths sideways, `GAZE_Y` up and down.
+pub const GAZE_X: f32 = 0.2;
+pub const GAZE_Y: f32 = 0.1;
+/// A brow rises and falls this far, hh, and tilts this many degrees.
+pub const BROW_RAISE: f32 = 0.15;
+pub const BROW_TILT_DEG: f32 = 15.0;
+/// Own: the open mouth's height over its rest width (Iki opens a single
+/// drawing to 0.8), ...
+pub const MOUTH_OPEN_HEIGHT: f32 = 0.6;
+/// ... and at most this, hh, so a wide smile does not drop its jaw.
+pub const MOUTH_OPEN_MAX: f32 = 0.12;
+/// The upper lip takes this share of the opening, the lower lip the rest.
+pub const MOUTH_UPPER_SHARE: f32 = 0.15;
+/// Own: the open mouth widens by this share of each point's distance from
+/// its centre (Iki widens 1.2x, i.e. 0.2).
+pub const MOUTH_WIDEN: f32 = 0.1;
+/// The interior is this share of the mouth's width.
+pub const MOUTH_INNER_WIDTH: f32 = 0.9;
+/// The interior's colour: the darkest mouth colour mixed this much with
+/// `MOUTH_INNER_TINT`.
+pub const MOUTH_INNER_TINT: [u8; 3] = [0x7a, 0x2a, 0x35];
+pub const MOUTH_INNER_MIX: f32 = 0.5;
+/// Own: the interior shows fully once the mouth is this open (its opacity
+/// ramps from 0 over this much; its shape opens linearly all the way).
+pub const MOUTH_INNER_SHOW: f32 = 0.1;
+/// Own: a lighter tongue shades the interior's lower part, mixed in up to
+/// `MOUTH_TONGUE_MIX`, inside an ellipse centred `MOUTH_TONGUE_AT` of the
+/// way down from the interior's centre to its bottom with these radii
+/// (shares of the interior's half-width and half-height); the top darkens by
+/// up to `MOUTH_TOP_SHADE`.
+pub const MOUTH_TONGUE: [u8; 3] = [0xc8, 0x6e, 0x6e];
+pub const MOUTH_TONGUE_MIX: f32 = 0.55;
+pub const MOUTH_TONGUE_AT: f32 = 0.6;
+pub const MOUTH_TONGUE_RADII: [f32; 2] = [0.62, 0.55];
+pub const MOUTH_TOP_SHADE: f32 = 0.3;
+/// `MouthForm`: the mouth widens by this share at a smile, `..._FROWN` at a
+/// frown, and its corners lift `MOUTH_FORM_LIFT` of its height (relative to
+/// `MOUTH_FORM_PIVOT`, the share of the lift the middle goes the other way).
+pub const MOUTH_FORM_WIDEN_SMILE: f32 = 0.05;
+pub const MOUTH_FORM_WIDEN_FROWN: f32 = 0.03;
+pub const MOUTH_FORM_LIFT: f32 = 0.3;
+pub const MOUTH_FORM_PIVOT: f32 = 0.3;
+/// At `Cheek` 0 a blush shows at this opacity; at 1 as drawn.
+pub const BLUSH_REST: f32 = 0.4;
+/// A hair tip travels this far at full sway, hh, growing down the layer as
+/// `share^SWAY_CURVE`.
+pub const SWAY: f32 = 0.24;
+pub const SWAY_CURVE: f32 = 1.4;
+
+// --- 3.7 body, breath and physics -------------------------------------------
+
+/// The rigid motion of the body's top rows (`w = 1`) at one key, which both
+/// `body_warp` (scaled by `w`) and `upper_body` take: an offset in hh and a
+/// roll about `(axis_x, canvas bottom)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rigid {
+    pub offset: [f32; 2],
+    pub angle: f32,
+}
+
+/// One body motion: its parameter, stops, the motion at a value, and the
+/// share of it the head takes (`upper_body`).
+#[derive(Debug, Clone, Copy)]
+pub struct BodyMotion {
+    pub param: &'static str,
+    pub stops: &'static [f32],
+    pub at: fn(f32) -> Rigid,
+    pub head_share: f32,
+    /// Whether the motion exists without a body layer (only the breath).
+    pub without_body: bool,
+}
+
+const fn slide(x: f32, y: f32) -> Rigid {
+    Rigid { offset: [x, y], angle: 0.0 }
+}
+
+const fn roll(angle: f32) -> Rigid {
+    Rigid { offset: [0.0, 0.0], angle }
+}
+
+/// A breath lifts the shoulders this far, hh; the head two thirds of it.
+pub const BREATH: f32 = 0.03;
+pub const BREATH_HEAD_SHARE: f32 = 2.0 / 3.0;
+/// `BodyAngleX` ±10 slides the upper body this far, hh.
+pub const BODY_SLIDE: f32 = 0.10;
+/// `BodyAngleY` +10 raises it this far (−10 bows it), hh.
+pub const BODY_BOW: f32 = 0.06;
+/// `BodyAngleZ` ±10 rolls it this many degrees about the canvas bottom.
+pub const BODY_ROLL_DEG: f32 = 4.0;
+/// The body follows the head's turn and roll at this share of its own.
+pub const BODY_FOLLOW: f32 = 0.3;
+
+pub const BODY_MOTIONS: [BodyMotion; 6] = [
+    BodyMotion {
+        param: param::BREATH,
+        stops: &[0.0, 1.0],
+        at: |v| slide(0.0, -v * BREATH),
+        head_share: BREATH_HEAD_SHARE,
+        without_body: true,
+    },
+    BodyMotion {
+        param: param::BODY_ANGLE_X,
+        stops: &[-10.0, 0.0, 10.0],
+        at: |v| slide(v / 10.0 * BODY_SLIDE, 0.0),
+        head_share: 1.0,
+        without_body: false,
+    },
+    BodyMotion {
+        param: param::BODY_ANGLE_Y,
+        stops: &[-10.0, 0.0, 10.0],
+        at: |v| slide(0.0, -v / 10.0 * BODY_BOW),
+        head_share: 1.0,
+        without_body: false,
+    },
+    BodyMotion {
+        param: param::BODY_ANGLE_Z,
+        stops: &[-10.0, 0.0, 10.0],
+        at: |v| roll(v / 10.0 * BODY_ROLL_DEG),
+        head_share: 1.0,
+        without_body: false,
+    },
+    BodyMotion {
+        param: param::ANGLE_X,
+        stops: &HEAD_STOPS,
+        at: |v| slide(v / 30.0 * BODY_FOLLOW * BODY_SLIDE, 0.0),
+        head_share: 1.0,
+        without_body: false,
+    },
+    BodyMotion {
+        param: param::ANGLE_Z,
+        stops: &HEAD_STOPS,
+        at: |v| roll(v / 30.0 * BODY_FOLLOW * BODY_ROLL_DEG),
+        head_share: 1.0,
+        without_body: false,
+    },
+];
+
+/// The head's own roll at `AngleZ` ±30: the world roll less what the body's
+/// follow already gives it.
+pub fn head_roll(has_body: bool) -> f32 {
+    if has_body { ROLL_DEG - BODY_FOLLOW * BODY_ROLL_DEG } else { ROLL_DEG }
+}
+
+/// A physics rig of 3.7 (outputs normalized: ±1 is the full sway of 3.6, so
+/// Iki's scales are divided by its ±20 sway range).
+#[derive(Debug, Clone, Copy)]
+pub struct Spring {
+    pub id: &'static str,
+    /// `(parameter, weight, lag)`.
+    pub inputs: &'static [(&'static str, f32, bool)],
+    pub output: &'static str,
+    pub scale: f32,
+    pub mass: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+}
+
+pub const SPRINGS: [Spring; 3] = [
+    Spring {
+        id: "hair_front",
+        inputs: &[(param::ANGLE_X, 1.0, true), (param::ANGLE_Z, 0.64, true), (param::AMBIENT_SWAY, 0.25, false)],
+        output: param::HAIR_FRONT,
+        scale: 0.7,
+        mass: 1.0,
+        stiffness: 77.0,
+        damping: 7.0,
+    },
+    Spring {
+        id: "hair_side",
+        inputs: &[(param::ANGLE_X, 1.0, true), (param::ANGLE_Z, 0.64, true), (param::AMBIENT_SWAY, 0.3, false)],
+        output: param::HAIR_SIDE,
+        scale: 0.7,
+        mass: 1.0,
+        stiffness: 50.0,
+        damping: 5.6,
+    },
+    Spring {
+        id: "hair_back",
+        inputs: &[(param::ANGLE_X, 1.0, true), (param::ANGLE_Z, 0.4, true), (param::AMBIENT_SWAY, 1.73, true)],
+        output: param::HAIR_BACK,
+        scale: 0.35,
+        mass: 1.0,
+        stiffness: 32.0,
+        damping: 4.5,
+    },
+];
+
+// --- 3.8 expressions --------------------------------------------------------
+
+/// How an expression value combines (mirrors `vts_model::Blend`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mix {
+    Add,
+    Multiply,
+    Overwrite,
+}
+
+/// A default expression: id, description, `(parameter, value, blend)`.
+pub type ExpressionSpec = (&'static str, &'static str, &'static [(&'static str, f32, Mix)]);
+
+/// Own: a starting set an LLM can pick from; tune by eye.
+pub const EXPRESSIONS: [ExpressionSpec; 6] = [
+    (
+        "smile",
+        "a warm smile with softened eyes",
+        &[
+            (param::MOUTH_FORM, 1.0, Mix::Overwrite),
+            (param::EYE_L_OPEN, 0.85, Mix::Multiply),
+            (param::EYE_R_OPEN, 0.85, Mix::Multiply),
+            (param::CHEEK, 0.4, Mix::Add),
+            (param::BROW_L_Y, 0.2, Mix::Add),
+            (param::BROW_R_Y, 0.2, Mix::Add),
+        ],
+    ),
+    (
+        "sad",
+        "downcast: a frown with the brows' outer ends dropped",
+        &[
+            (param::MOUTH_FORM, -0.7, Mix::Overwrite),
+            (param::BROW_L_ANGLE, -0.6, Mix::Overwrite),
+            (param::BROW_R_ANGLE, -0.6, Mix::Overwrite),
+            (param::BROW_L_Y, -0.2, Mix::Add),
+            (param::BROW_R_Y, -0.2, Mix::Add),
+            (param::EYE_L_OPEN, 0.85, Mix::Multiply),
+            (param::EYE_R_OPEN, 0.85, Mix::Multiply),
+        ],
+    ),
+    (
+        "angry",
+        "angry: brows lowered and slanted, a frown",
+        &[
+            (param::BROW_L_ANGLE, 0.8, Mix::Overwrite),
+            (param::BROW_R_ANGLE, 0.8, Mix::Overwrite),
+            (param::BROW_L_Y, -0.4, Mix::Add),
+            (param::BROW_R_Y, -0.4, Mix::Add),
+            (param::MOUTH_FORM, -0.5, Mix::Overwrite),
+        ],
+    ),
+    (
+        "surprised",
+        "surprised: brows raised high, mouth a little open",
+        &[
+            (param::BROW_L_Y, 1.0, Mix::Overwrite),
+            (param::BROW_R_Y, 1.0, Mix::Overwrite),
+            (param::MOUTH_OPEN, 0.4, Mix::Overwrite),
+        ],
+    ),
+    (
+        "shy",
+        "shy: blushing, a small smile, eyes looking down",
+        &[
+            (param::CHEEK, 1.0, Mix::Overwrite),
+            (param::MOUTH_FORM, 0.3, Mix::Overwrite),
+            (param::EYE_BALL_Y, -0.3, Mix::Add),
+        ],
+    ),
+    (
+        "eyes_closed",
+        "both eyes closed, calm",
+        &[(param::EYE_L_OPEN, 0.0, Mix::Overwrite), (param::EYE_R_OPEN, 0.0, Mix::Overwrite)],
+    ),
+];
+
+// --- 3.9 checks and warnings ------------------------------------------------
+
+/// A triangle whose signed area falls below this share of its rest area is
+/// reported (at or below 0 it has flipped).
+pub const FOLD_COLLAPSE: f32 = 0.1;
+/// Triangles with a rest area below this many square pixels have no ratio.
+pub const FOLD_MIN_AREA: f32 = 0.01;
+
+/// Own: a nose box wider or taller than this, hh, is suspicious (a nose mark
+/// is a few pixels; the silver set's split left a 47 px disc).
+pub const NOSE_MAX: f32 = 0.12;
+/// Own: a separate island of at least this share of a layer's opaque pixels
+/// whose mean luma differs from the main island's by at least `ISLAND_LUMA`
+/// is reported (the sample's grey headwear blob in `hair_front`).
+pub const ISLAND_SHARE: f32 = 0.01;
+pub const ISLAND_LUMA: f32 = 100.0;
+/// Own: eyes whose centres differ by more than this, hh, are not level.
+pub const EYE_LEVEL: f32 = 0.15;
+/// Own: a mouth wider than this share of the face is suspicious.
+pub const MOUTH_MAX_WIDTH: f32 = 0.5;
+/// Own: an iris wider than this share of its eye white is suspicious.
+pub const IRIS_MAX_WIDTH: f32 = 1.1;

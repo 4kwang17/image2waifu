@@ -1,8 +1,8 @@
 # The 2D rig pipeline
 
-Status: v1 design. `vts-model`, `vts-engine` and `vts-render` implement the
-format, the engine and the renderer described here; `vts-rig` and
-`vts-studio` are skeletons that implement the plans in sections 3 and 5.
+Status: v1 design. `vts-model`, `vts-engine`, `vts-rig` and `vts-render`
+implement the format, the engine, the auto-rigger and the renderer described
+here; `vts-studio` is a skeleton that implements the plan in section 5.
 
 ```
 LayerSet ──► vts-rig ──► Model (.vts.json) ──► vts-engine ──► Frame ──► vts-render ──► pixels
@@ -488,15 +488,19 @@ back to the frame's value.
 - **Gaze**: `idle_mut().set_gaze_target(..)` for mouse or camera follow.
 - **Idle**: `set_idle_enabled(false)` for a fully host-driven puppet.
 
-## 3. Auto-rigger plan (`vts-rig`)
+## 3. Auto-rigger (`vts-rig`)
 
 `vts_rig::rig(&LayerSet, &Options) -> Result<Rigged, RigError>`, where
 `Rigged { model, report }` carries the `Report` (3.9) for the user's "check
-motion" step; the signature is fixed now so the CLI does not change when the
-rigger lands. Geometry only, no ML. Everything below is in canvas pixels, `y`
+motion" step. `Options` holds the model's `name`, `texture_scale` (3.3) and
+`check_folds` (3.9). Geometry only, no ML, no file or thread work (it builds
+for `wasm32-unknown-unknown`). Everything below is in canvas pixels, `y`
 down. Constants are Iki's tuned values (its `profile.ts`), converted to our
-axes, except where marked as this design's own; keep them in one `profile.rs`
-so they can be retuned by eye.
+axes, except where marked as this design's own; they all live in
+`vts_rig::profile` so they can be retuned by eye. One module per step:
+`measure` (3.2), `mesh` and `atlas` (3.3), `parts`, `deformers` (3.4),
+`turn` and `pin` (3.5), `motions` (3.6), `body` and `physics` (3.7),
+`expressions` (3.8), `checks`, `inspect` and `report` (3.9).
 
 ### 3.1 Input
 
@@ -530,10 +534,11 @@ box below (`lash.y1`, `lash_w`, the brow's centre, ...) is an `lbox`.
 | `shoulder_y` | first body row, from the top, whose span from leftmost to rightmost pixel with alpha ≥ 128 exceeds `1.5 · face_w`; else `chin_y + 0.5 · hh` |
 | `root_y[s]` | for `hair_side_s`: first row with an opaque pixel not covered by opaque `hair_front`, else top + ¼ of its box |
 
-Reject (with `RigError`) a face narrower than 24 px, `eye_L` not to the right
-of `eye_R` (the character's left eye is on the viewer's right), or a mouth
-above the eyes. An optional layer with no pixel of alpha ≥ 8 is treated as
-absent.
+Reject (with `RigError`) a required layer with no pixel of alpha ≥ 8, a face
+narrower than 24 px, `eye_L` not to the right of `eye_R` (the character's
+left eye is on the viewer's right), or a mouth above the eyes. An optional
+layer with no pixel of alpha ≥ 8 is treated as absent, and so are arms
+without a body (they have nothing to ride); the report says why.
 
 ### 3.3 Meshes and atlas
 
@@ -543,9 +548,11 @@ absent.
   (as many pages as needed), each sprite's origin and padded size a multiple
   of 8 px with at least 8 px of transparent gap to its neighbours, so the
   renderer's four mip levels (section 4) never blend two sprites. A sprite
-  too big for a page is scaled down uniformly to fit; an option scales every
-  sprite (e.g. 0.5 for the web). Scaling changes only texture resolution: positions stay in
-  canvas pixels and UVs stay normalized.
+  too big for a page is scaled down uniformly to fit; `Options::texture_scale`
+  (in `(0, 1]`) scales every sprite (e.g. 0.5 for the web), resampled with
+  premultiplied alpha. Scaling changes only texture resolution: positions stay
+  in canvas pixels and UVs stay normalized. Each page is trimmed to the
+  extent its sprites use (still a multiple of 8).
 - **UVs**: a vertex at canvas `(px, py)` of a part whose crop box starts at
   `(cx0, cy0)` with size `(cw, ch)`, and whose sprite content sits at
   `(sx, sy)` with size `(sw, sh)` on a page of `W × H`:
@@ -657,13 +664,33 @@ when `face_top − hair_top < 0.15·hh`.
 angles `−R, 0, R` with `R = 12.8°` with a body (`upper_body` adds the other
 `1.2°`) and `R = 14°` without. Hair hangs instead of swinging like a board:
 part morphs on `AngleZ` (stops `[-30, 0, 30]`) rotate each vertex by
-`−(v/30)·R·g(y)`, which the head's own roll then turns back by `R`:
+`−(v/30)·14°·g(y)`, a share `g` of the head's world roll (as Iki's
+`tiltHang` takes `ROLL_DEG`), which the head's roll then turns back:
 
 - `hair_back`: about `(axis_x, chin_y)`, `g = 0.35·smoothstep(chin_y, bottom, y)`
   with `bottom` the crop's bottom; no hang if `bottom ≤ chin_y`.
 - `hair_side_s`: about `(crop centre x, root_y)`,
   `g = 0.45·smoothstep(root_y, root_y + 0.2·hh, y)`.
 - Bangs do not hang.
+
+**Hair cut by the frame** (this design's own, after the first visual check).
+A bust crop often cuts long hair at the canvas bottom; hung from the head,
+that cut edge swung up on a roll and opened a gap in the picture (silver's
+back hair at `AngleZ ±30`). A hair layer whose crop reaches the canvas
+bottom (`y1 ≥ H − 1`) therefore gets, instead of its hang morph, pin morphs
+that blend it from the head's motion to the body's: one 2D morph on
+`AngleX × AngleY` (the turn warps' stops) and 1D morphs on `AngleZ` and,
+where they exist, `BodyAngleX/Y/Z` and `Breath`. Each key's offset is
+`share(y) · (C⁻¹(B(p)) − p)`, where `C` is the part's head chain at that key
+(its turn warp's field, the head roll, `upper_body`), inverted exactly for
+the rotations and by fixed-point iteration for the warp, and `B` is where
+`body_warp` takes `p` (its row weight `w(y)`; without a body, nowhere).
+`share = smoothstep(pin_top, H, y)` with `pin_top = chin_y` (locks: the end of
+their hang band, at least `chin_y`); on the roll the share is
+`g + (1 − g)·share` with `g` the layer's own hang above, so the cut edge stays
+on the frame (within a pixel) at every head and body key, and the hair above
+it still hangs. Bangs reaching the bottom get the same pin from the chin
+down.
 
 ### 3.6 Per-role motions (part morphs, before the turn)
 
@@ -688,20 +715,26 @@ vertex at `(x, y)`. Per eye, `crease = eye.y0 + 0.6·eye_h` (the lid travels
   `θ = −v·15°` for `brow_L`, `+v·15°` for `brow_R` (`+1` raises the outer end).
   If every brow pixel with alpha ≥ 128 lies on a face pixel with alpha ≥ 128,
   add `clip: [face]` so a turned brow never shows over the hair beside the face.
-- **mouth** (a closed drawing opens in two parts; `H = 0.6·mouth_w` is the open
-  height, `L = mouth_c.y` the lip line). `H` and the widening
-  `dx = 0.1·(x − mouth_c.x)` below are this design's own values, not Iki's
-  (Iki opens a single drawing to `0.8·width` and widens it 1.2×, i.e.
-  `dx = 0.2·(x − c)`); tune them by eye:
+- **mouth** (a closed drawing opens in two parts;
+  `H = min(0.6·mouth_w, 0.12·hh)` is the open height, `L = mouth_c.y` the lip
+  line). `H` and the widening `dx = 0.1·(x − mouth_c.x)` below are this
+  design's own values, not Iki's (Iki opens a single drawing to `0.8·width`
+  and widens it 1.2×, i.e. `dx = 0.2·(x − c)`); tuned by eye: the cap by
+  `hh` keeps a wide smile (silver's 66 px mouth) from dropping its jaw:
   - `mouth_inner`, synthesized: an ellipse `0.9·mouth_w` wide and `H` tall in
     the darkest mouth colour (lowest `0.299R + 0.587G + 0.114B` among mouth
     pixels with alpha ≥ 128) mixed 50 % with `#7a2a35`, alpha ramping to 0
-    over 1 px at its edge. Its 4 × 2 grid mesh covers the open box
+    over 1 px at its edge; a lighter tongue (`#c86e6e`, up to 55 %) shades
+    its lower part and its top darkens by up to 30 %, so it reads as a mouth
+    rather than a hole. Its 4 × 2 grid mesh covers the open box
     `[mouth_c.x ± 0.45·mouth_w] × [L − 0.15·H, L + 0.85·H]` and takes its UVs
     from that box, but every rest position has `y = L` (collapsed). Base
-    opacity 1. `ParamMouthOpenY` stops `[0, 1]`: key 0 opacity 0, no offsets;
-    key 1 opacity 1, `dy = y_open − L` (back to the open box) and
-    `dx = 0.1·(x − mouth_c.x)`. Drawn before `mouth`.
+    opacity 1. `ParamMouthOpenY` stops `[0, 0.1, 1]`: key 0 opacity 0, no
+    offsets; keys 0.1 and 1 opacity 1 with `v` times the full opening,
+    `dy = y_open − L` (back to the open box) and `dx = 0.1·(x − mouth_c.x)`.
+    The shape opens linearly; the extra stop only makes the interior opaque
+    from 10 % open (with stops `[0, 1]` a half-open mouth was half
+    see-through). Drawn before `mouth`.
   - `mouth`: its mesh gets a row exactly at `L` (the nearest interior row,
     neither the first nor the last, moves there if within a quarter cell, else
     one is added; UVs come from the final positions), and the vertices on it
@@ -780,25 +813,53 @@ left empty is dropped. `L/R` means both sides.
 
 ### 3.9 Checks, report and tests
 
-- Validate the model before returning it (`Model::validate`).
+- Morph offsets are rounded to 1/100 px (a smaller file, a byte-stable
+  re-rig); then validate the model before returning it (`Model::validate`).
 - Fold check (diagnostic, like Iki's `folds.ts`; needs `vts-engine`, which
-  `vts-rig` then depends on): evaluate every corner of the parameter box (head
-  angles × body angles × eyes × mouth) and report triangles whose signed area
-  flips or falls below 10 % of rest. Skip the intended closures (eye whites,
-  lower lashes, `mouth_inner`) and triangles of zero rest area.
-- Fill the `Report` (`vts_rig::Report`): the measurements, the warps, every
-  dropped role or motion and the folds. `vts rig` prints it and writes it as
-  JSON beside the model, `mika.vts.json` → `mika.rig.json`, so models written
-  to one directory (e.g. a desktop and a half-scale web build) keep their own
-  reports.
+  `vts-rig` then depends on; skipped with `Options::check_folds = false`):
+  evaluate, as Iki's `foldPoses` does, the rest pose, every parameter alone
+  at its min and its max, every corner of the parameter box (head angles ×
+  body angles × eyes × mouth) and the head-angle corners with every hair
+  sway at its min, then its max (569 poses for the sample), and report
+  triangles whose signed area flips or falls below 10 % of rest, one line per
+  part (how many triangles, the worst one, its ratio and pose). Skip the
+  intended closures (eye whites and lower lashes at a pose where their eye is
+  not fully open, `mouth_inner`) and triangles of rest area below 0.01 px².
+- Fill the `Report` (`vts_rig::Report`, `#[non_exhaustive]`): the
+  measurements, each part (parent, vertex and triangle counts, page), the
+  atlas page sizes, the warps, every dropped role or motion (absent roles,
+  parameters left undeclared, expression parameters dropped), warnings, the
+  number of fold-check poses and the folds. `vts rig` prints it and writes it
+  as JSON beside the model, `mika.vts.json` → `mika.rig.json`, so models
+  written to one directory (e.g. a desktop and a half-scale web build) keep
+  their own reports.
+- Warnings (this design's own thresholds) flag layers that rig but look
+  wrong, so the "check motion" step looks at them; cleaning pixels is not the
+  rigger's job: a layer with no pixel of alpha ≥ 128 (landmarks fall back to
+  the faint box); a nose box over `0.12·hh` (silver's split left a 36 px skin
+  disc that slides over the face on a turn); eyes whose centres differ by
+  over `0.15·hh`; a mouth wider than half the face; an iris wider than 1.1×
+  its eye white; a brow below its eye; an eye, iris, brow, nose or mouth
+  centred outside the face's crop; a chin closer than 20 % of the face's
+  height to the eye row; and, in `hair_front`, `hair_back`, `body` and
+  `face`, a separate opaque island of at least 1 % of the layer whose mean
+  luma differs from the main island's by 100 or more (the sample's grey
+  headwear blob in `hair_front`).
 - Key no mask part's opacity (1.8): parts that something clips to (the eye
   whites, the face) keep their base opacity.
 - Tests: synthetic layer sets (rectangles, as in `vts-layers`'s See-through
   tests) for each rule above (the white collapses at `EyeOpen 0`; the nose
   moves more than the plate at `AngleX 30`; physics outputs exist; every child
-  point lies inside its warp at every key); the real sample when present: rig
-  it, evaluate the parameter corners, assert finite output and no unexpected
-  folds.
+  point lies inside its warp at every key; frame-cut hair stays on the frame;
+  a planted fold is found); the real sets when present (`sample-layers`,
+  `silver-layers`): rig them, validate, evaluate every corner of the head,
+  body, eye and mouth parameters crossed with every other parameter at its
+  min, default and max (1536 poses), assert finite output, no unexpected
+  folds and the expected warning, and run a puppet through every expression
+  with lip-sync.
+- `crates/vts-rig/examples/rig_dir.rs` rigs a layer directory like
+  `vts rig` without the CLI; `examples/sheet.rs` tiles renders into a contact
+  sheet for eyeballing.
 
 ## 4. Renderer (`vts-render`)
 

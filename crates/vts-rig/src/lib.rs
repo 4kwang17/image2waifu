@@ -2,27 +2,74 @@
 //! with blink, gaze, lip-sync mouth, head turn, breathing and hair physics,
 //! from geometry alone (no machine learning).
 //!
-//! Not implemented yet: [`rig`] checks its input and returns
-//! [`RigError::NotImplemented`]. The plan it follows is the "Auto-rigger"
-//! section of `docs/design/rig.md`.
+//! [`rig`] follows the "Auto-rigger" section of `docs/design/rig.md`; each
+//! module does one step of it:
+//!
+//! | module | rig.md | job |
+//! |---|---|---|
+//! | `profile` | 3 | every tunable constant |
+//! | `measure` | 3.2 | landmarks off the alpha: axis, eye row, chin, `hh` |
+//! | `mesh` | 3.3 | grid meshes from the alpha, the mouth's lip-line cut |
+//! | `atlas` | 3.3 | sprites packed into aligned, gapped pages; UVs |
+//! | `parts` | 3.3, 3.6 | one part per layer, with its motions and masks |
+//! | `motions` | 3.5, 3.6 | blink, gaze, brows, mouth, blush, sway, hang |
+//! | `turn` | 3.5 | turn and nod parallax per feature family |
+//! | `body` | 3.7 | body and breath, stated once for warp and head |
+//! | `deformers` | 3.4 | the tree and each warp's covering rect |
+//! | `physics` | 3.7 | hair springs |
+//! | `expressions` | 3.8 | the default expressions |
+//! | `checks` | 3.9 | the fold check |
+//! | `inspect` | 3.9 | warnings about odd layers |
+//!
+//! The library does no file or thread work, so it runs on
+//! `wasm32-unknown-unknown` too.
+//!
+//! The rigger ports the ideas and constants of Iki's auto-rigger (MIT,
+//! `packages/editor/src/auto-rig`); each module names the Iki files it
+//! follows.
 
-use std::collections::BTreeMap;
-use std::fmt;
+mod atlas;
+mod body;
+mod checks;
+mod deformers;
+mod expressions;
+mod geom;
+mod inspect;
+mod measure;
+mod mesh;
+mod motions;
+mod parts;
+mod physics;
+mod pin;
+pub mod profile;
+mod raster;
+mod report;
+mod turn;
 
-use serde::Serialize;
-use vts_layers::{LayerSet, Role};
-use vts_model::{Model, Rect};
+use std::collections::BTreeSet;
+
+use vts_layers::{LayerSet, Role, Side};
+use vts_model::{Mesh, Model, ModelError, Part, Texture, ValidationError, param};
+
+use crate::measure::{Layers, Measure};
+use crate::parts::PartBuild;
+pub use crate::report::{PartSummary, Report, WarpSummary};
 
 /// How to rig a layer set.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
     /// The model's display name.
     pub name: String,
+    /// Texture resolution relative to the layers (e.g. 0.5 for the web), in
+    /// `(0, 1]`. Positions stay canvas pixels; only the atlas shrinks.
+    pub texture_scale: f32,
+    /// Run the fold check (3.9) and report its findings.
+    pub check_folds: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { name: "character".to_owned() }
+        Self { name: "character".to_owned(), texture_scale: 1.0, check_folds: true }
     }
 }
 
@@ -30,8 +77,24 @@ impl Default for Options {
 pub enum RigError {
     #[error("the layer set lacks required roles: {}", names(.0))]
     MissingRoles(Vec<Role>),
-    #[error("auto-rigging is not implemented yet (planned in docs/design/rig.md)")]
-    NotImplemented,
+    #[error("required layer {0} has no pixel with alpha >= 8")]
+    EmptyLayer(Role),
+    #[error("the face is {width:.0} px wide; at least {min:.0} px are needed to mesh it")]
+    FaceTooNarrow { width: f32, min: f32 },
+    #[error(
+        "eye_L (centre x {left_x:.0}) is not to the right of eye_R (centre x {right_x:.0}); \
+         the character's left eye is on the viewer's right"
+    )]
+    EyesSwapped { left_x: f32, right_x: f32 },
+    #[error("the mouth (centre y {mouth_y:.0}) is not below the eyes (y {eye_y:.0})")]
+    MouthAboveEyes { mouth_y: f32, eye_y: f32 },
+    #[error("invalid option: {0}")]
+    InvalidOption(String),
+    #[error("cannot encode an atlas page")]
+    Texture(#[source] ModelError),
+    /// The rigger built a model that breaks the format's rules: a bug.
+    #[error("the rigger built an invalid model (a bug): {0}")]
+    Invalid(#[source] ValidationError),
 }
 
 /// A rigged model and the report on how it was built.
@@ -41,76 +104,153 @@ pub struct Rigged {
     pub report: Report,
 }
 
-/// What the rigger measured, built and left out, for the user's "check
-/// motion" step (`docs/design/rig.md` 3.9). `vts rig` prints it and writes
-/// it beside the model as JSON, through [`fmt::Display`] and
-/// [`Serialize`], so fields can grow with the rigger without touching the
-/// CLI.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
-#[non_exhaustive]
-pub struct Report {
-    /// The measurements of 3.2 (`axis_x`, `hh`, `eye_y`, ...), canvas pixels.
-    pub measurements: BTreeMap<String, f32>,
-    /// Every warp built.
-    pub warps: Vec<WarpSummary>,
-    /// Each role or motion left out, with the reason.
-    pub dropped: Vec<String>,
-    /// Triangles the fold check flagged, one line each.
-    pub folds: Vec<String>,
-}
-
-/// One warp of the deformer tree.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct WarpSummary {
-    pub id: String,
-    pub rect: Rect,
-    pub cols: u16,
-    pub rows: u16,
-}
-
-impl fmt::Display for Report {
-    /// One line per item, each section only when it has items; the fold
-    /// check always says how it went.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.measurements.is_empty() {
-            let list: Vec<String> = self.measurements.iter().map(|(name, v)| format!("{name} {v:.1}")).collect();
-            writeln!(f, "measurements (px): {}", list.join(", "))?;
-        }
-        for w in &self.warps {
-            let r = w.rect;
-            writeln!(
-                f,
-                "warp {}: {} x {} cells over x {:.0}..{:.0}, y {:.0}..{:.0}",
-                w.id,
-                w.cols,
-                w.rows,
-                r.x,
-                r.x + r.width,
-                r.y,
-                r.y + r.height
-            )?;
-        }
-        for d in &self.dropped {
-            writeln!(f, "dropped: {d}")?;
-        }
-        if self.folds.is_empty() {
-            writeln!(f, "folds: none")?;
-        }
-        for fold in &self.folds {
-            writeln!(f, "fold: {fold}")?;
-        }
-        Ok(())
-    }
-}
-
 /// Rigs `layers` into a model.
 pub fn rig(layers: &LayerSet, options: &Options) -> Result<Rigged, RigError> {
     let missing = layers.missing_required();
     if !missing.is_empty() {
         return Err(RigError::MissingRoles(missing));
     }
-    let _ = options;
-    Err(RigError::NotImplemented)
+    let scale = options.texture_scale;
+    if !(scale > 0.0 && scale <= 1.0) {
+        return Err(RigError::InvalidOption(format!("texture_scale {scale} is outside (0, 1]")));
+    }
+    let mut report = Report::default();
+    let mut set = Layers::collect(layers, &mut report.dropped)?;
+    if !set.has(Role::Body) {
+        for side in Side::BOTH {
+            if set.has(Role::Arm(side)) {
+                set.remove(Role::Arm(side));
+                report.dropped.push(format!("{}: arms ride the body, and there is no body layer", Role::Arm(side)));
+            }
+        }
+    }
+    let m = Measure::new(&set)?;
+    report.measurements = m.entries().into_iter().collect();
+    report.warnings = inspect::warnings(&set, &m);
+
+    let brows = Side::BOTH.map(|s| set.get(Role::Brow(s)).map(|l| l.lbox));
+    let turn = turn::Turn::new(&m, brows);
+    // A body layer always meshes: its crop box holds paint.
+    let has_body = set.has(Role::Body);
+    let context = parts::Context { layers: &set, m: &m, turn: &turn, has_body };
+    let mut built = parts::build(&context, &mut report.dropped);
+    // A clip mask whose layer was skipped would dangle.
+    let ids: BTreeSet<String> = built.iter().map(|p| p.id.clone()).collect();
+    for p in &mut built {
+        p.clip.retain(|c| ids.contains(c));
+    }
+    let declared = declare(&built, has_body, &mut report.dropped);
+
+    let sprites: Vec<atlas::Sprite> = built.iter().map(|p| p.sprite.clone()).collect();
+    let atlas = atlas::pack(&sprites, scale);
+    let tree = deformers::build(&built, &m, &turn, has_body);
+
+    let mut model = Model::new(options.name.clone(), layers.width(), layers.height());
+    model.generator = Some(format!("vts-rig {}", env!("CARGO_PKG_VERSION")));
+    model.parameters =
+        param::STANDARD.iter().filter(|s| declared.contains(s.id)).map(param::Standard::to_parameter).collect();
+    for page in &atlas.pages {
+        model.textures.push(Texture::from_image(page).map_err(RigError::Texture)?);
+        report.pages.push([page.width(), page.height()]);
+    }
+    let mut closes = Vec::with_capacity(built.len());
+    for (i, p) in built.into_iter().enumerate() {
+        let placed = atlas.placed[i];
+        report.parts.push(PartSummary {
+            id: p.id.clone(),
+            parent: p.warp.id().to_owned(),
+            vertices: p.pos.len(),
+            triangles: p.indices.len() / 3,
+            page: placed.page,
+        });
+        closes.push(p.closes);
+        model.parts.push(Part {
+            id: p.id,
+            parent: Some(p.warp.id().to_owned()),
+            mesh: Mesh {
+                texture: placed.page,
+                uvs: p.tex.iter().map(|&t| atlas.uv(i, t)).collect(),
+                positions: p.pos,
+                indices: p.indices,
+            },
+            opacity: p.opacity,
+            morphs: p.morphs,
+            clip: p.clip,
+        });
+    }
+    model.deformers = tree.deformers;
+    report.warps = tree.warps;
+    model.physics = physics::rigs(&declared);
+    model.expressions = expressions::expressions(&declared, &mut report.dropped);
+    round_offsets(&mut model);
+    model.validate().map_err(RigError::Invalid)?;
+
+    if options.check_folds {
+        let rig = vts_engine::Rig::new(model.clone()).map_err(|e| match e {
+            vts_engine::EngineError::Invalid(v) => RigError::Invalid(v),
+        })?;
+        let found = checks::fold_check(&rig, &closes);
+        report.fold_poses = found.poses;
+        report.folds = found.folds;
+    }
+    Ok(Rigged { model, report })
+}
+
+/// The standard parameters this model's parts use (3.4), noting the motions
+/// left out for lack of a layer.
+fn declare(built: &[PartBuild], has_body: bool, dropped: &mut Vec<String>) -> BTreeSet<&'static str> {
+    let has = |id: &str| built.iter().any(|p| p.id == id);
+    let mut out: BTreeSet<&'static str> = [
+        param::ANGLE_X,
+        param::ANGLE_Y,
+        param::ANGLE_Z,
+        param::EYE_L_OPEN,
+        param::EYE_R_OPEN,
+        param::MOUTH_OPEN,
+        param::MOUTH_FORM,
+        param::BREATH,
+    ]
+    .into();
+    let mut gate = |on: bool, ids: &[&'static str], why: &str| {
+        if on {
+            out.extend(ids);
+        } else {
+            dropped.push(format!("{}: {why}", ids.join(", ")));
+        }
+    };
+    gate(has("iris_L") || has("iris_R"), &[param::EYE_BALL_X, param::EYE_BALL_Y], "no iris to move");
+    gate(has("brow_L"), &[param::BROW_L_Y, param::BROW_L_ANGLE], "no brow_L");
+    gate(has("brow_R"), &[param::BROW_R_Y, param::BROW_R_ANGLE], "no brow_R");
+    gate(has("blush_L") || has("blush_R"), &[param::CHEEK], "no blush");
+    gate(
+        has_body,
+        &[param::BODY_ANGLE_X, param::BODY_ANGLE_Y, param::BODY_ANGLE_Z],
+        "no body (no body_warp; upper_body keeps only the breath)",
+    );
+    gate(has("hair_front"), &[param::HAIR_FRONT], "no hair_front");
+    gate(has("hair_side_L") || has("hair_side_R"), &[param::HAIR_SIDE], "no side lock");
+    gate(has("hair_back"), &[param::HAIR_BACK], "no hair_back");
+    let hair = ["hair_front", "hair_side_L", "hair_side_R", "hair_back"].iter().any(|id| has(id));
+    gate(hair, &[param::AMBIENT_SWAY], "no hair to sway");
+    out
+}
+
+/// Rounds every morph offset to 1/100 px: the file stays small and a re-rig
+/// is byte-stable, far below what shows.
+fn round_offsets(model: &mut Model) {
+    let round = |v: &mut [f32; 2]| *v = v.map(|c| (c * 100.0).round() / 100.0 + 0.0);
+    for part in &mut model.parts {
+        for key in part.morphs.iter_mut().flat_map(|m| m.keys.iter_mut()) {
+            key.offsets.iter_mut().for_each(round);
+        }
+    }
+    for d in &mut model.deformers {
+        if let vts_model::Deformer::Warp(w) = d {
+            for key in w.morphs.iter_mut().flat_map(|m| m.keys.iter_mut()) {
+                key.offsets.iter_mut().for_each(round);
+            }
+        }
+    }
 }
 
 fn names(roles: &[Role]) -> String {
@@ -118,42 +258,4 @@ fn names(roles: &[Role]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use vts_layers::Side;
-
-    #[test]
-    fn reports_missing_roles_before_anything_else() {
-        let mut set = LayerSet::new(4, 4);
-        set.insert(Role::Face, image::RgbaImage::new(4, 4)).unwrap();
-        let err = rig(&set, &Options::default()).unwrap_err();
-        assert_eq!(err.to_string(), "the layer set lacks required roles: eye_L, eye_R, mouth");
-        for role in [Role::Eye(Side::Left), Role::Eye(Side::Right), Role::Mouth] {
-            set.insert(role, image::RgbaImage::new(4, 4)).unwrap();
-        }
-        assert!(matches!(rig(&set, &Options::default()), Err(RigError::NotImplemented)));
-    }
-
-    #[test]
-    fn a_report_prints_one_line_per_item() {
-        assert_eq!(Report::default().to_string(), "folds: none\n");
-        let mut report = Report::default();
-        report.measurements.insert("hh".to_owned(), 190.25);
-        report.measurements.insert("axis_x".to_owned(), 539.0);
-        report.warps.push(WarpSummary {
-            id: "face_turn".to_owned(),
-            rect: Rect { x: 280.0, y: 300.0, width: 520.0, height: 480.0 },
-            cols: 6,
-            rows: 6,
-        });
-        report.dropped.push("hair_side_L: no pixel with alpha >= 8".to_owned());
-        report.folds.push("face triangle 12 at AngleX 30, AngleY -30".to_owned());
-        assert_eq!(
-            report.to_string(),
-            "measurements (px): axis_x 539.0, hh 190.2\n\
-             warp face_turn: 6 x 6 cells over x 280..800, y 300..780\n\
-             dropped: hair_side_L: no pixel with alpha >= 8\n\
-             fold: face triangle 12 at AngleX 30, AngleY -30\n"
-        );
-    }
-}
+mod tests;

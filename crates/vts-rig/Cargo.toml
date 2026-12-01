@@ -7,13 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+image = { version = "0.25.9", default-features = false, features = ["png"] }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
+vts-engine.workspace = true
 vts-layers.workspace = true
 vts-model.workspace = true
 
 [dev-dependencies]
-image = { version = "0.25.9", default-features = false, features = ["png"] }
+serde_json = "1.0.154"
 
 [lints]
 workspace = true
