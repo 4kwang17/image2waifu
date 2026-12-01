@@ -1005,13 +1005,24 @@ likewise for the brow parameters.
   (`L`), those left of it the right lock (`R`), each spanning its runs.
   Silver: a long left-of-axis lock (x 330–490, to y 1102) and short strands
   right of it (x 670–760); the sample: a lock each side (x 340–470 and
-  640–770). A lock swings from `root = eye_y − 0.1·hh` (above, it is the
-  bangs' mass) to its lowest paint; its membership is 1 over its columns,
-  easing to 0 over `0.35·hh` outside them (a lock swinging into the bangs'
-  columns then never folds the triangles bridging them). At ±1:
-  - bangs, `ParamHairFront`: `dx = v·0.12·hh·t^1.4·(1 − m_L − m_R)`, `t`
-    from the crop's top to the lowest paint outside the locks, `m` the
-    locks' memberships;
+  640–770). A run centred exactly on the axis is `L`'s. A lock swings from
+  `root = eye_y − 0.1·hh` (above, it is the bangs' mass) to its lowest
+  paint; its membership is 1 over its columns, easing to 0 (smoothstep)
+  over a band outside them, at least `0.35·hh` wide and, down the lock,
+  `1.5·(0.22·t^1.4 + 0.12·u^1.4 + 0.12·t_b^1.4)·hh / 0.75` (`t`, `u`, `t_b`
+  below, at that row): wide enough that with the lock's two links and the
+  bangs at full and opposite the sway's slope across it stays under 0.75,
+  so a cell beside the lock keeps a quarter of its width. A sway moves
+  points only sideways, so the band's change down the lock is a shear and
+  keeps every triangle's area. *(Revised after review: a fixed `0.35·hh`
+  band let silver's left lock, swinging against the bangs, flip a strand
+  beside its tip to −0.51 of its area, at poses the fold check did not
+  take.)* Where the two locks' bands overlap, their memberships are scaled
+  to sum to 1, so no sway counts twice. At ±1:
+  - bangs, `ParamHairFront`: `dx = v·0.12·hh·t_b^1.4·(1 − m_L − m_R)`,
+    `t_b` from the crop's top to the lowest opaque paint outside the locks
+    (for bangs drawn translucent all over, their lowest paint at all), `m`
+    the locks' memberships;
   - lock `s`, `ParamHairSide{s}` (upper link, its whole length):
     `dx = v·0.22·hh·t^1.4·m_s`, `t` from its root to its bottom;
     `ParamHairSide{s}2` (lower link): `dx = v·0.12·hh·u^1.4·m_s`,
@@ -1163,8 +1174,15 @@ sides.
   width (a laugh, a vowel over a smile), and the corners of the head and
   body angles and the breath with every hair sway (`ParamHair*`, the split
   locks' links included) at its min, then its max (what the sway stacks on,
-  on hair cut by the frame above all; 2871 poses for either real set, 2345
-  before the eye smile and the mouth's width joined), and
+  on hair cut by the frame above all), every corner of the head's turn and
+  nod with the brows' rise and tilt and the gaze, and every pattern of the
+  sways as physics drives them, crossed with the head's turn and roll at
+  their min, rest and max: each spring on its own and each split lock's two
+  links independently, each at its min, rest or max (the bangs at 1.4 Hz
+  drift out of phase with a lock at 1 Hz, and a lock's lower link lags its
+  upper and whips past it). 9671 poses for either real set (2871 before
+  the sway patterns, which a lock swinging against silver's bangs, a strand
+  flipped to −0.51, showed were missing), and
   report triangles whose signed area flips or falls below 10 % of rest (a
   NaN ratio, which finite frames cannot give, would count as the worst),
   one line per part (how many triangles, the worst one, its ratio and
@@ -1222,7 +1240,8 @@ sides.
   a planted fold is found); the real sets when present (`sample-layers`,
   `silver-layers`): rig them, validate, evaluate every corner of the head,
   body, eye and mouth parameters crossed with every other parameter at its
-  min, default and max (1536 poses), assert finite output, no folds at any
+  min, default and max (1536 poses), and every sway pattern above (3⁸
+  poses on either set), assert finite output, no folds at any
   of those poses (the fold check's triangle test, not just its own poses),
   hair and the body cut by the frame within 1 px of the bottom and 4 px of a side there,
   and within 0.5 px of the bottom and 1 px of a side between the rolls'
@@ -1232,7 +1251,10 @@ sides.
   half a second and keep every hair spring's peak between 0.15 and 0.95;
   and run a puppet through every expression with lip-sync. Synthetic tests
   also split bangs with a lock each side and check each lock answers its
-  own two links and the bangs' sway leaves it.
+  own two links and the bangs' sway leaves it, that a strand beside a short
+  lock keeps a tenth of its area with the lock and the bangs swinging
+  against each other, and that the fold check finds a fold only such
+  opposite sways make.
 - `crates/vts-rig/examples/rig_dir.rs` rigs a layer directory like
   `vts rig` without the CLI; `examples/sheet.rs` tiles renders into a contact
   sheet for eyeballing. For the "check motion" step, `vts render` also takes

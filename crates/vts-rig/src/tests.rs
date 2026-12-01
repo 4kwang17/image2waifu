@@ -584,6 +584,56 @@ fn locks_split_from_the_bangs_swing_on_their_own_chains() {
     assert!((swung[other][0] - base[other][0]).abs() < 0.01);
 }
 
+/// The smallest share of its rest area any triangle of `part` keeps at a
+/// pose (negative: flipped).
+fn worst_ratio(rig: &Rig, part: &str, values: &[(&str, f32)]) -> f32 {
+    let i = rig.part_index(part).unwrap();
+    let rest = rig.mesh(i).positions.clone();
+    let (frame, base) = (pose(rig, values), pose(rig, &[]));
+    let (p, r) = (frame.part(i).positions, base.part(i).positions);
+    assert_eq!(rest.len(), r.len());
+    let (tris, _) = rig.mesh(i).indices.as_chunks::<3>();
+    tris.iter()
+        .map(|t| t.map(usize::from))
+        .filter_map(|[a, b, c]| {
+            let rest = geom::doubled_area(r[a], r[b], r[c]);
+            (rest.abs() >= 0.01).then(|| geom::doubled_area(p[a], p[b], p[c]) / rest)
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
+#[test]
+fn a_lock_swinging_against_the_bangs_folds_no_strand_beside_it() {
+    // Regression: the lock's band was a fixed 0.35 hh, too narrow for its
+    // two links' swing, so a strand beside a short lock flipped (to -0.31
+    // of its area) when the lock swung one way and the bangs the other.
+    // Bangs, a short lock (x 250..275, to y 270) and an 8 px strand 10 px
+    // right of it.
+    let full = full_set();
+    let mut set = LayerSet::new(W, H);
+    for (role, img) in full.iter().filter(|(r, _)| !matches!(r, Role::HairSide(_))) {
+        set.insert(role, img.clone()).unwrap();
+    }
+    let bangs = layer(|i| {
+        rect(i, 110, 60, 290, 150, [70, 50, 40, 255]);
+        rect(i, 250, 60, 275, 270, [70, 50, 40, 255]);
+        rect(i, 285, 60, 293, 230, [70, 50, 40, 255]);
+    });
+    set.insert(Role::HairFront, bangs).unwrap();
+    let Rigged { model, report } = rigged(&set);
+    assert!(model.parameter(crate::profile::HAIR_SIDE_L).is_some(), "the short lock is split");
+    assert!(report.folds.is_empty(), "{:?}", report.folds);
+    use crate::profile::{HAIR_SIDE_L, HAIR_SIDE_L2};
+    let rig = Rig::new(model).unwrap();
+    for v in [-1.0, 1.0] {
+        for z in [-30.0, 0.0, 30.0] {
+            let values = [(HAIR_SIDE_L, v), (HAIR_SIDE_L2, v), (param::HAIR_FRONT, -v), (param::ANGLE_Z, z)];
+            let ratio = worst_ratio(&rig, "hair_front", &values);
+            assert!(ratio >= 0.1, "{values:?}: a triangle keeps {ratio} of its area");
+        }
+    }
+}
+
 #[test]
 fn physics_drives_the_hair_from_the_head() {
     let Rigged { model, .. } = rigged(&full_set());
@@ -1222,6 +1272,40 @@ fn the_fold_check_crosses_the_mouth_form_and_the_breath_with_the_corners() {
     let found = checks::fold_check(&rig, &closes);
     assert!(found.folds.iter().any(|f| f.starts_with("face: ") && f.contains("flips")), "{:?}", found.folds);
     assert!(found.folds.iter().any(|f| f.starts_with("body: ") && f.contains("flips")), "{:?}", found.folds);
+}
+
+#[test]
+fn the_fold_check_swings_the_sways_against_each_other() {
+    // Regression: every sway went to its min, then its max, together, so a
+    // fold only the bangs swinging one way and a lock the other make (the
+    // springs drift out of phase all the time) went unseen. A squeeze of
+    // the face at HairFront -1 and another at HairSideL +1: each alone
+    // leaves 0.4 of the area, together they flip it.
+    let full = full_set();
+    let mut set = LayerSet::new(W, H);
+    for (role, img) in full.iter().filter(|(r, _)| !matches!(r, Role::HairSide(_))) {
+        set.insert(role, img.clone()).unwrap();
+    }
+    set.insert(
+        Role::HairFront,
+        layer(|i| {
+            rect(i, 110, 60, 290, 150, [70, 50, 40, 255]);
+            rect(i, 250, 60, 275, 270, [70, 50, 40, 255]);
+        }),
+    )
+    .unwrap();
+    let Rigged { mut model, .. } = rigged(&set);
+    let face = model.parts.iter_mut().find(|p| p.id == "face").unwrap();
+    let squeeze: Vec<[f32; 2]> = face.mesh.positions.iter().map(|p| [-0.6 * (p[0] - 200.0), 0.0]).collect();
+    for (id, stops, at) in [(param::HAIR_FRONT, [-1.0, 0.0], 0), (crate::profile::HAIR_SIDE_L, [0.0, 1.0], 1)] {
+        let mut keys = vec![vts_model::MorphKey::default(); 2];
+        keys[at] = vts_model::MorphKey { offsets: squeeze.clone(), opacity: None };
+        face.morphs.push(Morph { axes: vec![motions::axis(id, &stops)], keys });
+    }
+    let closes = closes_of(&model);
+    let rig = Rig::new(model).unwrap();
+    let found = checks::fold_check(&rig, &closes);
+    assert!(found.folds.iter().any(|f| f.starts_with("face: ") && f.contains("flips")), "{:?}", found.folds);
 }
 
 #[test]

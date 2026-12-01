@@ -262,10 +262,16 @@ pub const LOCK_MIN_WIDTH: f32 = 0.08;
 /// Own: a lock swings from this far above the eye row, hh (above it, it is
 /// the bangs' mass) ...
 pub const LOCK_ROOT: f32 = 0.1;
-/// ... and its sway reaches this far past its columns, hh, easing out, so
-/// a lock swinging into the bangs' columns does not fold the triangles
-/// bridging them.
+/// ... and its sway reaches at least this far past its columns, hh, easing
+/// out, so a lock swinging into the bangs' columns does not fold the
+/// triangles bridging them; ...
 pub const LOCK_BLEND: f32 = 0.35;
+/// ... farther down the lock, as far as keeps the sway's slope across that
+/// band under this (a cell beside the lock keeps at least `1 − LOCK_SHEAR`
+/// of its width with the lock's links and the bangs at full and opposite).
+/// Revised after review: a fixed 0.35 hh band let a lock swinging against
+/// the bangs flip silver's strands beside its tip (to −0.51 of their area).
+pub const LOCK_SHEAR: f32 = 0.75;
 
 // --- 3.7 body, breath and physics -------------------------------------------
 

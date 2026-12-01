@@ -206,6 +206,36 @@ fn check(name: &str, expected: &[&str]) {
     }
     eprintln!("{name}: {poses} corner poses evaluated; frame-cut hair strays {:?}", edges.worst);
     assert!(folds.found.is_empty(), "folds at the corner poses: {:#?}", folds.found);
+    // The sways as physics drives them: each spring on its own (the bangs
+    // and a lock out of phase), each lock's two links independently, on the
+    // head's turn and roll at their min, rest and max (rig.md 3.9). With
+    // every sway at one end together, silver's lock swinging against its
+    // bangs flipped a strand to -0.51 unseen.
+    let swayed = [
+        param::HAIR_FRONT,
+        param::HAIR_SIDE,
+        param::HAIR_BACK,
+        "ParamHairSideL",
+        "ParamHairSideL2",
+        "ParamHairSideR",
+        "ParamHairSideR2",
+        param::ANGLE_X,
+        param::ANGLE_Z,
+    ];
+    let swayed: Vec<usize> = swayed.iter().filter_map(|id| defaults.index(id)).collect();
+    let mut sway_folds = Folds::new(&rig);
+    for code in 0..3usize.pow(swayed.len() as u32) {
+        params.copy_from(&defaults);
+        let mut rest = code;
+        for &i in &swayed {
+            let info = defaults.info(i);
+            params.set(i, [info.min, info.default, info.max][rest % 3]);
+            rest /= 3;
+        }
+        rig.evaluate_into(&params, &mut frame);
+        sway_folds.check(&rig, &params, &frame, &format!("sway pattern {code}"));
+    }
+    assert!(sway_folds.found.is_empty(), "folds at the sway patterns: {:#?}", sway_folds.found);
     // Every head and body angle at its extreme together, with the breath and
     // the sways: the cut bottom stays on the frame; the side hold, which
     // only acts inward and so does not add across motions, lets a cut side

@@ -58,6 +58,33 @@ const FACE_CORNERS: [&str; 9] = [
     param::MOUTH_FORM,
     crate::profile::MOUTH_WIDTH,
 ];
+/// The features' own motions crossed with the head's turn and nod: the
+/// brows' rise and tilt and the gaze.
+const FEATURE_CORNERS: [&str; 8] = [
+    param::ANGLE_X,
+    param::ANGLE_Y,
+    param::BROW_L_Y,
+    param::BROW_R_Y,
+    param::BROW_L_ANGLE,
+    param::BROW_R_ANGLE,
+    param::EYE_BALL_X,
+    param::EYE_BALL_Y,
+];
+/// The hair's sways as physics drives them: each spring on its own, so any
+/// two can swing opposite ways (the bangs at 1.4 Hz against a lock at
+/// 1 Hz), and a split lock's two links as one group whose lower link lags
+/// the upper and can whip past it, so each link takes its min, rest and max
+/// independently.
+const SWAY_GROUPS: [&[&str]; 5] = [
+    &[param::HAIR_FRONT],
+    &[param::HAIR_SIDE],
+    &[param::HAIR_BACK],
+    &[crate::profile::HAIR_SIDE_L, crate::profile::HAIR_SIDE_L2],
+    &[crate::profile::HAIR_SIDE_R, crate::profile::HAIR_SIDE_R2],
+];
+/// What every sign pattern of the sway groups is crossed with: the head's
+/// turn and roll at their min, rest and max (the springs' main inputs).
+const SWAY_PATTERN_AXES: [&str; 2] = [param::ANGLE_X, param::ANGLE_Z];
 /// What the hair's sways stack on, on hair cut by the frame above all.
 const SWAY_CORNERS: [&str; 7] = [
     param::ANGLE_X,
@@ -72,9 +99,11 @@ const SWAY_CORNERS: [&str; 7] = [
 /// The poses checked: rest; each parameter alone at its min and max; every
 /// min/max corner of the head angles, body angles, eyes, mouth (open and
 /// form) and breath; every corner of the head's turn and nod with the eyes'
-/// opening and smile and the mouth's opening, form and width; and the
-/// corners of the head and body angles and the
-/// breath with every hair sway at its min, then its max.
+/// opening and smile and the mouth's opening, form and width, and with the
+/// brows and the gaze; the corners of the head and body angles and the
+/// breath with every hair sway at its min, then its max; and every pattern
+/// of the sway groups (each link at its min, rest or max), crossed with the
+/// head's turn and roll at their min, rest and max.
 pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
     let infos = params.infos();
     let ends = |i: usize| [infos[i].min, infos[i].max];
@@ -105,6 +134,11 @@ pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
         faces = expand(faces, &[i]);
     }
     out.extend(faces);
+    let mut features = vec![Vec::new()];
+    for i in declared(&FEATURE_CORNERS) {
+        features = expand(features, &[i]);
+    }
+    out.extend(features);
     // Every hair sway: the standard ones and the split locks' links.
     let sways: Vec<usize> = (0..infos.len()).filter(|&i| infos[i].id.starts_with("ParamHair")).collect();
     if !sways.is_empty() {
@@ -114,6 +148,25 @@ pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
         }
         out.extend(expand(stacked, &sways));
     }
+    // The sway groups' patterns: each declared link at its min, rest or max,
+    // independently, on the head's turn and roll at theirs.
+    let mut patterns: Vec<Pose> = vec![Vec::new()];
+    for i in SWAY_GROUPS.iter().flat_map(|group| declared(group)).chain(declared(&SWAY_PATTERN_AXES)) {
+        let info = &infos[i];
+        patterns = patterns
+            .into_iter()
+            .flat_map(|pose| {
+                [info.min, info.default, info.max].map(|v| {
+                    let mut next = pose.clone();
+                    if v != info.default {
+                        next.push((i, v));
+                    }
+                    next
+                })
+            })
+            .collect();
+    }
+    out.extend(patterns);
     // Deduplicate by content, keeping the first.
     let mut seen = BTreeSet::new();
     out.retain(|pose| {
