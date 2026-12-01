@@ -1,0 +1,315 @@
+//! Map See-through output onto a [`LayerSet`].
+//!
+//! See-through ("Single-image Layer Decomposition for Anime Characters",
+//! SIGGRAPH 2026, <https://github.com/shitagaki-lab/see-through>) writes one
+//! full-canvas RGBA PNG per semantic tag into a per-image directory:
+//! `front hair.png`, `face.png`, `irides.png`, `eyewhite.png`, ...
+//!
+//! This module merges and splits those tags into roles, splits paired parts
+//! into the character's left and right, and crops a front-facing bust, the
+//! framing the auto-rigger is built for.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use image::RgbaImage;
+use serde::Serialize;
+
+use crate::ops::{self, Rect};
+use crate::{LayerSet, LayersError, Role, Side};
+
+/// Width of the output canvas unless asked otherwise.
+pub const DEFAULT_WIDTH: u32 = 1100;
+
+/// See-through zeroes alpha below this as decomposition noise; so do we.
+const NOISE_ALPHA: u8 = 15;
+
+/// Tags merged into the single `body` role, back to front.
+const BODY_TAGS: [&str; 10] = [
+    "wings", "tail", "legwear", "footwear", "bottomwear", "neck", "topwear", "neckwear", "handwear", "objects",
+];
+
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    /// Output canvas width in pixels; the height follows the bust crop.
+    pub width: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { width: DEFAULT_WIDTH }
+    }
+}
+
+/// What the mapping did, for the user's layer check.
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    /// Face centre line in source pixels; paired parts were split here.
+    pub centre_x: f32,
+    /// Role name → the tags merged into it.
+    pub merged: BTreeMap<String, Vec<String>>,
+    /// Tags that were absent or could not be mapped yet.
+    pub skipped: Vec<String>,
+    /// Bust crop in source pixels: `[x0, y0, x1, y1]`.
+    pub crop: [i64; 4],
+    /// Output canvas `[width, height]`.
+    pub canvas: [u32; 2],
+    pub roles: Vec<String>,
+}
+
+/// Maps the See-through output in `dir` onto a bust-cropped layer set.
+pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersError> {
+    let mut tags = Tags { dir, size: None };
+    let face = tags.load("face")?.ok_or_else(|| unusable(dir, "has no face layer"))?;
+    tags.size = Some(face.dimensions());
+    let eyewhite = tags.load("eyewhite")?.ok_or_else(|| unusable(dir, "has no eyewhite layer"))?;
+
+    let face_box = ops::alpha_bbox(&face, 128).ok_or_else(|| unusable(dir, "has a face layer with no opaque pixels"))?;
+    let eye_box = ops::alpha_bbox(&eyewhite, 64);
+    let centre_x = eye_box.map_or(face_box.center_x(), |b| b.center_x());
+
+    let mut merged = BTreeMap::new();
+    let mut skipped = Vec::new();
+    let mut roles: BTreeMap<Role, RgbaImage> = BTreeMap::new();
+
+    let mut merge = |role: Role, names: &[&str], tags: &Tags, roles: &mut BTreeMap<Role, RgbaImage>| {
+        let mut out: Option<RgbaImage> = None;
+        let mut used = Vec::new();
+        for name in names {
+            if let Some(img) = tags.load(name)? {
+                match out.as_mut() {
+                    Some(base) => ops::over(base, &img),
+                    None => out = Some(img),
+                }
+                used.push((*name).to_owned());
+            }
+        }
+        if let Some(img) = out {
+            roles.insert(role, img);
+            merged.insert(role.to_string(), used);
+        }
+        Ok::<_, LayersError>(())
+    };
+
+    // The face plate carries the ears: they turn with the face.
+    merge(Role::Face, &["face", "ears", "earwear"], &tags, &mut roles)?;
+    merge(Role::HairFront, &["front hair", "headwear"], &tags, &mut roles)?;
+    merge(Role::HairBack, &["back hair"], &tags, &mut roles)?;
+    merge(Role::Body, &BODY_TAGS, &tags, &mut roles)?;
+
+    type PairedRole = fn(Side) -> Role;
+    let paired: [(&str, PairedRole); 3] = [("eyewhite", Role::Eye), ("irides", Role::Iris), ("eyebrow", Role::Brow)];
+    for (tag, role) in paired {
+        match tags.load(tag)? {
+            Some(img) => {
+                let [left, right] = split_lr(&img, centre_x);
+                roles.insert(role(Side::Left), left);
+                roles.insert(role(Side::Right), right);
+            }
+            None => skipped.push(tag.to_owned()),
+        }
+    }
+
+    match tags.load("eyelash")? {
+        Some(lash) => {
+            let [left, right] = split_lr(&lash, centre_x);
+            for (side, half) in [(Side::Left, left), (Side::Right, right)] {
+                let (upper, lower) = split_lash(&half, roles.get(&Role::Eye(side)));
+                roles.insert(Role::Lash(side), upper);
+                if let Some(lower) = lower {
+                    roles.insert(Role::LashLower(side), lower);
+                }
+            }
+        }
+        None => skipped.push("eyelash".to_owned()),
+    }
+
+    for (tag, role) in [("nose", Role::Nose), ("mouth", Role::Mouth)] {
+        match tags.load(tag)? {
+            Some(img) => {
+                roles.insert(role, img);
+            }
+            None => skipped.push(tag.to_owned()),
+        }
+    }
+
+    if tags.load("eyewear")?.is_some() {
+        skipped.push("eyewear (needs a custom part; not rigged yet)".to_owned());
+    }
+
+    // A half can come out empty, e.g. a brow hidden under the bangs.
+    roles.retain(|_, img| !ops::is_empty(img));
+
+    let crop = bust_box(face_box, eye_box);
+    let width = opts.width.max(1);
+    let scale = f64::from(width) / crop.width() as f64;
+    let height = ((crop.height() as f64 * scale).round() as u32).max(1);
+
+    let mut set = LayerSet::new(width, height);
+    for (role, img) in &roles {
+        set.insert(*role, ops::resize(&ops::crop_pad(img, crop), width, height))?;
+    }
+    let missing = set.missing_required();
+    if !missing.is_empty() {
+        let names: Vec<String> = missing.iter().map(Role::to_string).collect();
+        return Err(unusable(dir, &format!("is missing required roles after mapping: {}", names.join(", "))));
+    }
+
+    let report = Report {
+        centre_x,
+        merged,
+        skipped,
+        crop: [crop.x0, crop.y0, crop.x1, crop.y1],
+        canvas: [width, height],
+        roles: set.iter().map(|(r, _)| r.to_string()).collect(),
+    };
+    Ok((set, report))
+}
+
+/// Loads tag layers from one See-through output directory.
+struct Tags<'a> {
+    dir: &'a Path,
+    /// Canvas size every tag must share, once known.
+    size: Option<(u32, u32)>,
+}
+
+impl Tags<'_> {
+    /// The tag's layer with faint noise cleared, or `None` when it is absent or empty.
+    fn load(&self, tag: &str) -> Result<Option<RgbaImage>, LayersError> {
+        let path = self.dir.join(format!("{tag}.png"));
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let mut img = image::open(&path).map_err(|e| LayersError::image(&path, e))?.into_rgba8();
+        if let Some(size) = self.size
+            && img.dimensions() != size
+        {
+            return Err(LayersError::Unusable(format!(
+                "{} is {:?} px, but the face layer is {size:?} px",
+                path.display(),
+                img.dimensions()
+            )));
+        }
+        ops::clear_faint(&mut img, NOISE_ALPHA);
+        Ok((!ops::is_empty(&img)).then_some(img))
+    }
+}
+
+/// Splits a paired part at the face centre line: `[character's left, character's right]`.
+/// The character's left is on the viewer's right.
+fn split_lr(img: &RgbaImage, centre_x: f32) -> [RgbaImage; 2] {
+    [
+        ops::masked(img, |x, _| x as f32 >= centre_x),
+        ops::masked(img, |x, _| (x as f32) < centre_x),
+    ]
+}
+
+/// Splits one eye's lash into the upper lash, which folds down on a blink, and
+/// the lower lash line, which stays: at the eye white's centre row.
+fn split_lash(lash: &RgbaImage, eye: Option<&RgbaImage>) -> (RgbaImage, Option<RgbaImage>) {
+    let Some(eye_box) = eye.and_then(|e| ops::alpha_bbox(e, 64)) else {
+        return (lash.clone(), None);
+    };
+    let cy = eye_box.center_y();
+    let upper = ops::masked(lash, |_, y| (y as f32) < cy);
+    let lower = ops::masked(lash, |_, y| y as f32 >= cy);
+    let lower = (!ops::is_empty(&lower)).then_some(lower);
+    (upper, lower)
+}
+
+/// The bust framing the rigger expects: the face about a third of the width,
+/// room above for hair, and more below the chin than from the eyes to the chin.
+fn bust_box(face: Rect, eyes: Option<Rect>) -> Rect {
+    let fw = face.width() as f32;
+    let fh = face.height() as f32;
+    let cx = face.center_x();
+    let eye_y = eyes.map_or(face.y0 as f32 + 0.55 * fh, |e| e.center_y());
+    let chin = face.y1 as f32;
+    let side = 3.0 * fw;
+    let x0 = cx - side / 2.0;
+    let y0 = face.y0 as f32 - 0.9 * fw;
+    let y1 = (chin + 2.2 * (chin - eye_y)).min(y0 + 1.4 * side);
+    Rect {
+        x0: x0.round() as i64,
+        y0: y0.round() as i64,
+        x1: (x0 + side).round() as i64,
+        y1: y1.round() as i64,
+    }
+}
+
+fn unusable(dir: &Path, what: &str) -> LayersError {
+    LayersError::Unusable(format!("See-through output {} {what}", dir.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+    use std::fs;
+
+    const W: u32 = 400;
+    const H: u32 = 500;
+
+    fn blob(rects: &[(u32, u32, u32, u32)], rgb: [u8; 3]) -> RgbaImage {
+        let mut img = RgbaImage::new(W, H);
+        for &(x0, y0, x1, y1) in rects {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    img.put_pixel(x, y, Rgba([rgb[0], rgb[1], rgb[2], 255]));
+                }
+            }
+        }
+        img
+    }
+
+    fn write_tags(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let tags: [(&str, RgbaImage); 7] = [
+            ("face", blob(&[(150, 100, 250, 220)], [250, 220, 200])),
+            ("eyewhite", blob(&[(165, 150, 190, 165), (210, 150, 235, 165)], [255, 255, 255])),
+            ("irides", blob(&[(172, 150, 184, 165), (216, 150, 228, 165)], [60, 60, 200])),
+            ("eyelash", blob(&[(163, 146, 192, 150), (208, 146, 237, 150), (165, 165, 190, 167)], [20, 20, 20])),
+            ("mouth", blob(&[(190, 195, 210, 200)], [200, 80, 80])),
+            ("front hair", blob(&[(140, 80, 260, 130)], [200, 200, 220])),
+            ("topwear", blob(&[(120, 230, 280, 400)], [180, 180, 255])),
+        ];
+        for (name, img) in tags {
+            img.save(dir.join(format!("{name}.png"))).unwrap();
+        }
+    }
+
+    #[test]
+    fn maps_tags_to_split_cropped_roles() {
+        let dir = std::env::temp_dir().join(format!("vts-seethrough-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_tags(&dir);
+
+        let (set, report) = map_dir(&dir, Options { width: 300 }).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(set.width(), 300);
+        assert!(set.missing_required().is_empty());
+        for role in [Role::Iris(Side::Left), Role::Lash(Side::Right), Role::LashLower(Side::Right), Role::HairFront, Role::Body] {
+            assert!(set.get(role).is_some(), "missing {role}");
+        }
+        assert!(report.skipped.contains(&"nose".to_owned()));
+
+        // The character's left eye is on the viewer's right half of the canvas.
+        let left = ops::alpha_bbox(set.get(Role::Eye(Side::Left)).unwrap(), 128).unwrap();
+        let right = ops::alpha_bbox(set.get(Role::Eye(Side::Right)).unwrap(), 128).unwrap();
+        assert!(left.center_x() > 150.0 && right.center_x() < 150.0, "{left:?} {right:?}");
+
+        // The face takes about a third of the width.
+        let face = ops::alpha_bbox(set.get(Role::Face).unwrap(), 128).unwrap();
+        assert!((90..=110).contains(&face.width()), "face width {}", face.width());
+    }
+
+    #[test]
+    fn refuses_output_without_a_face() {
+        let dir = std::env::temp_dir().join(format!("vts-seethrough-noface-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let err = map_dir(&dir, Options::default()).unwrap_err();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(err.to_string().contains("no face layer"), "{err}");
+    }
+}

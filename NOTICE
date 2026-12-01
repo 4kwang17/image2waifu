@@ -1,0 +1,19 @@
+vtuber-studio
+Copyright 2026 vtuber-studio contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It is written from scratch in Rust. The following projects are studied as
+references; where code is ported from them, their copyright notice is kept
+below, next to the files that contain it.
+
+- See-through (https://github.com/shitagaki-lab/see-through): Apache-2.0.
+- Iki (https://github.com/zeikar/iki): MIT.
+- Qwen3-TTS (https://github.com/QwenLM/Qwen3-TTS): Apache-2.0.
+- AIRI (https://github.com/moeru-ai/airi): MIT.
+
+Model weights are not included. They are downloaded separately and remain
+under their own licenses:
+
+- See-through layer decomposition weights: CreativeML OpenRAIL++-M.
+- Qwen3-TTS weights: Apache-2.0.

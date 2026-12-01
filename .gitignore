@@ -1,0 +1,29 @@
+# build output and dependencies
+/target/
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+
+# pipeline outputs and local test data
+workspace/
+out/
+*.iki
+*.psd
+
+# model weights are downloaded at runtime, never committed
+models/
+*.safetensors
+*.ckpt
+*.bin
+
+# secrets and local config
+.env
+.env.*
+!.env.example
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
