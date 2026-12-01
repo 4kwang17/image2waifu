@@ -517,31 +517,57 @@ it crops, because a decomposition model paints every layer anew and can add
 paint the picture never showed; `mapping.json` lists what it did (`dropped`,
 `cleaned`):
 
-- **Accessory islands the picture lacks** are dropped. Each 8-connected
-  island of `headwear` and `earwear` (merged on top of the bangs and the
-  face, so visible at rest wherever they lie) is kept only if at least 25 %
-  of its opaque pixels have a picture colour within RGB distance 40 at or
-  next to them. The sample's grey "headwear" strip beside the hair, over
-  the white background, matches 11 % and is dropped; silver's real flowers
-  match 93 %. Dropping, not just flagging, is right here: such an island is
-  either hallucinated or belongs behind the part it was merged over, and
-  either way it would be drawn wrongly.
+- **Accessory paint the picture lacks** is erased. See-through paints
+  `headwear` and `earwear` whole, hidden parts included, but they are
+  merged on top of the bangs and into the face, so a part the picture does
+  not show was either hallucinated or lies behind something it would now be
+  drawn in front of. Only opaque pixels (alpha ≥ 128) are judged, and not
+  where the rig draws something above the accessory (earwear under the
+  cleaned bangs): a translucent pixel's straight colour is not what the
+  picture shows, and a covered one may rightly be hidden there. A pixel is
+  shown when the picture holds a colour within RGB distance 40 at or next to
+  it, after aligning its 8-connected island to the picture by the shift
+  within ±3 px that shows most of it (the layers sit a few pixels off the
+  picture, which a thin hairpin would not survive). An island with nothing
+  judged is left alone. One the picture shows under 25 % of, with no solid
+  shown block (no shown pixel whose 5 × 5 neighbourhood is all shown), is
+  dropped whole: the sample's grey "headwear" strip beside the hair, over
+  the white background, shows 16 % in a thin line and specks. Otherwise
+  every connected run of at least 16 unshown judged pixels is erased, with
+  the translucent fringe nearer to it than to what stays; smaller runs are
+  colour noise or a missed rim. Silver's real flowers show 87–100 % and lose
+  nothing. *(Revised after review: islands were kept or dropped whole, so a
+  real band the bangs hide but for 18 % lost its visible end, and one seen
+  at 30 % kept its hidden 70 % drawn over the bangs; earwear under the hair,
+  a hairpin 2–3 px off and a sheer ribbon were judged as unseen too.)*
 - **The nose and the mouth** get their alpha re-derived from the picture:
-  where the face lies opaque underneath and nothing drawn above the features
-  (hair, glasses, eyes, the other feature) covers the spot, a pixel of
-  feature colour `N` over face colour `F` keeps the opacity `a` that best
-  explains the picture's colour `S`, `S ≈ a·N + (1 − a)·F`, at most its own
-  (and none where `N` is within RGB distance 4 of `F`, ramping in over the
-  next 12). The layer is first aligned to the picture by the shift within
-  ±3 px that best reproduces it, and a pixel may be explained by the picture
-  one pixel away when that colour lies near the line from `F` through `N`.
-  See-through drew silver's soft nose shading as an opaque skin disc with a
-  dark rim; this keeps 64 % of it, the shading, highlight and nostril the
-  picture shows. A feature under 8 source px across (the sample's: the face
-  is 115 px wide there) is left alone, since the layers sit a few pixels off
-  the picture; so is one the picture explains none of (it may be covered).
+  where the face lies opaque underneath and nothing in front of the features
+  covers the spot, a pixel of feature colour `N` over face colour `F` keeps
+  the opacity `a` that best explains the picture's colour `S`,
+  `S ≈ a·N + (1 − a)·F`, at most its own (and none where `N` is within RGB
+  distance 4 of `F`, ramping in over the next 12). In front: the cleaned
+  bangs (with their headwear), the eyes, brows, lashes and glasses, the
+  hands, held objects and neckwear (a hand or a mask over the mouth), and,
+  for the nose, the cleaned mouth, which the rig draws above it (so the
+  mouth is cleaned first, and a nose's hallucinated disc never shields the
+  mouth's). The layer is first aligned to the picture by the shift within
+  ±3 px whose colour steps (each pixel to its right and lower neighbour)
+  best match the picture's, ties going to the smaller shift, and a pixel may
+  be explained by the picture one pixel away when that colour lies near the
+  line from `F` through `N`. See-through drew silver's soft nose shading as
+  an opaque skin disc with a dark rim; this keeps 64 % of it, the shading,
+  highlight and nostril the picture shows. A feature under 8 source px
+  across (the sample's: the face is 115 px wide there) is left alone, since
+  the layers sit a few pixels off the picture; so is one with no pixel
+  uncovered on the face, and one of which fewer than 4 pixels keep alpha 24
+  (the picture explains next to none of it: covered, or the layer is off).
   A plain difference key against the face was tried first and kept exactly
-  the wrong part, the dark rim.
+  the wrong part, the dark rim. *(Revised after review: aligning by colour,
+  a disc painted in the face's shading matched the darker face a few pixels
+  over better than the small mark matched itself, and the mark was erased;
+  a soft nose whose alpha re-derived under 128 everywhere was reverted to
+  the opaque disc; the guard read the layers raw from disk, the
+  hallucinations just erased included, and left out hands and masks.)*
 
 ### 3.2 Measurements
 
@@ -1361,3 +1387,10 @@ parts cut by the canvas top (tall hair, an ahoge or a hat; looking down
 moves the plate 0.18 hh). The pin inverts the turn warps' analytic fields,
 not the bilinear lattices the engine evaluates (exact on the back hair's
 constant field; about 0.6 px on bangs cut by the bottom).
+
+Layer mapping (3.1): nose or mouth shading that See-through also left baked
+into `face.png` makes the matte fade the feature there, so the shading stays
+on the plate instead of moving with the feature; a closed or hidden eye (a
+wink, an eyepatch) leaves no second eye white, and both are required; an
+accessory the bangs partly hide in the picture keeps only its visible part,
+drawn over the bangs, where an occlusion part could keep it behind them.

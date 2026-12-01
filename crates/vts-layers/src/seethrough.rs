@@ -28,13 +28,18 @@ pub const DEFAULT_WIDTH: u32 = 1100;
 /// See-through zeroes alpha below this as decomposition noise; so do we.
 const NOISE_ALPHA: u8 = 15;
 
-/// Accessory tags merged on top of another part's tag; islands of them the
-/// source picture does not show are dropped.
+/// Accessory tags merged on top of another part's tag; what of them the
+/// source picture does not show is erased.
 const ACCESSORY_TAGS: [&str; 2] = ["headwear", "earwear"];
 
-/// Tags drawn above the face's features: where they cover a feature, the
-/// picture shows them, not the feature, so it is not cleaned there.
-const ABOVE_FEATURES: [&str; 7] = ["front hair", "headwear", "eyewear", "eyebrow", "eyelash", "eyewhite", "irides"];
+/// Besides the bangs (with their headwear) and the mouth over the nose, the
+/// tags that can lie in front of the nose and the mouth in the picture: the
+/// eyes and brows drawn above them, glasses, and what the body role holds
+/// that can be raised in front of a face (a hand, a held object, a scarf or
+/// mask). Where they cover a feature, the picture shows them, not the
+/// feature, so it is not cleaned there.
+const FEATURE_GUARD_TAGS: [&str; 8] =
+    ["eyewear", "eyebrow", "eyelash", "eyewhite", "irides", "handwear", "objects", "neckwear"];
 
 /// Tags merged into the single `body` role, back to front.
 const BODY_TAGS: [&str; 10] =
@@ -110,16 +115,32 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         for name in names {
             if let Some(mut img) = tags.load(name)? {
                 if let Some(src) = source.as_ref().filter(|_| ACCESSORY_TAGS.contains(name)) {
-                    for island in clean::unseen_islands(&img, src) {
-                        island.erase(&mut img);
+                    // Earwear lies in the face, under the bangs: where they
+                    // cover it, the picture rightly does not show it.
+                    let guard = match *name {
+                        "earwear" => roles.get(&Role::HairFront).map(alpha).unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    for island in clean::clean_accessory(&mut img, src, &guard) {
                         let (x0, y0, x1, y1) = island.bbox;
                         let ((cx0, cy0), (cx1, cy1)) = (to_canvas(x0, y0), to_canvas(x1, y1));
-                        dropped.push(format!(
-                            "{name}: an island at x {cx0}..{cx1}, y {cy0}..{cy1} (canvas px; {} source px), of \
-                             which only {:.0} % appears in the source picture",
-                            island.pixels,
-                            island.seen * 100.0
-                        ));
+                        dropped.push(if island.dropped {
+                            format!(
+                                "{name}: an island at x {cx0}..{cx1}, y {cy0}..{cy1} (canvas px; {} source px), of \
+                                 which only {:.0} % appears in the source picture",
+                                island.pixels,
+                                island.seen * 100.0
+                            )
+                        } else {
+                            format!(
+                                "{name}: {} of the {} source px of an island at x {cx0}..{cx1}, y {cy0}..{cy1} \
+                                 (canvas px), which the source picture does not show there (hidden, or never \
+                                 drawn); the {:.0} % it shows stays",
+                                island.erased,
+                                island.pixels,
+                                island.seen * 100.0
+                            )
+                        });
                     }
                     if ops::is_empty(&img) {
                         continue;
@@ -139,9 +160,10 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         Ok::<_, LayersError>(())
     };
 
-    // The face plate carries the ears: they turn with the face.
-    merge(Role::Face, &["face", "ears", "earwear"], &tags, &mut roles)?;
+    // The bangs first: earwear is judged under them. The face plate carries
+    // the ears: they turn with the face.
     merge(Role::HairFront, &["front hair", "headwear"], &tags, &mut roles)?;
+    merge(Role::Face, &["face", "ears", "earwear"], &tags, &mut roles)?;
     merge(Role::HairBack, &["back hair"], &tags, &mut roles)?;
     merge(Role::Body, &BODY_TAGS, &tags, &mut roles)?;
 
@@ -172,11 +194,17 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         None => skipped.push("eyelash".to_owned()),
     }
 
-    for (tag, role, other) in [("nose", Role::Nose, "mouth"), ("mouth", Role::Mouth, "nose")] {
+    // What lies in front of the features: the cleaned bangs and the guard
+    // tags; the mouth, drawn above the nose, guards the nose once it is
+    // cleaned itself (and the nose, drawn under the mouth, never guards it).
+    let mut guard = tags.coverage(FEATURE_GUARD_TAGS)?;
+    if let Some(bangs) = roles.get(&Role::HairFront) {
+        cover(&mut guard, bangs);
+    }
+    for (tag, role) in [("mouth", Role::Mouth), ("nose", Role::Nose)] {
         match tags.load(tag)? {
             Some(mut img) => {
                 if let Some(src) = &source {
-                    let guard = tags.coverage(ABOVE_FEATURES.iter().copied().chain([other]))?;
                     match clean::matte_feature(&mut img, &face, src, &guard) {
                         Matte::Cleaned { kept, shift } => {
                             let aligned = if shift == (0, 0) {
@@ -193,12 +221,19 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
                             "{tag}: left as is: {side} source px across, too small to compare with the picture"
                         )),
                         Matte::Unseen { kept } => cleaned.push(format!(
-                            "{tag}: left as is: the source picture explains only {:.0} % of it and none of its \
-                             opaque pixels (covered there, or the layer is off)",
+                            "{tag}: left as is: the source picture explains only {:.0} % of it, too little to be \
+                             it (covered there, or the layer is off)",
                             kept * 100.0
+                        )),
+                        Matte::Covered => cleaned.push(format!(
+                            "{tag}: left as is: no part of it lies uncovered on the face, so the picture cannot \
+                             show it"
                         )),
                         Matte::Empty => {}
                     }
+                }
+                if role == Role::Mouth {
+                    cover(&mut guard, &img);
                 }
                 roles.insert(role, img);
             }
@@ -215,7 +250,12 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
 
     let mut set = LayerSet::new(width, height);
     for (role, img) in &roles {
-        set.insert(*role, ops::resize(&ops::crop_pad(img, crop), width, height))?;
+        // A layer the crop leaves nothing of is absent (a required one is
+        // then reported missing below).
+        let img = ops::resize(&ops::crop_pad(img, crop), width, height);
+        if !ops::is_empty(&img) {
+            set.insert(*role, img)?;
+        }
     }
     let missing = set.missing_required();
     if !missing.is_empty() {
@@ -276,7 +316,8 @@ impl Tags<'_> {
     }
 
     /// The highest alpha of `tags` at every pixel, row by row (empty when
-    /// none of them exists).
+    /// none of them exists). Read from disk as See-through wrote them: only
+    /// for tags no step here cleans.
     fn coverage<'t>(&self, tags: impl IntoIterator<Item = &'t str>) -> Result<Vec<u8>, LayersError> {
         let mut out: Vec<u8> = Vec::new();
         for tag in tags {
@@ -293,14 +334,31 @@ impl Tags<'_> {
     }
 }
 
+/// Every pixel's alpha, row by row.
+fn alpha(img: &RgbaImage) -> Vec<u8> {
+    img.pixels().map(|p| p[3]).collect()
+}
+
+/// Raises `guard` (row-by-row alphas, empty for none yet) to `img`'s alpha.
+fn cover(guard: &mut Vec<u8>, img: &RgbaImage) {
+    if guard.is_empty() {
+        *guard = alpha(img);
+        return;
+    }
+    for (g, p) in guard.iter_mut().zip(img.pixels()) {
+        *g = (*g).max(p[3]);
+    }
+}
+
 /// Splits a paired part at the face centre line: `[character's left, character's right]`.
 /// The character's left is on the viewer's right.
 fn split_lr(img: &RgbaImage, centre_x: f32) -> [RgbaImage; 2] {
     [ops::masked(img, |x, _| x as f32 >= centre_x), ops::masked(img, |x, _| (x as f32) < centre_x)]
 }
 
-/// Splits one eye's lash into the upper lash, which folds down on a blink, and
-/// the lower lash line, which stays: at the eye white's centre row.
+/// Splits one eye's lash into the upper lash, which comes down on a blink, and
+/// the lower lash line, which folds onto the crease with the eye white: at
+/// the eye white's centre row.
 fn split_lash(lash: &RgbaImage, eye: Option<&RgbaImage>) -> (RgbaImage, Option<RgbaImage>) {
     let Some(eye_box) = eye.and_then(|e| ops::alpha_bbox(e, 64)) else {
         return (lash.clone(), None);
@@ -314,6 +372,9 @@ fn split_lash(lash: &RgbaImage, eye: Option<&RgbaImage>) -> (RgbaImage, Option<R
 
 /// The bust framing the rigger expects: the face about a third of the width,
 /// room above for hair, and more below the chin than from the eyes to the chin.
+/// The eyes count as at least `0.2·fh` above the chin: a malformed
+/// decomposition with its eyes at or below the chin made the box's height
+/// negative, and every layer came out transparent on a 1 px canvas.
 fn bust_box(face: Rect, eyes: Option<Rect>) -> Rect {
     let fw = face.width() as f32;
     let fh = face.height() as f32;
@@ -323,7 +384,7 @@ fn bust_box(face: Rect, eyes: Option<Rect>) -> Rect {
     let side = 3.0 * fw;
     let x0 = cx - side / 2.0;
     let y0 = face.y0 as f32 - 0.9 * fw;
-    let y1 = (chin + 2.2 * (chin - eye_y)).min(y0 + 1.4 * side);
+    let y1 = (chin + 2.2 * (chin - eye_y).max(0.2 * fh)).min(y0 + 1.4 * side);
     Rect { x0: x0.round() as i64, y0: y0.round() as i64, x1: (x0 + side).round() as i64, y1: y1.round() as i64 }
 }
 
@@ -394,6 +455,78 @@ mod tests {
         // The face takes about a third of the width.
         let face = ops::alpha_bbox(set.get(Role::Face).unwrap(), 128).unwrap();
         assert!((90..=110).contains(&face.width()), "face width {}", face.width());
+    }
+
+    /// Boxes `(x0, y0, x1, y1)` painted in one colour.
+    type Paint<'a> = (&'a [(u32, u32, u32, u32)], [u8; 3]);
+
+    /// The picture of `write_tags`' face: skin on white with `marks` on it.
+    fn picture(dir: &Path, marks: &[Paint<'_>]) {
+        let mut src = blob(&[(0, 0, W, H)], [255, 255, 255]);
+        ops::over(&mut src, &blob(&[(150, 100, 250, 220)], [250, 220, 200]));
+        for (rects, rgb) in marks {
+            ops::over(&mut src, &blob(rects, *rgb));
+        }
+        src.save(dir.join("src_img.png")).unwrap();
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vts-seethrough-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_tags(&dir);
+        dir
+    }
+
+    #[test]
+    fn the_nose_does_not_shield_the_mouth_drawn_above_it() {
+        // See-through's nose: a skin disc reaching over the mouth; its mouth:
+        // the lips inside a disc of its own. The mouth is drawn above the
+        // nose, so the nose's disc must not keep the mouth's from cleaning.
+        let dir = temp("nose-over-mouth");
+        picture(&dir, &[(&[(198, 176, 202, 184)], [140, 70, 60]), (&[(190, 195, 210, 200)], [200, 80, 80])]);
+        let mut nose = blob(&[(185, 170, 215, 200)], [235, 200, 185]);
+        ops::over(&mut nose, &blob(&[(198, 176, 202, 184)], [140, 70, 60]));
+        nose.save(dir.join("nose.png")).unwrap();
+        let mut mouth = blob(&[(180, 190, 220, 206)], [225, 180, 165]);
+        ops::over(&mut mouth, &blob(&[(190, 195, 210, 200)], [200, 80, 80]));
+        mouth.save(dir.join("mouth.png")).unwrap();
+        let (set, report) = map_dir(&dir, Options { width: 300 }).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(report.cleaned.iter().any(|c| c.starts_with("mouth: alpha re-derived")), "{:?}", report.cleaned);
+        // Canvas px = source px - (50, 10). The mouth's disc under the nose's
+        // goes; the lips stay.
+        let mouth = set.get(Role::Mouth).unwrap();
+        assert_eq!(mouth.get_pixel(138, 182)[3], 0, "the mouth's disc under the nose's stayed");
+        assert_eq!(mouth.get_pixel(150, 187)[3], 255);
+    }
+
+    #[test]
+    fn a_hand_over_the_mouth_keeps_the_mouth_under_it() {
+        // In the picture a hand covers the mouth's left half; the mouth
+        // layer is whole. Where the hand lies, the picture shows the hand,
+        // not the mouth, so the mouth is not cleaned there.
+        let dir = temp("hand");
+        let hand = [(180, 188, 200, 215)];
+        picture(&dir, &[(&[(190, 195, 210, 200)], [200, 80, 80]), (&hand, [235, 190, 170])]);
+        blob(&hand, [235, 190, 170]).save(dir.join("handwear.png")).unwrap();
+        let (set, report) = map_dir(&dir, Options { width: 300 }).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let mouth = set.get(Role::Mouth).unwrap();
+        assert_eq!(mouth.get_pixel(143, 187)[3], 255, "the mouth under the hand was erased: {:?}", report.cleaned);
+        assert_eq!(mouth.get_pixel(155, 187)[3], 255);
+    }
+
+    #[test]
+    fn eyes_below_the_chin_are_refused_rather_than_cropped_to_nothing() {
+        // A malformed decomposition: the eye whites lie far below the face.
+        // The bust crop came out with a negative height, and every layer
+        // went transparent on a 1 px canvas that the mapping accepted.
+        let dir = temp("eyes-low");
+        blob(&[(165, 330, 190, 345), (210, 330, 235, 345)], [255, 255, 255]).save(dir.join("eyewhite.png")).unwrap();
+        let err = map_dir(&dir, Options { width: 300 }).map(|(set, _)| set.height());
+        fs::remove_dir_all(&dir).unwrap();
+        let err = err.unwrap_err();
+        assert!(err.to_string().contains("missing required roles"), "{err}");
     }
 
     #[test]

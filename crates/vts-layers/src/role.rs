@@ -46,7 +46,8 @@ pub enum Role {
     Eye(Side),
     /// The iris and pupil, which follow the gaze.
     Iris(Side),
-    /// The lower lash line, which stays put on a blink.
+    /// The lower lash line, which folds onto the lid's crease with the eye
+    /// white on a blink.
     LashLower(Side),
     /// The upper lash line, which folds down on a blink.
     Lash(Side),
