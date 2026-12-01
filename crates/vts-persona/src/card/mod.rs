@@ -5,6 +5,7 @@
 mod io;
 pub(crate) mod normalize;
 pub mod schema;
+mod speech;
 mod validate;
 
 use std::fmt;
@@ -108,9 +109,11 @@ pub struct SpeechKo {
     /// When the level changes (required for [`SpeechLevel::Mixed`]), e.g.
     /// "처음 보는 사람에게는 존댓말, 친해지면 반말".
     pub level_note: String,
-    /// First-person pronoun: 나, 저, 내가, ...
+    /// The first-person pronoun alone, with no particle: 나, 저, 우리, or
+    /// the character's own name (루나).
     pub first_person: String,
-    /// Characteristic sentence endings, e.g. "~거든", "~잖아", "~답니다".
+    /// Characteristic sentence endings: short sentence-final forms, e.g.
+    /// "~거든", "~잖아", "~답니다", in the speech level's style.
     pub endings: Vec<String>,
     /// Catchphrases, used sparingly.
     pub catchphrases: Vec<String>,
@@ -139,9 +142,11 @@ pub struct SpeechJa {
     pub politeness: Politeness,
     /// When the politeness changes (required for [`Politeness::Mixed`]).
     pub politeness_note: String,
-    /// 一人称: 私, わたし, あたし, 僕, ...
+    /// 一人称 alone, with no particle: 私, わたし, あたし, 僕, or the
+    /// character's own name (ルナ).
     pub first_person: String,
-    /// 語尾, e.g. "〜だよ", "〜なのです".
+    /// 語尾: short sentence-final forms, e.g. "〜だよ", "〜なのです", in the
+    /// politeness's style.
     pub endings: Vec<String>,
     pub catchphrases: Vec<String>,
     pub never_says: Vec<String>,

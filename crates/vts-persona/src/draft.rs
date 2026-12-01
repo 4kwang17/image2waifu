@@ -230,9 +230,15 @@ fn language_rule(section: &str, language: Language) -> String {
     }
 }
 
+/// The fields of a speech section the character says aloud.
+const SPOKEN: [&str; 3] = ["endings", "catchphrases", "examples"];
+
 /// The messages that ask to rewrite the broken fields of a card. The card
 /// is shown with those fields blanked out (small models copy a value they
-/// can see), then the rules each one broke.
+/// can see), then the rules each one broke. While one language's spoken
+/// fields are rewritten, the other's are hidden: Qwen3-VL-8B translated
+/// them back with their politeness (a 반말 card's lines came back in the
+/// Japanese lines' です・ます) and their script (Korean endings `かな`).
 pub fn repair_messages(
     body: &Value,
     issues: &[Issue],
@@ -243,6 +249,20 @@ pub fn repair_messages(
     let mut shown = body.clone();
     for target in targets {
         target.set(&mut shown, Value::String("<to rewrite>".into()));
+    }
+    for (section, other) in [("speech_ko", "speech_ja"), ("speech_ja", "speech_ko")] {
+        let spoken = |t: &FieldPath| {
+            let t = t.to_string();
+            t == section || SPOKEN.iter().any(|f| t == format!("{section}.{f}"))
+        };
+        if targets.iter().any(spoken) {
+            for field in SPOKEN {
+                let Ok(path) = format!("{other}.{field}").parse::<FieldPath>() else { continue };
+                if !targets.iter().any(|t| path.is_within(t)) {
+                    path.set(&mut shown, Value::String("<not shown>".into()));
+                }
+            }
+        }
     }
     let names: Vec<String> = targets.iter().map(ToString::to_string).collect();
     let mut sections: Vec<&str> = targets.iter().map(FieldPath::section).collect();
@@ -477,6 +497,12 @@ mod tests {
         assert!(prompt.contains("- speech_ko.examples: needs 3 to 5 entries, found 1"), "{prompt}");
         assert!(prompt.contains("\"timbre\": \"<to rewrite>\"") && !prompt.contains("맑은 목소리"), "{prompt}");
         assert!(prompt.contains("- voice: short English phrases only"), "{prompt}");
+        // The Japanese lines are hidden while the Korean ones are rewritten;
+        // the Korean section's other fields stay.
+        let sample = sample();
+        assert!(!prompt.contains(&sample.speech_ja.examples[0]) && !prompt.contains(&sample.speech_ja.endings[0]));
+        assert!(prompt.contains(&sample.speech_ko.endings[0]) && prompt.contains(&sample.speech_ja.first_person));
+        assert_eq!(prompt.matches("<not shown>").count(), 3, "{prompt}");
         // No picture needed for speech and voice.
         assert!(sent[1]["messages"][1]["content"].is_string());
     }
@@ -570,10 +596,14 @@ mod tests {
 
     #[test]
     fn refine_never_breaks_a_rule_elsewhere() {
-        // `mixed` needs its note, which is outside the path.
+        // `mixed` needs its note, which is outside the path. The lines and
+        // endings are in both levels, so banmal and jondaetmal both fit them.
         let mut card = sample();
         card.speech_ko.level = crate::card::SpeechLevel::Banmal;
         card.speech_ko.level_note.clear();
+        card.speech_ko.endings = vec!["~거든".into(), "~답니다".into()];
+        card.speech_ko.examples[1] = "별이 이렇게 많은 날엔 괜히 기분이 좋거든요.".into();
+        card.speech_ko.examples[2] = "으악!".into();
         card.validate().unwrap();
         let c = client(Scripted::new().content(r#"{"value": "mixed"}"#).content(r#"{"value": "jondaetmal"}"#));
         let request = Refine { path: "speech_ko.level".parse().unwrap(), feedback: "섞어 써".into(), image: None };

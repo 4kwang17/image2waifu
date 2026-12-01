@@ -271,8 +271,10 @@ pub fn card_schema(language: Language) -> Schema {
                             "level",
                             Schema::Enum {
                                 values: vec!["banmal", "jondaetmal", "mixed"],
-                                description:
-                                    "Speech level: banmal (반말, casual), jondaetmal (존댓말, polite) or mixed.".into(),
+                                description: "Speech level: banmal (반말, casual: lines end like ~어, ~야, ~거든), \
+                                              jondaetmal (존댓말, polite: lines end in ~요 or ~습니다) or mixed. The \
+                                              endings and example lines speak this level."
+                                    .into(),
                             },
                         ),
                         (
@@ -282,10 +284,25 @@ pub fn card_schema(language: Language) -> Schema {
                                  Empty unless the level is mixed.",
                             ),
                         ),
-                        ("first_person", Schema::text("First-person pronoun in Korean, e.g. 나 or 저.")),
+                        (
+                            "first_person",
+                            Schema::text(
+                                "The first-person pronoun alone, in Hangul: 나, 저, 우리, or the character's own \
+                                 name. No particle and no sentence: 나, not 나는 or 내가; 저, not 저예요.",
+                            ),
+                        ),
                         (
                             "endings",
-                            Schema::list(ENDINGS, "Characteristic sentence endings, e.g. ~거든, ~잖아, ~답니다.", true),
+                            Schema::list(
+                                ENDINGS,
+                                format!(
+                                    "Characteristic sentence endings: short sentence-final forms after ~, at most \
+                                     {ENDING_KO_CHARS} syllables, no spaces or punctuation, in the speech level: \
+                                     ~거든, ~잖아, ~지 for banmal; ~요, ~거든요, ~답니다 for jondaetmal. Not whole \
+                                     sentences: ~요, not 잘 자요!"
+                                ),
+                                true,
+                            ),
                         ),
                         (
                             "catchphrases",
@@ -303,8 +320,9 @@ pub fn card_schema(language: Language) -> Schema {
                             "examples",
                             Schema::list(
                                 EXAMPLES,
-                                "Three to five short lines the character says, in natural spoken Korean that shows the \
-                                 speech level and endings. No emoji, markdown or stage directions.",
+                                "Three to five short lines the character says, in natural spoken Korean at the speech \
+                                 level: for banmal every line ends in 반말 (~어, ~야, ~거든), for jondaetmal in ~요 or \
+                                 ~습니다. They show the endings. No emoji, markdown or stage directions.",
                                 true,
                             ),
                         ),
@@ -320,7 +338,9 @@ pub fn card_schema(language: Language) -> Schema {
                             "politeness",
                             Schema::Enum {
                                 values: vec!["desu_masu", "tameguchi", "mixed"],
-                                description: "Politeness: desu_masu (です・ます調), tameguchi (タメ口) or mixed."
+                                description: "Politeness: desu_masu (です・ます調: lines end in です or ます), \
+                                              tameguchi (タメ口: lines end in plain forms such as 〜だよ, 〜だね) or \
+                                              mixed. The 語尾 and example lines speak this politeness."
                                     .into(),
                             },
                         ),
@@ -328,12 +348,23 @@ pub fn card_schema(language: Language) -> Schema {
                             "politeness_note",
                             Schema::text("In Japanese: when each style is used. Empty unless the politeness is mixed."),
                         ),
-                        ("first_person", Schema::text("一人称 in Japanese, e.g. わたし, あたし or 僕.")),
+                        (
+                            "first_person",
+                            Schema::text(
+                                "一人称 alone, in kana or kanji: わたし, あたし, 僕, うち, or the character's own name. \
+                                 No particle and no sentence: 私, not 私は; 僕, not 僕です.",
+                            ),
+                        ),
                         (
                             "endings",
                             Schema::list(
                                 ENDINGS,
-                                "語尾: characteristic sentence endings, e.g. 〜だよ, 〜なのです.",
+                                format!(
+                                    "語尾: short sentence-final forms after 〜, at most {ENDING_JA_CHARS} kana, no \
+                                     spaces or punctuation, in the politeness: 〜だよ, 〜だね, 〜かな for tameguchi; \
+                                     〜です, 〜ますね, 〜なのです for desu_masu. Not whole sentences: 〜です, not \
+                                     おやすみです！"
+                                ),
                                 true,
                             ),
                         ),
@@ -357,8 +388,9 @@ pub fn card_schema(language: Language) -> Schema {
                             "examples",
                             Schema::list(
                                 EXAMPLES,
-                                "Three to five short lines the character says, in natural spoken Japanese that shows the \
-                                 politeness and 語尾. No emoji, markdown or stage directions.",
+                                "Three to five short lines the character says, in natural spoken Japanese at the \
+                                 politeness: for desu_masu every line ends in です or ます, for tameguchi in plain forms \
+                                 (〜だよ, 〜だね). They show the 語尾. No emoji, markdown or stage directions.",
                                 true,
                             ),
                         ),
