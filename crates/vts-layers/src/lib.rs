@@ -10,6 +10,7 @@
 
 mod clean;
 mod ops;
+mod recolour;
 mod role;
 pub mod seethrough;
 mod set;

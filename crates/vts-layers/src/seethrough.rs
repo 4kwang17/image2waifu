@@ -20,6 +20,7 @@ use serde::Serialize;
 
 use crate::clean::{self, Matte};
 use crate::ops::{self, Rect};
+use crate::recolour::{Recolour, recolour_unseen};
 use crate::{LayerSet, LayersError, Role, Side};
 
 /// Width of the output canvas unless asked otherwise.
@@ -238,6 +239,32 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
                 roles.insert(role, img);
             }
             None => skipped.push(tag.to_owned()),
+        }
+    }
+
+    // Hair painted in colours the picture shows of it nowhere, where the
+    // picture does not show it (See-through's grey behind the face), takes
+    // the hair's own colours.
+    if let Some(src) = &source {
+        for role in [Role::HairBack, Role::HairFront] {
+            // Everything else is drawn in front of the back hair; nothing
+            // mapped here in front of the bangs (their headwear is in them).
+            let mut front = Vec::new();
+            if role == Role::HairBack {
+                for (_, img) in roles.iter().filter(|(r, _)| **r != Role::HairBack) {
+                    cover(&mut front, img);
+                }
+            }
+            let Some(img) = roles.get_mut(&role) else { continue };
+            match recolour_unseen(img, src, &front) {
+                Recolour::Done { moved: 0, .. } => {}
+                Recolour::Done { confirmed, moved } => cleaned.push(format!(
+                    "{role}: {moved} source px the picture does not show, painted far from the {confirmed} px it \
+                     does show, recoloured toward those"
+                )),
+                Recolour::TooFewConfirmed { confirmed } => cleaned
+                    .push(format!("{role}: colours left as they are: the picture confirms only {confirmed} px of it")),
+            }
         }
     }
 

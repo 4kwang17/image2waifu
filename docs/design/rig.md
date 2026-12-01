@@ -572,6 +572,30 @@ paint the picture never showed; `mapping.json` lists what it did (`dropped`,
   the opaque disc; the guard read the layers raw from disk, the
   hallucinations just erased included, and left out hands and masks.)*
 
+- **Hair painted grey where the picture does not show it** *(added after
+  the first visual review: the sample's back hair was grey below the face
+  and behind the neck, where the picture shows black hair or the face and
+  body in front; a turn or a sway brought the grey into view)*. See-through
+  paints each layer whole and filled the sample's hidden back hair with
+  grey. For `hair_back` and `hair_front` (`recolour.rs`), a solid pixel
+  (alpha ≥ 200) is **confirmed** when nothing drawn in front of the layer
+  (every other role, for the back hair) has alpha ≥ 128 within 2 px and the
+  picture holds a colour within RGB distance 36 within 2 px. The layer's
+  own colours are learnt from confirmed pixels where the picture is smooth
+  (5 × 5 luma deviation under 16: antialiased line art confirms a little
+  of every grey), trimmed to their 3rd–97th brightness percentiles
+  (sample: luma 31–65; silver 131–229), with their hue (colour less luma)
+  per luma bin. Every unconfirmed solid pixel moves toward them by how far
+  its luma lies above that range (fully from 16 over), far below it (from
+  40 under, so dark line art in hidden strands stays) or its hue from theirs
+  while it is greyer (12–24 away; a more colourful pixel is an ornament,
+  silver's flowers under the bangs), with the translucent fringe within
+  2 px of moved pixels. The movers take the confirmed colour of the same
+  brightness rank, so painted strands keep their shading. `mapping.json`
+  says what moved: the sample's back hair 82 982 source px (of 1879
+  confirmed), silver's 21 930 (hidden bright highlights under the bangs,
+  toned down slightly) and 620 of its bangs.
+
 ### 3.2 Measurements
 
 `box(role, a)`: the tight box of pixels with alpha ≥ `a`. Crop boxes use
