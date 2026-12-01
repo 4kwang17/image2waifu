@@ -1,0 +1,21 @@
+[package]
+name = "vts-model"
+description = "The vtuber-studio 2D puppet model format: types, load/save and validation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22.1"
+image = { version = "0.25.9", default-features = false, features = ["png"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde_path_to_error = "0.1.20"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+serde_json = "1.0.154"
+
+[lints]
+workspace = true

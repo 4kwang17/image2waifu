@@ -17,3 +17,24 @@ under their own licenses:
 
 - See-through layer decomposition weights: CreativeML OpenRAIL++-M.
 - Qwen3-TTS weights: Apache-2.0.
+
+Code ported from Iki
+--------------------
+
+Iki, https://github.com/zeikar/iki
+Copyright (c) 2026 Zeikar
+Licensed under the MIT License; the full text is in
+third_party/licenses/iki-LICENSE.txt.
+
+These files contain logic ported from Iki and name the Iki source in a
+header comment:
+
+- crates/vts-engine/src/keyform.rs (packages/engine/src/warp.ts)
+- crates/vts-engine/src/deform.rs (packages/engine/src/warp-grid.ts)
+- crates/vts-engine/src/physics.rs (packages/engine/src/physics-motion.ts,
+  packages/engine/src/frame-clock.ts)
+- crates/vts-engine/src/idle.rs (packages/engine/src/idle-motion.ts)
+- crates/vts-engine/src/expression.rs (packages/format/src/animations.ts)
+
+The auto-rigger plan in docs/design/rig.md takes its measurements and tuned
+constants from Iki's packages/editor/src/auto-rig.

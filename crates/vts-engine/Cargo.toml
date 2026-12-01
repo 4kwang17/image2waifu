@@ -1,0 +1,18 @@
+[package]
+name = "vts-engine"
+description = "Host-agnostic CPU evaluation of vtuber-studio models: parameters, deformers, physics, idle motion and expressions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = "2.0.21"
+vts-model.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25.9", default-features = false, features = ["png"] }
+vts-layers.workspace = true
+
+[lints]
+workspace = true

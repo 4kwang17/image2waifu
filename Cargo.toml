@@ -10,6 +10,8 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 vts-layers = { path = "crates/vts-layers" }
+vts-model = { path = "crates/vts-model" }
+vts-engine = { path = "crates/vts-engine" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
