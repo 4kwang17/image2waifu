@@ -13,10 +13,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use vts_persona::Card;
 use vts_voice::codec::{CodecDecoder, CodecEncoder, Codes, SampleFormat, Wav};
-use vts_voice::talker::hub;
+use vts_voice::talker::{SpeakerEncoder, hub};
 use vts_voice::{
-    Audio, Checkpoint, DType, DeviceChoice, Language, LoadOptions, SpeakOptions, Speaker, Utterance, VoiceDesigner,
-    VoiceProfile, describe_device,
+    Audio, Checkpoint, DType, Device, DeviceChoice, Language, LoadOptions, SpeakOptions, Speaker, Utterance,
+    VoiceDesigner, VoiceProfile, describe_device,
 };
 
 /// Where the checkpoints are, where they run and how they load.
@@ -42,15 +42,25 @@ pub struct ModelArgs {
 }
 
 impl ModelArgs {
-    /// The device and precision to load with; says which on stderr.
-    pub fn load_options(&self) -> Result<LoadOptions> {
-        let mut options = LoadOptions::choose(self.device)?;
+    /// The device and precision to load the checkpoint in `model_dir` with
+    /// (`auto` takes the GPU only when it has room for that model); says
+    /// which on stderr.
+    pub fn load_options(&self, model_dir: &Path) -> Result<LoadOptions> {
+        let mut options = LoadOptions::choose_for(self.device, model_dir)?;
         if let Some(dtype) = self.dtype {
             options.dtype = dtype;
         }
         options.compact_weights = !self.f32_weights;
         eprintln!("running on the {} in {:?}", describe_device(&options.device), options.dtype);
         Ok(options)
+    }
+
+    /// The device for the codec or the speaker encoder alone, which run in
+    /// f32 whatever `--dtype` says; says which on stderr.
+    pub fn f32_device(&self, what: &str) -> Result<Device> {
+        let device = self.device.device()?;
+        eprintln!("running {what} on the {} in F32", describe_device(&device));
+        Ok(device)
     }
 
     /// The checkpoint's snapshot directory.
@@ -146,7 +156,7 @@ enum VoiceCommand {
         #[arg(long)]
         description: Option<String>,
         /// What to say.
-        #[arg(long)]
+        #[arg(long, value_parser = non_empty)]
         text: String,
         /// ko, ja or auto.
         #[arg(long, default_value = "auto", value_name = "LANG")]
@@ -168,7 +178,7 @@ enum VoiceCommand {
         stream: bool,
         /// Stop after this many seconds of audio (default: 3 s plus 0.5 s per
         /// character).
-        #[arg(long, value_name = "SECONDS")]
+        #[arg(long, value_name = "SECONDS", value_parser = positive_seconds)]
         max_seconds: Option<f64>,
     },
     /// How alike the voices in WAV files are: the cosine similarity of each
@@ -209,14 +219,13 @@ pub fn run(args: VoiceArgs) -> Result<()> {
         VoiceCommand::Say { voice, description, text, lang, out, base, seed, x_vector, stream, max_seconds } => {
             let language = voice_language(&lang)?;
             let options = SpeakOptions { seed, in_context: !x_vector, greedy: false, max_seconds };
+            create_parent(&out)?;
             let utterance = match (voice, description) {
                 (Some(profile), _) => say(models, &profile, base, &text, language, &options, stream)?,
                 (None, Some(description)) => {
                     let clock = Instant::now();
-                    let designer = VoiceDesigner::load(
-                        Some(&models.locate(Checkpoint::VoiceDesign1_7B)?),
-                        &models.load_options()?,
-                    )?;
+                    let dir = models.locate(Checkpoint::VoiceDesign1_7B)?;
+                    let designer = VoiceDesigner::load(Some(&dir), &models.load_options(&dir)?)?;
                     let load = clock.elapsed().as_secs_f64();
                     let u = designer.speak(&description, &text, language, &options)?;
                     report("say", &u, load);
@@ -228,13 +237,15 @@ pub fn run(args: VoiceArgs) -> Result<()> {
             eprintln!("wrote {}", out.display());
         }
         VoiceCommand::Similarity { wavs, base } => {
-            let speaker =
-                Speaker::load(base.checkpoint(), Some(&models.locate(base.checkpoint())?), &models.load_options()?)?;
+            // Only the speaker encoder, not the talker and the codec.
+            let dir = models.locate(base.checkpoint())?;
+            let encoder = SpeakerEncoder::load_checkpoint(&dir, &models.f32_device("the speaker encoder")?)?;
             let embeddings = wavs
                 .iter()
                 .map(|f| {
                     let audio = Audio::read_wav(f).with_context(|| format!("cannot read {}", f.display()))?;
-                    speaker.embed(&audio).map_err(anyhow::Error::from)
+                    audio.check_reference().with_context(|| f.display().to_string())?;
+                    encoder.embed(&audio.samples).with_context(|| f.display().to_string())
                 })
                 .collect::<Result<Vec<_>>>()?;
             for (file, embedding) in wavs.iter().zip(&embeddings).skip(1) {
@@ -243,7 +254,7 @@ pub fn run(args: VoiceArgs) -> Result<()> {
         }
         VoiceCommand::Encode { wav, npy } => {
             let dir = speech_tokenizer(models)?;
-            let encoder = CodecEncoder::load(&dir, &models.load_options()?.device)?;
+            let encoder = CodecEncoder::load(&dir, &models.f32_device("the codec encoder")?)?;
             let input = Wav::read(&wav).with_context(|| format!("cannot read {}", wav.display()))?;
             if input.sample_rate != encoder.sample_rate() {
                 bail!("{} is {} Hz; the encoder needs {} Hz", wav.display(), input.sample_rate, encoder.sample_rate());
@@ -254,7 +265,7 @@ pub fn run(args: VoiceArgs) -> Result<()> {
         }
         VoiceCommand::Decode { npy, wav } => {
             let dir = speech_tokenizer(models)?;
-            let decoder = CodecDecoder::load(&dir, &models.load_options()?.device)?;
+            let decoder = CodecDecoder::load(&dir, &models.f32_device("the codec decoder")?)?;
             let codes = Codes::read_npy(&npy)?;
             let samples = decoder.decode(&codes)?;
             Wav::mono(decoder.sample_rate(), samples).write(&wav, SampleFormat::Pcm16)?;
@@ -308,14 +319,16 @@ pub fn design(
     if request.description.trim().is_empty() || request.text.trim().is_empty() {
         bail!("a voice needs a description and a sample sentence");
     }
-    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    }
+    create_parent(out)?;
+    // Every checkpoint is found before anything runs, so a missing Base
+    // model does not cost the designed clip.
+    let design_dir = models.locate(Checkpoint::VoiceDesign1_7B)?;
+    let base_dir = base.map(|b| models.locate(b.checkpoint())).transpose()?;
     let clip_name = format!("{}.wav", profile_stem(out));
     let clip_path = out.with_file_name(&clip_name);
     let options = SpeakOptions { seed, ..SpeakOptions::default() };
     let clock = Instant::now();
-    let designer = VoiceDesigner::load(Some(&models.locate(Checkpoint::VoiceDesign1_7B)?), &models.load_options()?)?;
+    let designer = VoiceDesigner::load(Some(&design_dir), &models.load_options(&design_dir)?)?;
     let load = clock.elapsed().as_secs_f64();
     eprintln!("designing \"{}\" ({:?}) from: {}", request.text, request.language, request.description);
     let (mut profile, utterance) =
@@ -327,14 +340,16 @@ pub fn design(
     // The 1.7B designer and a Base model need not share memory.
     drop(designer);
     utterance.audio.write_wav(&clip_path)?;
-    if let Some(base) = base {
-        let speaker =
-            Speaker::load(base.checkpoint(), Some(&models.locate(base.checkpoint())?), &models.load_options()?)?;
-        speaker.prepare(&mut profile, &utterance.audio)?;
-        eprintln!("prepared the voice for {}", base.checkpoint().repo_id());
-    }
+    // Saved before preparing: the voice is the clip, and `say` can prepare
+    // it later if this fails.
     profile.save(out)?;
     eprintln!("wrote {} and {}", out.display(), clip_path.display());
+    if let (Some(base), Some(dir)) = (base, base_dir) {
+        let speaker = Speaker::load(base.checkpoint(), Some(&dir), &models.load_options(&dir)?)?;
+        speaker.prepare(&mut profile, &utterance.audio)?;
+        profile.save(out)?;
+        eprintln!("prepared the voice for {}", base.checkpoint().repo_id());
+    }
     Ok(profile)
 }
 
@@ -352,9 +367,12 @@ fn say(
     let mut profile = VoiceProfile::load(path)?;
     let checkpoint = base.checkpoint();
     let clock = Instant::now();
-    let speaker = Speaker::load(checkpoint, Some(&models.locate(checkpoint)?), &models.load_options()?)?;
+    let dir = models.locate(checkpoint)?;
+    let speaker = Speaker::load(checkpoint, Some(&dir), &models.load_options(&dir)?)?;
     let load = clock.elapsed().as_secs_f64();
-    let needs_frames = profile.reference.as_ref().is_some_and(|r| r.frames.is_empty());
+    // The clip's frames only matter in context; `--x-vector` needs the
+    // embedding alone.
+    let needs_frames = options.in_context && profile.reference.as_ref().is_some_and(|r| r.frames.is_empty());
     if profile.embedding(checkpoint.repo_id()).is_none() || needs_frames {
         let dir = path.parent().unwrap_or(Path::new("."));
         let clip = profile.reference_audio(dir)?;
@@ -408,12 +426,39 @@ fn speech_tokenizer(models: &ModelArgs) -> Result<PathBuf> {
     for checkpoint in [Checkpoint::Base0_6B, Checkpoint::Base1_7B, Checkpoint::VoiceDesign1_7B] {
         if let Ok(dir) = models.locate(checkpoint) {
             let tokenizer = dir.join("speech_tokenizer");
-            if tokenizer.join("config.json").is_file() {
+            if vts_voice::codec::speech_tokenizer_in(&tokenizer) {
                 return Ok(tokenizer);
             }
         }
     }
-    vts_voice::codec::find_speech_tokenizer().context("no Qwen3-TTS 12 Hz speech tokenizer in the Hugging Face cache")
+    // `--hf-cache` names the one cache to look in.
+    let found = match &models.hf_cache {
+        Some(cache) => vts_voice::codec::find_speech_tokenizer_in(cache),
+        None => vts_voice::codec::find_speech_tokenizer(),
+    };
+    found.context("no Qwen3-TTS 12 Hz speech tokenizer in the Hugging Face cache")
+}
+
+/// Creates the directory a file is written into.
+fn create_parent(file: &Path) -> Result<()> {
+    if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Text with something in it.
+fn non_empty(s: &str) -> Result<String, String> {
+    if s.trim().is_empty() { Err("there is nothing to say".into()) } else { Ok(s.to_owned()) }
+}
+
+/// A length of audio: a positive, finite number of seconds.
+fn positive_seconds(s: &str) -> Result<f64, String> {
+    match s.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        Ok(v) => Err(format!("{v} is not a length: give a positive number of seconds")),
+        Err(e) => Err(format!("{s:?}: {e}")),
+    }
 }
 
 /// ko, ja, auto or another language Qwen3-TTS speaks.
@@ -490,6 +535,21 @@ mod tests {
         assert_eq!((gpu.device, gpu.dtype), (DeviceChoice::Cuda(1), Some(DType::BF16)));
         assert!(parse(&["voice", "--device", "tpu", "decode", "a.npy", "b.wav"]).is_err());
         assert!(parse(&["voice", "--dtype", "f16", "decode", "a.npy", "b.wav"]).is_err());
+    }
+
+    #[test]
+    fn say_refuses_what_is_not_a_line_or_a_length() {
+        use clap::Parser as _;
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["voice", "say", "--voice", "v.voice.json", "-o", "o.wav"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args).map(|_| ())
+        };
+        assert!(parse(&["--text", "네", "--max-seconds", "2.5"]).is_ok());
+        assert!(parse(&["--text", "  "]).is_err(), "nothing to say");
+        for bad in ["inf", "NaN", "0", "-1", "1e400", "x"] {
+            assert!(parse(&["--text", "네", &format!("--max-seconds={bad}")]).is_err(), "{bad}");
+        }
     }
 
     #[test]

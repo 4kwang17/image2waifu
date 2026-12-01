@@ -117,20 +117,30 @@ command line:
   NAME.voice.json [--lang ko|ja] [--seed N] [--prepare 0.6b|1.7b |
   --no-prepare]` writes the profile and its clip `NAME.wav` beside it, and
   prepares the voice for a Base model (0.6B by default) so it can speak at
-  once. With `--card` the description is the persona card's
+  once. Both checkpoints are found before anything runs, and the profile
+  is saved before preparing, so a failure there keeps the designed voice
+  (`say` prepares it later). With `--card` the description is the persona card's
   `voice.instruction()` and the sample its first example line in the
   card's language (`docs/design/persona.md` 1.4).
 - `vts voice say (--voice PROFILE | --description TEXT) --text T [--lang
   ko|ja|auto] -o OUT.wav [--base 0.6b|1.7b] [--seed N] [--x-vector]
   [--stream] [--max-seconds S]`: a stored voice spoken by a Base model
-  (preparing it for that model first if needed, and saving that), or a
-  description spoken straight by VoiceDesign.
-- `vts voice similarity A.wav B.wav ...`, `vts voice encode IN.wav
-  OUT.npy`, `vts voice decode IN.npy OUT.wav`.
-- `--hf-cache DIR` looks for the checkpoints in another Hugging Face cache;
+  (preparing it for that model first if needed, and saving that; with
+  `--x-vector` only the embedding is needed, not the clip's frames), or a
+  description spoken straight by VoiceDesign. `--text` must say something
+  and `--max-seconds` be a positive, finite number of seconds; the WAV's
+  folder is created.
+- `vts voice similarity A.wav B.wav ...` (the speaker encoder alone: 0.1 GB
+  and 0.3 s, where it loaded the whole Base model and both codec halves),
+  `vts voice encode IN.wav OUT.npy`, `vts voice decode IN.npy OUT.wav`;
+  these three run in f32 whatever `--dtype` says, and their first line says
+  so.
+- `--hf-cache DIR` looks for the checkpoints (and the speech tokenizer)
+  in another Hugging Face cache, and only there;
   `--device auto|cpu|cuda|cuda:N|metal` (or `VTS_DEVICE`) picks where the
-  models run (auto by default, and the first line of output says where
-  they did); `--dtype f32|bf16` overrides the precision (f16 is refused:
+  models run (auto by default: a GPU with room for the model at hand,
+  `LoadOptions::choose_for`; the first line of output says where they
+  did); `--dtype f32|bf16` overrides the precision (f16 is refused:
   the 0.6B model never ends a sentence in it); `--f32-weights` widens the
   weights at load.
 - `vts project voice DIR` designs a project's voice from its approved
