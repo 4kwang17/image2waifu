@@ -328,6 +328,10 @@ pub const NECK_FOLLOW: f32 = 0.5;
 /// through the axis and the canvas bottom (fine enough for the twist's
 /// curve).
 pub const BODY_GRID: f32 = 8.0;
+/// Own: the body's weight eases from 1 to 0 over at least this, hh (and two
+/// grid cells), starting above the shoulders' row when that lies nearer
+/// the body's bottom (a crop showing only the shoulders' top).
+pub const BODY_RAMP: f32 = 0.3;
 
 const fn slide(x: f32, y: f32) -> BodyPose {
     BodyPose { offset: [x, y], roll: 0.0, twist: 0.0, widen: 0.0 }

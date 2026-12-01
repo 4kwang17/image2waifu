@@ -26,7 +26,7 @@
 
 use vts_model::{Morph, MorphKey, param};
 
-use crate::geom::{Grid, smoothstep};
+use crate::geom::{Grid, bracket, smoothstep};
 use crate::measure::{Head, Measure};
 use crate::motions::axis;
 use crate::profile::{
@@ -200,14 +200,28 @@ impl Turn {
         Grid { origin: self.head.c, cell }
     }
 
-    /// The field a turn warp of family `fam` applies at `p`, as the engine
-    /// evaluates it: the bilinear blend of `offset` at the corners of `p`'s
-    /// grid cell (the lattice's control points sit on the grid).
+    /// The field a turn warp of family `fam` applies at `p` for
+    /// `AngleX = 30·a`, `AngleY = 30·b`, as the engine evaluates it: the
+    /// keys around the pose blended (between keys a chord of the rotation,
+    /// not its arc), at the corners of `p`'s grid cell (the lattice's
+    /// control points sit on the grid), blended bilinearly.
     pub fn field(&self, fam: Family, p: [f32; 2], a: f32, b: f32) -> [f32; 2] {
         if a == 0.0 && b == 0.0 {
             return [0.0, 0.0];
         }
-        self.grid(fam).bilinear(p, |q| self.offset(fam, q, a, b))
+        let (ka, kb) = (bracket(&HEAD_STOPS, 30.0 * a), bracket(&HEAD_STOPS, 30.0 * b));
+        self.grid(fam).bilinear(p, |q| {
+            let mut o = [0.0f32; 2];
+            for (y, wy) in kb {
+                for (x, wx) in ka {
+                    if wx * wy != 0.0 {
+                        let d = self.offset(fam, q, x / 30.0, y / 30.0);
+                        o = [o[0] + wx * wy * d[0], o[1] + wx * wy * d[1]];
+                    }
+                }
+            }
+            o
+        })
     }
 
     /// The warp's turn × nod morph over its control points.

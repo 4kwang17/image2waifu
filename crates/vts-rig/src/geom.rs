@@ -122,6 +122,16 @@ impl Grid {
     }
 }
 
+/// The keys a morph on `stops` (ascending, at least two) blends at `value`,
+/// as the engine does: the two stops around it and their weights, the end
+/// keys outside them (no extrapolation).
+pub(crate) fn bracket(stops: &[f32], value: f32) -> [(f32, f32); 2] {
+    let last = stops.len() - 1;
+    let i = stops[1..last].iter().take_while(|&&s| s <= value).count();
+    let t = ((value - stops[i]) / (stops[i + 1] - stops[i])).clamp(0.0, 1.0);
+    [(stops[i], 1.0 - t), (stops[i + 1], t)]
+}
+
 /// Cells for a span of `size` pixels at about `cell` pixels each,
 /// `min..=max` of them.
 pub(crate) fn cells_for(size: f32, cell: f32, min: u16, max: u16) -> u16 {
@@ -157,6 +167,16 @@ mod tests {
     fn rotation_is_clockwise_on_a_y_down_screen() {
         let p = rotate_about([10.0, 0.0], [0.0, 0.0], 90.0);
         assert!((p[0]).abs() < 1e-4 && (p[1] - 10.0).abs() < 1e-4, "{p:?}");
+    }
+
+    #[test]
+    fn bracket_blends_the_keys_around_a_value() {
+        let stops = [-10.0, 0.0, 10.0];
+        assert_eq!(bracket(&stops, 5.0), [(0.0, 0.5), (10.0, 0.5)]);
+        assert_eq!(bracket(&stops, -10.0), [(-10.0, 1.0), (0.0, 0.0)]);
+        assert_eq!(bracket(&stops, 0.0), [(0.0, 1.0), (10.0, 0.0)]);
+        assert_eq!(bracket(&stops, 12.0), [(0.0, 0.0), (10.0, 1.0)]);
+        assert_eq!(bracket(&stops, -12.0), [(-10.0, 1.0), (0.0, 0.0)]);
     }
 
     #[test]

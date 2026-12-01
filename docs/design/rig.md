@@ -789,7 +789,8 @@ and the nose 75 px (v1: 23, 23 and 62).
 **Lattices.** Every turn warp's lattice lies on its family's grid (3.4), so
 the field the engine evaluates, bilinear between control points that are
 grid points, is known before the warp's rect is: `Turn::field` is that
-field, and the frame pin below inverts it exactly (it inverted the
+field (between keys, the keys blended as the engine blends them, a chord
+of the rotation), and the frame pin below inverts it exactly (it inverted the
 analytic field before, about 0.6 px off on bangs). The grids are fine
 where the surface curves (the face `hh/10`, about 25 × 25 cells; the bangs
 `hh/8`) and on small features (`hh/16`), coarse on the even back hair. A
@@ -1045,13 +1046,20 @@ the idle drove it.)*
 `body_warp` follows 3.4 (its members have no morphs, so its rect is their
 crops plus `0.05·hh`), on a grid of cells `hh/8` through `(axis_x, H)`, so
 a cut bottom lies on a grid row and the field the engine evaluates is known
-in advance (`Torso::field`, which the frame pin rests hair on). Row weight
-`w(y) = 1` at or above `shoulder_y`, else
-`1 − smoothstep(shoulder_y, body_bottom, y)`, 0 from `body_bottom` down, so a
+in advance (`Torso::field`, which the frame pin rests hair on; between keys
+it blends the keys as the engine does: the pin asks about `BodyAngleZ ±5`,
+between this warp's keys, where the motion at the value itself, a lean's
+arc rather than its chord, rests hair 0.3 px off the body on silver's
+shoulders). Row weight
+`w(y) = 1` at or above `top`, else
+`1 − smoothstep(top, body_bottom, y)`, 0 from `body_bottom` down, so a
 waist cut at the canvas edge stays put. `body_bottom` is the last grid row
 at or above the crop's bottom, not the bottom itself: a vertex on the cut
 lies in the cell below that row and blends it, so a moving row there lifted
-the cut half a pixel.
+the cut half a pixel. `top` is `shoulder_y`, or `body_bottom` less
+`max(0.3·hh, 2 cells)` when that is higher *(revised after review: a
+shoulders' row measured in the body's last cell, a crop showing only their
+top, took the whole motion up in that one cell and folded it)*.
 
 Each body motion is stated once (`BODY_MOTIONS`) as a pose at a key: a
 slide (hh), a lean (degrees about `(axis_x, H)`), a twist and a chest
@@ -1070,14 +1078,19 @@ widening. At control point `p` it moves `body_warp` by `w(y)` of it:
   in from its right edge by 20 px at `BodyAngleX ±10` and 49 px with every
   angle at its extreme)*: a key's `dx` that moves a point in from that
   edge is scaled by `1 − side(x)`, `side` rising from 0 at
-  `FRAME_SIDE_BAND` hh in to 1 one grid cell in from the edge (a vertex on
-  the edge then blends two held control points). Moving along the edge or
+  `FRAME_SIDE_BAND` hh in, or three grid cells in where the grid is coarser,
+  to 1 one grid cell in from the edge (a vertex on the edge then blends two
+  held control points). *(Revised after review: a small head on a big
+  canvas coarsens the grid to twice the canvas over 160 cells; with the
+  band inside the held cell the step turned over, the whole torso froze
+  against moves in from that side, and the head moved on 39 px off the
+  neck.)* Moving along the edge or
   out past it shows no gap and is kept: held both ways, a lean toward the
   edge squeezed the cells beside it to 0.11 of their area. Silver's cut side now stays within
   2.4 px at every corner of the head, body, eye and mouth parameters.
 
 `upper_body`, which carries the head, takes at each key the motion of the
-neck, the axis on the shoulders' row, where `w = 1`: the slide plus the
+neck, the axis at or above `top`, where `w = 1`: the slide plus the
 twist's `depth·sin ψ`, and the lean as its angle, at the head's share. So
 the neck and the chin always move together.
 
@@ -1106,7 +1119,8 @@ A test evaluates every key and checks that a control point on the axis at
 `w = 1` and a point riding `upper_body` move alike (the breath by its
 share); others check that each body motion moves the neck by at least
 `0.07`–`0.1·hh`, keeps the cut bottom on the frame, and holds a body cut by
-a side.
+a side (on a coarse grid too, with the neck moving as the chin does); a
+body whose shoulders' row lies at its cut bottom folds nothing.
 
 Physics rigs (normalized: output `±1` is the full sway of 3.6, so Iki's scales
 divide by its ±20 sway range):

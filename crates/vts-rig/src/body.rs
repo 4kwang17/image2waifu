@@ -20,11 +20,11 @@
 
 use vts_model::{Morph, MorphKey, RotationKey, RotationMorph, param};
 
-use crate::geom::{Grid, rotation_offset, smoothstep};
+use crate::geom::{Grid, bracket, rotation_offset, smoothstep};
 use crate::measure::Measure;
 use crate::motions::axis;
 use crate::profile::{
-    BODY_GRID, BODY_MOTIONS, BodyMotion, BodyPose, FRAME_SIDE_BAND, HEAD_STOPS, MAX_HEAD_CELLS, NECK_FOLLOW,
+    BODY_GRID, BODY_MOTIONS, BODY_RAMP, BodyMotion, BodyPose, FRAME_SIDE_BAND, HEAD_STOPS, MAX_HEAD_CELLS, NECK_FOLLOW,
     TORSO_DEPTH,
 };
 use crate::turn::{Family, Turn, surface_depth};
@@ -45,9 +45,11 @@ pub(crate) struct Torso<'a> {
     m: &'a Measure,
     turn: &'a Turn,
     grid: Grid,
-    /// The weight reaches 0 here: the grid row at or above the body's
-    /// bottom (a vertex on a cut bottom then lies on that row and does not
-    /// blend a moving row above it).
+    /// The weight eases from 1 at `top` (the shoulders' row, or higher
+    /// when that lies too near the bottom) to 0 at `end`: the grid row at or
+    /// above the body's bottom (a vertex on a cut bottom then lies on that
+    /// row and does not blend a moving row above it).
+    top: f32,
     end: f32,
     /// The cylinder's half-width and depth.
     half: f32,
@@ -64,8 +66,12 @@ impl<'a> Torso<'a> {
         let grid = Grid { origin: body_pivot(m), cell };
         let bottom = m.body.map_or(m.height, |b| b.y1);
         let end = m.height - ((m.height - bottom) / cell - 1e-3).max(0.0).ceil() * cell;
+        // A shoulders' row measured within a cell or two of the bottom (a
+        // crop showing only their top) would take the whole motion up in
+        // one lattice cell and fold it: the ramp spans `BODY_RAMP` at least.
+        let top = m.shoulder_y.min(end - (BODY_RAMP * m.hh).max(2.0 * cell));
         let half = (m.torso_half_w).max(m.face_w / 2.0);
-        Self { m, turn, grid, end, half, depth: TORSO_DEPTH * half, cut }
+        Self { m, turn, grid, top, end, half, depth: TORSO_DEPTH * half, cut }
     }
 
     pub fn grid(&self) -> Grid {
@@ -73,26 +79,30 @@ impl<'a> Torso<'a> {
     }
 
     /// A point's share of the upper body's motion: 1 at or above the
-    /// shoulders, easing to 0 at `end` and below.
+    /// shoulders (`top`), easing to 0 at `end` and below.
     pub fn weight(&self, y: f32) -> f32 {
         if y >= self.end {
             return 0.0;
         }
-        if y <= self.m.shoulder_y {
+        if y <= self.top {
             return 1.0;
         }
-        1.0 - smoothstep(self.m.shoulder_y, self.end, y)
+        1.0 - smoothstep(self.top, self.end, y)
     }
 
     /// How much of a motion `dx` across a point at `x` keeps near a cut side
     /// of the frame: of a motion in from that side, none from one grid cell
     /// in from the edge (so a vertex on the edge, between two control
-    /// points, blends two held ones), all from `FRAME_SIDE_BAND` hh in. A
+    /// points, blends two held ones), all from `FRAME_SIDE_BAND` hh in, or
+    /// two cells past the held one where the grid is coarser than that (a
+    /// small head on a big canvas: a band inside the held cell turned the
+    /// step over, freezing the whole torso while the head moved on). A
     /// motion out past the edge shows no gap and is kept (held both ways, a
     /// lean toward the edge squeezed the cells beside it to 0.11 of their
     /// area on silver).
     fn free(&self, x: f32, dx: f32) -> f32 {
-        let (band, pad) = (FRAME_SIDE_BAND * self.m.hh, self.grid.cell);
+        let pad = self.grid.cell;
+        let band = (FRAME_SIDE_BAND * self.m.hh).max(pad + 2.0 * self.grid.cell);
         let left = if self.cut[0] && dx > 0.0 { smoothstep(band, pad, x) } else { 0.0 };
         let right = if self.cut[1] && dx < 0.0 { smoothstep(self.m.width - band, self.m.width - pad, x) } else { 0.0 };
         1.0 - left.max(right)
@@ -141,19 +151,30 @@ impl<'a> Torso<'a> {
         [dx * self.free(p[0], dx), share * chin[1]]
     }
 
-    /// Where `body_warp` moves `p` at a pose (`value` of each parameter;
-    /// the poses the pin asks about are at the morphs' keys), as the engine
-    /// evaluates it: the bilinear blend of the analytic offsets at the
-    /// corners of `p`'s grid cell.
+    /// Where `body_warp` moves `p` at a pose (`value` of each parameter),
+    /// as the engine evaluates it: each morph's keys blended at the value
+    /// (between keys a rotation's chord, not its arc: the pin asks about
+    /// `BodyAngleZ` ±5, between this warp's keys), and the result blended
+    /// bilinearly from the corners of `p`'s grid cell.
     pub fn field(&self, p: [f32; 2], has_body: bool, value: impl Fn(&str) -> f32) -> [f32; 2] {
-        let (a, b) = (value(param::ANGLE_X) / 30.0, value(param::ANGLE_Y) / 30.0);
+        let (ax, ay) = (bracket(&HEAD_STOPS, value(param::ANGLE_X)), bracket(&HEAD_STOPS, value(param::ANGLE_Y)));
         self.grid.bilinear(p, |q| {
-            let mut o = if has_body { self.neck(q, a, b) } else { [0.0, 0.0] };
+            let mut o = [0.0f32; 2];
+            let mut add = |d: [f32; 2], w: f32| o = [o[0] + w * d[0], o[1] + w * d[1]];
+            if has_body {
+                for (y, wy) in ay {
+                    for (x, wx) in ax {
+                        if wx * wy != 0.0 {
+                            add(self.neck(q, x / 30.0, y / 30.0), wx * wy);
+                        }
+                    }
+                }
+            }
             for motion in motions(has_body) {
-                let v = value(motion.param);
-                if v != 0.0 {
-                    let d = self.offset(&(motion.at)(v), q);
-                    o = [o[0] + d[0], o[1] + d[1]];
+                for (v, w) in bracket(motion.stops, value(motion.param)) {
+                    if w != 0.0 {
+                        add(self.offset(&(motion.at)(v), q), w);
+                    }
                 }
             }
             o
@@ -197,7 +218,7 @@ impl<'a> Torso<'a> {
     }
 
     /// `upper_body`'s key for body pose `b`: the neck's motion (the axis on
-    /// the shoulders' row, where `w = 1`) at the head's share, as a rigid
+    /// the shoulders' row, at or below `top`, where `w = 1`) at the head's share, as a rigid
     /// slide and roll about the canvas bottom.
     pub fn upper_key(&self, b: &BodyPose, share: f32) -> RotationKey {
         let hh = self.m.hh;

@@ -330,7 +330,10 @@ fn a_turn_moves_each_part_by_its_family_field_as_the_engine_evaluates_it() {
         ("mouth", turn::Family::Mouth),
         ("hair_front", turn::Family::HairFront),
     ];
-    for (a, b) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 1.0)] {
+    // Between keys too, where the engine blends the keys (a chord of the
+    // rotation), not the projection at that angle.
+    let poses = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (0.5, 0.0), (-0.25, 0.75)];
+    for (a, b) in poses {
         let turned = pose(&rig, &[(param::ANGLE_X, 30.0 * a), (param::ANGLE_Y, 30.0 * b)]);
         let mut follow: Option<[f32; 2]> = None;
         for (id, fam) in families {
@@ -343,6 +346,37 @@ fn a_turn_moves_each_part_by_its_family_field_as_the_engine_evaluates_it() {
                     "{id} at ({a}, {b}): {r:?} -> {q:?}, field {f:?}, follow {u:?} vs {first:?}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn the_body_moves_by_its_field_as_the_engine_evaluates_it_between_keys_too() {
+    // Regression: `Torso::field` took the motion at the value itself (a
+    // rotation's arc) where the engine blends `body_warp`'s keys (its
+    // chord); the frame pin asks about `BodyAngleZ` ±5, between those keys,
+    // which rests hair 0.3 px off silver's shoulders there.
+    let set = full_set();
+    let Rigged { model, .. } = rigged(&set);
+    let rig = Rig::new(model).unwrap();
+    let mut dropped = Vec::new();
+    let layers = measure::Layers::collect(&set, &mut dropped).unwrap();
+    let m = measure::Measure::new(&layers).unwrap();
+    let turn = turn::Turn::new(&m);
+    let torso = body::Torso::new(&m, &turn, [false, false]);
+    let rest = pose(&rig, &[]);
+    for values in [
+        vec![(param::BODY_ANGLE_Z, 5.0)],
+        vec![(param::BODY_ANGLE_Z, -7.5), (param::BODY_ANGLE_X, 2.5)],
+        vec![(param::ANGLE_X, 15.0), (param::ANGLE_Y, -20.0), (param::BREATH, 0.5)],
+        vec![(param::ANGLE_Z, 22.5), (param::BODY_ANGLE_Y, -6.0)],
+    ] {
+        let moved = pose(&rig, &values);
+        let value = |id: &str| values.iter().find(|(p, _)| *p == id).map_or(0.0, |(_, v)| *v);
+        for (r, q) in part_points(&rig, &rest, "body").iter().zip(part_points(&rig, &moved, "body")) {
+            let f = torso.field(*r, true, value);
+            let off = [q[0] - r[0] - f[0], q[1] - r[1] - f[1]];
+            assert!(off[0].abs() < 0.02 && off[1].abs() < 0.02, "{values:?}: {r:?} -> {q:?}, field {f:?}");
         }
     }
 }
@@ -840,6 +874,90 @@ fn a_body_cut_by_a_side_of_the_frame_stays_on_it() {
         for &i in &edge {
             let (r, q) = (part_points(&rig, &rest, "body")[i], part_points(&rig, &moved, "body")[i]);
             assert!(q[0] - r[0] > -0.02, "{values:?}: {r:?} -> {q:?}");
+        }
+    }
+}
+
+#[test]
+fn a_small_head_on_a_big_canvas_keeps_its_neck_on_a_body_cut_by_a_side() {
+    // Regression: the body's lattice cell (twice the canvas over 160 cells,
+    // 30 px here) was wider than its side hold's band (0.5 hh, 26 px), which
+    // turned the hold's step over: the whole torso froze against moves in
+    // from the cut left edge while the head moved on, 39 px off the neck.
+    let (w, h) = (2400u32, 2400u32);
+    let mut set = LayerSet::new(w, h);
+    let paint = |f: &dyn Fn(u32, u32) -> Option<[u8; 4]>| {
+        RgbaImage::from_fn(w, h, |x, y| Rgba(f(x, y).unwrap_or([0, 0, 0, 0])))
+    };
+    let inside =
+        |x0: u32, y0: u32, x1: u32, y1: u32| move |x: u32, y: u32| (x0..x1).contains(&x) && (y0..y1).contains(&y);
+    set.insert(
+        Role::Face,
+        paint(&|x, y| {
+            let (u, v) = ((x as f32 + 0.5 - 1200.0) / 40.0, (y as f32 + 0.5 - 1000.0) / 40.0);
+            (u * u + v * v <= 1.0).then_some(SKIN)
+        }),
+    )
+    .unwrap();
+    for (role, x0) in [(Role::Eye(Side::Left), 1210), (Role::Eye(Side::Right), 1174)] {
+        let r = inside(x0, 984, x0 + 16, 992);
+        set.insert(role, paint(&|x, y| r(x, y).then_some([255; 4]))).unwrap();
+    }
+    let mouth = inside(1194, 1022, 1206, 1026);
+    set.insert(Role::Mouth, paint(&|x, y| mouth(x, y).then_some([150, 50, 60, 255]))).unwrap();
+    let (neck, torso) = (inside(1188, 1030, 1212, 1100), inside(0, 1100, 1500, h));
+    set.insert(Role::Body, paint(&|x, y| (neck(x, y) || torso(x, y)).then_some(SKIN))).unwrap();
+    let Rigged { model, report } = rigged(&set);
+    let (axis_x, chin_y, hh) =
+        (report.measurements["axis_x"], report.measurements["chin_y"], report.measurements["hh"]);
+    assert!(0.5 * hh < 30.0, "the band must be narrower than a cell: hh {hh}");
+    let rig = Rig::new(model).unwrap();
+    let rest = pose(&rig, &[]);
+    let near = |pts: &[[f32; 2]], at: [f32; 2]| {
+        (0..pts.len()).min_by(|&a, &b| {
+            let d = |p: [f32; 2]| (p[0] - at[0]).hypot(p[1] - at[1]);
+            d(pts[a]).total_cmp(&d(pts[b]))
+        })
+    };
+    let neck_v = near(part_points(&rig, &rest, "body"), [axis_x, 1100.0]).unwrap();
+    let chin_v = near(part_points(&rig, &rest, "face"), [axis_x, chin_y]).unwrap();
+    for values in [[(param::BODY_ANGLE_Z, 10.0)], [(param::BODY_ANGLE_X, 10.0)], [(param::BODY_ANGLE_Z, -10.0)]] {
+        let moved = pose(&rig, &values);
+        let dx = |id: &str, v: usize| part_points(&rig, &moved, id)[v][0] - part_points(&rig, &rest, id)[v][0];
+        let (body, chin) = (dx("body", neck_v), dx("face", chin_v));
+        assert!(chin.abs() > 10.0, "{values:?}: the head moves ({chin})");
+        assert!((body - chin).abs() < 0.15 * chin.abs(), "{values:?}: the neck moved {body}, the chin {chin}");
+    }
+}
+
+#[test]
+fn shoulders_at_the_cut_bottom_fold_nothing() {
+    // Regression: a shoulders' row measured in the body's last cell took the
+    // whole motion up in that one lattice cell, and the body folded at a
+    // corner of the parameter box. The body is wide only over its last
+    // 6 px.
+    let mut set = full_set();
+    set.insert(
+        Role::Body,
+        layer(|i| {
+            rect(i, 175, 290, 225, H, SKIN);
+            rect(i, 40, H - 6, 360, H, [40, 40, 60, 255]);
+        }),
+    )
+    .unwrap();
+    let Rigged { model, report } = rigged(&set);
+    assert_eq!(report.measurements["shoulder_y"], (H - 6) as f32);
+    assert!(report.folds.is_empty(), "{:?}", report.folds);
+    // The cut bottom still stays put, and the neck still moves.
+    let rig = Rig::new(model).unwrap();
+    let rest = pose(&rig, &[]);
+    let moved = pose(&rig, &[(param::BODY_ANGLE_X, 10.0), (param::BODY_ANGLE_Z, 10.0)]);
+    let (r, q) = (part_points(&rig, &rest, "body"), part_points(&rig, &moved, "body"));
+    let top = (0..r.len()).min_by(|&a, &b| r[a][1].total_cmp(&r[b][1])).unwrap();
+    assert!((q[top][0] - r[top][0]).abs() > 5.0, "{:?} -> {:?}", r[top], q[top]);
+    for (a, b) in r.iter().zip(q) {
+        if a[1] >= H as f32 - 0.01 {
+            assert!((a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01, "{a:?} -> {b:?}");
         }
     }
 }
