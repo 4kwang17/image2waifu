@@ -13,9 +13,10 @@ use vts_model::{Axis, Morph, MorphKey, param};
 
 use crate::geom::{Bounds, rotation_offset};
 use crate::profile::{
-    BLUSH_REST, BROW_RAISE, BROW_TILT_DEG, GAZE_X, GAZE_Y, HEAD_STOPS, LASH_SAG, LASH_THIN, LASH_UNDER,
-    MOUTH_FORM_LIFT, MOUTH_FORM_PIVOT, MOUTH_FORM_WIDEN_FROWN, MOUTH_FORM_WIDEN_SMILE, MOUTH_INNER_SHOW,
-    MOUTH_OPEN_TAPER, MOUTH_UPPER_SHARE, MOUTH_WIDEN, SWAY, SWAY_CURVE,
+    BLUSH_REST, BROW_RAISE, BROW_TILT_DEG, EYE_L_SMILE, EYE_R_SMILE, GAZE_X, GAZE_Y, HEAD_STOPS, LASH_SAG, LASH_THIN,
+    LASH_UNDER, MOUTH_FORM_LIFT, MOUTH_FORM_PIVOT, MOUTH_FORM_WIDEN_FROWN, MOUTH_FORM_WIDEN_SMILE, MOUTH_INNER_SHOW,
+    MOUTH_NARROW, MOUTH_OPEN_TAPER, MOUTH_UPPER_SHARE, MOUTH_WIDE, MOUTH_WIDTH, SMILE_ARCH, SMILE_DROP, SMILE_LIFT,
+    SWAY, SWAY_CURVE,
 };
 
 pub(crate) fn axis(param: &str, stops: &[f32]) -> Axis {
@@ -51,26 +52,97 @@ pub(crate) fn eye_open_param(side: Side) -> &'static str {
     }
 }
 
-/// Eye white and lower lash: at `EyeOpen` 0 every vertex folds flat onto
-/// the crease.
-pub(crate) fn blink(side: Side, pos: &[[f32; 2]], crease: f32) -> Morph {
-    morph_1d(eye_open_param(side), &[0.0, 1.0], pos, |v, p| if v == 0.0 { [0.0, crease - p[1]] } else { [0.0, 0.0] })
+pub(crate) fn eye_smile_param(side: Side) -> &'static str {
+    match side {
+        Side::Left => EYE_L_SMILE,
+        Side::Right => EYE_R_SMILE,
+    }
 }
 
-/// Upper lash: shut, its bottom lands just under the crease, its thickness
-/// halves and its middle sags, so the closed lid does not read as a smile.
-/// `u` is clamped to the landmark box (`lash`): the vertices span the crop,
-/// and a faint tail past the box would otherwise swing up by `u²`.
-pub(crate) fn lash_blink(side: Side, pos: &[[f32; 2]], crease: f32, eye_h: f32, lash: Bounds) -> Morph {
-    let half = (lash.w() / 2.0).max(1e-3);
-    morph_1d(eye_open_param(side), &[0.0, 1.0], pos, |v, p| {
-        if v != 0.0 {
-            return [0.0, 0.0];
-        }
-        let u = ((p[0] - lash.cx()) / half).clamp(-1.0, 1.0);
-        let y = crease + LASH_UNDER * eye_h - LASH_THIN * (lash.y1 - p[1]) + LASH_SAG * lash.h() * (1.0 - u * u);
-        [0.0, y - p[1]]
-    })
+/// An eye's lid shapes, for the morphs on `EyeOpen × EyeSmile` (stops
+/// `[0, 1]` each; key `i + 2j`, `i` over the opening): `eye` its white's
+/// landmark box, `crease` where the lid folds shut.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Lids {
+    pub eye: Bounds,
+    pub crease: f32,
+}
+
+impl Lids {
+    /// `x` across the eye, `−1..1` over its white.
+    fn u(&self, x: f32) -> f32 {
+        ((x - self.eye.cx()) / (self.eye.w() / 2.0).max(1e-3)).clamp(-1.0, 1.0)
+    }
+
+    /// The line a smiling eye closes onto: an arch, highest in the middle
+    /// (`^`), its ends a little under the crease.
+    fn arch(&self, x: f32) -> f32 {
+        let u = self.u(x);
+        self.crease + SMILE_DROP * self.eye.h() - SMILE_ARCH * self.eye.h() * (1.0 - u * u)
+    }
+
+    /// How far a smiling open eye's lower lid lifts at `x`: an arc, most in
+    /// the middle.
+    fn lift(&self, x: f32) -> f32 {
+        let u = self.u(x);
+        SMILE_LIFT * self.eye.h() * (1.0 - u * u)
+    }
+
+    fn morph(&self, side: Side, pos: &[[f32; 2]], key: impl Fn(usize, [f32; 2]) -> [f32; 2]) -> Morph {
+        let keys = (0..4)
+            .map(|k| {
+                let offsets: Vec<[f32; 2]> = pos.iter().map(|&p| key(k, p)).collect();
+                if offsets.iter().all(|o| *o == [0.0, 0.0]) { rest() } else { self::key(offsets) }
+            })
+            .collect();
+        Morph { axes: vec![axis(eye_open_param(side), &[0.0, 1.0]), axis(eye_smile_param(side), &[0.0, 1.0])], keys }
+    }
+
+    /// Eye white: shut, it folds flat onto the crease (the lower lid rising
+    /// `1 − BLINK` of the eye, the upper lid falling the rest); shut and
+    /// smiling, onto the arch; open and smiling, its lower half lifts into
+    /// an arc (the iris, clipped to it, loses its bottom).
+    pub fn white(&self, side: Side, pos: &[[f32; 2]]) -> Morph {
+        let mid = self.eye.cy();
+        let low = (self.eye.y1 - mid).max(1e-3);
+        self.morph(side, pos, |k, [x, y]| match k {
+            0 => [0.0, self.crease - y],
+            2 => [0.0, self.arch(x) - y],
+            3 => [0.0, -self.lift(x) * ((y - mid) / low).clamp(0.0, 1.0)],
+            _ => [0.0, 0.0],
+        })
+    }
+
+    /// Lower lash: as the white's bottom edge.
+    pub fn lower_lash(&self, side: Side, pos: &[[f32; 2]]) -> Morph {
+        self.morph(side, pos, |k, [x, y]| match k {
+            0 => [0.0, self.crease - y],
+            2 => [0.0, self.arch(x) - y],
+            3 => [0.0, -self.lift(x)],
+            _ => [0.0, 0.0],
+        })
+    }
+
+    /// Upper lash (`lash` its landmark box): shut, its bottom lands just
+    /// under the crease, its thickness halves and its middle sags, so the
+    /// closed lid does not read as a smile; shut and smiling, it lies on
+    /// the arch instead, without the sag (`^`). `u` for the sag is clamped
+    /// to the lash's landmark box: the vertices span the crop, and a faint
+    /// tail past the box would otherwise swing up by `u²`.
+    pub fn upper_lash(&self, side: Side, pos: &[[f32; 2]], lash: Bounds) -> Morph {
+        let (eye_h, half) = (self.eye.h(), (lash.w() / 2.0).max(1e-3));
+        self.morph(side, pos, |k, [x, y]| {
+            let thin = LASH_UNDER * eye_h - LASH_THIN * (lash.y1 - y);
+            match k {
+                0 => {
+                    let u = ((x - lash.cx()) / half).clamp(-1.0, 1.0);
+                    [0.0, self.crease + thin + LASH_SAG * lash.h() * (1.0 - u * u) - y]
+                }
+                2 => [0.0, self.arch(x) + thin - y],
+                _ => [0.0, 0.0],
+            }
+        })
+    }
 }
 
 /// Iris: the gaze moves it a share of its own width (it is clipped to the
@@ -102,19 +174,27 @@ pub(crate) fn mouth_taper(x: f32, mouth: Bounds) -> f32 {
     (1.0 - u * u).max(0.0).powf(MOUTH_OPEN_TAPER)
 }
 
+/// How the mouth opens at `MouthOpenY` 1: `h` its height, `widen` the share
+/// of each point's distance from its centre it moves out by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Opening {
+    pub h: f32,
+    pub widen: f32,
+}
+
 /// Where the opening's edge goes at `MouthOpenY` 1 from a point at `x` on
 /// one lip: the upper lip rises `0.15·H`, the lower lip drops `0.85·H`, both
 /// tapered toward the corners, and every point widens.
-fn lip_offset(x: f32, upper: bool, mouth: Bounds, open_h: f32) -> [f32; 2] {
+fn lip_offset(x: f32, upper: bool, mouth: Bounds, open: Opening) -> [f32; 2] {
     let share = if upper { -MOUTH_UPPER_SHARE } else { 1.0 - MOUTH_UPPER_SHARE };
-    [MOUTH_WIDEN * (x - mouth.cx()), share * open_h * mouth_taper(x, mouth)]
+    [open.widen * (x - mouth.cx()), share * open.h * mouth_taper(x, mouth)]
 }
 
 /// The mouth drawing opens in two islands, parted along its lip line: at
 /// `MouthOpenY` 1 every vertex of the upper island moves as the upper lip
 /// at its `x`, every vertex of the lower island as the lower lip.
-pub(crate) fn mouth_open(pos: &[[f32; 2]], upper: &[bool], mouth: Bounds, open_h: f32) -> Morph {
-    let keys = vec![rest(), key(pos.iter().zip(upper).map(|(p, &up)| lip_offset(p[0], up, mouth, open_h)).collect())];
+pub(crate) fn mouth_open(pos: &[[f32; 2]], upper: &[bool], mouth: Bounds, open: Opening) -> Morph {
+    let keys = vec![rest(), key(pos.iter().zip(upper).map(|(p, &up)| lip_offset(p[0], up, mouth, open)).collect())];
     Morph { axes: vec![axis(param::MOUTH_OPEN, &[0.0, 1.0])], keys }
 }
 
@@ -124,12 +204,12 @@ pub(crate) fn mouth_open(pos: &[[f32; 2]], upper: &[bool], mouth: Bounds, open_h
 /// the way down), so it fills the lens between the islands exactly. Its
 /// shape opens linearly, but it is fully opaque from `MOUTH_INNER_SHOW` on,
 /// so a half-open mouth is not see-through.
-pub(crate) fn mouth_inner_open(pos: &[[f32; 2]], v: &[f32], mouth: Bounds, open_h: f32) -> Morph {
+pub(crate) fn mouth_inner_open(pos: &[[f32; 2]], v: &[f32], mouth: Bounds, open: Opening) -> Morph {
     let at = |share: f32| -> Vec<[f32; 2]> {
         pos.iter()
             .zip(v)
             .map(|(p, &v)| {
-                let (up, down) = (lip_offset(p[0], true, mouth, open_h), lip_offset(p[0], false, mouth, open_h));
+                let (up, down) = (lip_offset(p[0], true, mouth, open), lip_offset(p[0], false, mouth, open));
                 [share * up[0], share * (up[1] + v * (down[1] - up[1]))]
             })
             .collect()
@@ -154,6 +234,18 @@ pub(crate) fn mouth_form(pos: &[[f32; 2]], mouth: Bounds) -> Morph {
         let u = ((p[0] - cx) / half).clamp(-1.0, 1.0);
         let widen = if v > 0.0 { MOUTH_FORM_WIDEN_SMILE } else { MOUTH_FORM_WIDEN_FROWN };
         [v * widen * (p[0] - cx), -v * lift * (u * u - MOUTH_FORM_PIVOT)]
+    })
+}
+
+/// `ParamMouthWidth` (the rigger's own, for vowels): +1 widens the mouth by
+/// `MOUTH_WIDE` of each point's distance from its centre, −1 narrows it by
+/// `MOUTH_NARROW` (a pursed "u"). Its offsets depend on `x` alone, as the
+/// form's, so the interior and the lips stay together.
+pub(crate) fn mouth_width(pos: &[[f32; 2]], mouth: Bounds) -> Morph {
+    let cx = mouth.cx();
+    morph_1d(MOUTH_WIDTH, &[-1.0, 0.0, 1.0], pos, |v, p| {
+        let k = if v > 0.0 { MOUTH_WIDE } else { MOUTH_NARROW };
+        [v * k * (p[0] - cx), 0.0]
     })
 }
 
@@ -196,11 +288,38 @@ pub(crate) fn hang(pos: &[[f32; 2]], pivot: [f32; 2], roll_deg: f32, g: impl Fn(
 mod tests {
     use super::*;
 
+    fn lids() -> Lids {
+        Lids { eye: Bounds::new(-10.0, 0.0, 10.0, 4.0), crease: 3.0 }
+    }
+
     #[test]
     fn a_rest_key_stores_no_offsets() {
-        let m = blink(Side::Left, &[[0.0, 0.0], [1.0, 4.0]], 3.0);
+        let m = lids().white(Side::Left, &[[0.0, 0.0], [1.0, 4.0]]);
         assert_eq!(m.keys[0].offsets, vec![[0.0, 3.0], [0.0, -1.0]]);
         assert!(m.keys[1].offsets.is_empty());
+        assert_eq!(m.axes[1].param, EYE_L_SMILE);
+    }
+
+    #[test]
+    fn a_smiling_eye_closes_onto_an_arch_and_lifts_its_lower_lid_open() {
+        // Regression: the eyes had no smile; the smile only narrowed them.
+        let l = Lids { eye: Bounds::new(80.0, 40.0, 120.0, 60.0), crease: 54.4 };
+        let pos = [[80.0, 40.0], [100.0, 40.0], [120.0, 60.0], [100.0, 60.0], [100.0, 45.0]];
+        let white = l.white(Side::Right, &pos);
+        let shut = |k: usize, i: usize| pos[i][1] + white.keys[k].offsets[i][1];
+        // Shut and smiling: the middle higher than the ends (`^`), all on
+        // one line; shut plain, level on the crease.
+        assert!(shut(2, 1) < shut(2, 0) - 0.2 * 20.0 && (shut(2, 3) - shut(2, 1)).abs() < 1e-4);
+        assert!((shut(0, 0) - 54.4).abs() < 1e-4 && (shut(0, 1) - 54.4).abs() < 1e-4);
+        // Open and smiling: the lower lid's middle lifts, its upper half and
+        // the corners stay.
+        let open = &white.keys[3].offsets;
+        assert!(open[3][1] < -0.2 * 20.0 && open[2][1].abs() < 1e-4 && open[4][1] == 0.0 && open[1][1] == 0.0);
+        let lash = l.upper_lash(Side::Right, &[[100.0, 38.0], [80.0, 38.0]], Bounds::new(78.0, 36.0, 122.0, 40.0));
+        let mid = 38.0 + lash.keys[2].offsets[0][1];
+        let end = 38.0 + lash.keys[2].offsets[1][1];
+        assert!(mid < end, "the shut smiling lash arches: {mid} {end}");
+        assert!(lash.keys[3].offsets.is_empty(), "an open smile leaves the upper lash");
     }
 
     #[test]
@@ -223,7 +342,8 @@ mod tests {
         let lash = Bounds::new(90.0, 40.0, 110.0, 46.0);
         let (crease, eye_h) = (60.0, 20.0);
         let pos = [[110.0, 44.0], [160.0, 44.0]];
-        let shut = &lash_blink(Side::Left, &pos, crease, eye_h, lash).keys[0].offsets;
+        let l = Lids { eye: Bounds::new(90.0, crease - eye_h, 110.0, crease), crease };
+        let shut = &l.upper_lash(Side::Left, &pos, lash).keys[0].offsets;
         assert!((shut[0][1] - shut[1][1]).abs() < 1e-4, "the tail moves as the box's end: {shut:?}");
         let mouth = Bounds::new(95.0, 100.0, 105.0, 104.0);
         let pos = [[105.0, 102.0], [200.0, 102.0]];

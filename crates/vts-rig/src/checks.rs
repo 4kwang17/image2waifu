@@ -45,6 +45,19 @@ const CORNER_GROUPS: [&str; 11] = [
     param::MOUTH_FORM,
     param::BREATH,
 ];
+/// The faces a puppet makes while it turns: the eyes' opening and smile with
+/// the mouth's opening, form and width (a laugh, a vowel over a smile).
+const FACE_CORNERS: [&str; 9] = [
+    param::ANGLE_X,
+    param::ANGLE_Y,
+    param::EYE_L_OPEN,
+    param::EYE_R_OPEN,
+    crate::profile::EYE_L_SMILE,
+    crate::profile::EYE_R_SMILE,
+    param::MOUTH_OPEN,
+    param::MOUTH_FORM,
+    crate::profile::MOUTH_WIDTH,
+];
 /// What the hair's sways stack on, on hair cut by the frame above all.
 const SWAY_CORNERS: [&str; 7] = [
     param::ANGLE_X,
@@ -58,7 +71,9 @@ const SWAY_CORNERS: [&str; 7] = [
 
 /// The poses checked: rest; each parameter alone at its min and max; every
 /// min/max corner of the head angles, body angles, eyes, mouth (open and
-/// form) and breath; and the corners of the head and body angles and the
+/// form) and breath; every corner of the head's turn and nod with the eyes'
+/// opening and smile and the mouth's opening, form and width; and the
+/// corners of the head and body angles and the
 /// breath with every hair sway at its min, then its max.
 pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
     let infos = params.infos();
@@ -85,6 +100,11 @@ pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
         corners = expand(corners, &[i]);
     }
     out.extend(corners);
+    let mut faces = vec![Vec::new()];
+    for i in declared(&FACE_CORNERS) {
+        faces = expand(faces, &[i]);
+    }
+    out.extend(faces);
     // Every hair sway: the standard ones and the split locks' links.
     let sways: Vec<usize> = (0..infos.len()).filter(|&i| infos[i].id.starts_with("ParamHair")).collect();
     if !sways.is_empty() {

@@ -274,7 +274,7 @@ fn check(name: &str, expected: &[&str]) {
 
     // A puppet runs idle, expressions and lip-sync on it.
     let mut puppet = Puppet::new(model, 11).unwrap();
-    for (i, id) in ["smile", "sad", "angry", "surprised", "shy", "eyes_closed"].iter().cycle().take(6).enumerate() {
+    for (i, id) in ["smile", "laugh", "sad", "angry", "surprised", "shy", "eyes_closed"].iter().enumerate() {
         puppet.play_expression(id);
         for t in 0..120 {
             puppet.set_lip_sync(Some(((i * 120 + t) as f32 * 0.21).sin().abs()));

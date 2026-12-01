@@ -43,8 +43,9 @@ pub struct RenderArgs {
     /// PATH, `motion.gif` into the `--out` directory. `demo` plays the
     /// built-in script (turns, nods, tilts, blink, talk, body sway, idle).
     /// Script lines: `fps N`, `seed N`, `idle on|off`, `expression ID|stop`,
-    /// `talk SECONDS`, `hold SECONDS`, and `SECONDS ID=VALUE ...` (ease the
-    /// listed base values there over that long); `#` starts a comment.
+    /// `talk SECONDS`, `vowels SECONDS` (talking through a, i, u, e, o),
+    /// `hold SECONDS`, and `SECONDS ID=VALUE ...` (ease the listed base
+    /// values there over that long); `#` starts a comment.
     #[arg(long, value_name = "SCRIPT", conflicts_with = "sheet")]
     motion: Option<PathBuf>,
 }
@@ -176,8 +177,11 @@ hold 0.4
 0.12 ParamEyeLOpen=0 ParamEyeROpen=0
 0.06
 0.15 ParamEyeLOpen=1 ParamEyeROpen=1
-talk 2.0
+talk 1.2
+vowels 2.0
 expression smile
+1.0
+expression laugh
 1.0
 expression stop
 0.6
@@ -201,8 +205,10 @@ enum Step {
     Idle(bool),
     /// Play an expression; `None` stops them.
     Expression(Option<String>),
-    /// Lip-sync with a speech-like envelope for this many seconds.
-    Talk(f32),
+    /// Lip-sync with a speech-like envelope for this many seconds; with
+    /// vowels, each syllable takes the next vowel's mouth shape
+    /// (`vts_rig::profile::VOWELS`).
+    Talk(f32, bool),
     /// Ease these base values to their targets over this many seconds
     /// (none: hold).
     Ease(f32, Vec<(String, f32)>),
@@ -242,7 +248,8 @@ fn parse_script(text: &str) -> Result<Vec<Step>> {
                 "stop" => Step::Expression(None),
                 id => Step::Expression(Some(id.to_owned())),
             },
-            "talk" => Step::Talk(seconds(one()?, line)?),
+            "talk" => Step::Talk(seconds(one()?, line)?, false),
+            "vowels" => Step::Talk(seconds(one()?, line)?, true),
             "hold" => Step::Ease(seconds(one()?, line)?, Vec::new()),
             time => {
                 let values = rest
@@ -263,6 +270,13 @@ fn talk_envelope(t: f32) -> f32 {
     let loudness = 0.65 + 0.35 * (t * 1.7).sin();
     let phrase = if t.rem_euclid(1.6) > 1.35 { 0.0 } else { 1.0 };
     (syllable.powf(0.8) * loudness * phrase).clamp(0.0, 1.0)
+}
+
+/// The vowel of the syllable `t` seconds into talking (one per opening of
+/// `talk_envelope`), cycling a, i, u, e, o.
+fn vowel_at(t: f32) -> (char, f32, f32, f32) {
+    let syllable = (t * 6.2).floor().max(0.0) as usize;
+    vts_rig::profile::VOWELS[syllable % vts_rig::profile::VOWELS.len()]
 }
 
 /// `--motion`: plays the script through a puppet in fixed steps and writes
@@ -314,13 +328,29 @@ fn motion(args: &RenderArgs, model: Model, script: &Path) -> Result<()> {
                 }
             }
             Step::Expression(None) => puppet.stop_expression(),
-            Step::Talk(seconds) => {
+            Step::Talk(seconds, vowels) => {
                 let n = (seconds * fps as f32).round() as usize;
+                let width = puppet.base().index(vts_rig::profile::MOUTH_WIDTH);
+                let rest = width.map(|i| puppet.base().get(i));
                 for k in 0..n {
-                    puppet.set_lip_sync(Some(talk_envelope(k as f32 / fps as f32)));
+                    let t = k as f32 / fps as f32;
+                    let mut open = talk_envelope(t);
+                    if vowels {
+                        let (_, o, form, w) = vowel_at(t);
+                        open *= o;
+                        puppet.set_mouth_form(Some(form));
+                        if let Some(i) = width {
+                            puppet.base_mut().set(i, w);
+                        }
+                    }
+                    puppet.set_lip_sync(Some(open));
                     render(&mut puppet, fps, &mut frames)?;
                 }
                 puppet.set_lip_sync(None);
+                puppet.set_mouth_form(None);
+                if let (Some(i), Some(v)) = (width, rest) {
+                    puppet.base_mut().set(i, v);
+                }
             }
             Step::Ease(seconds, values) => {
                 let targets: Vec<(usize, f32, f32)> = values
@@ -517,7 +547,7 @@ mod tests {
     fn parses_motion_scripts() {
         let steps = parse_script(
             "fps 24 # comment\n\nhold 0.5\n0.7 ParamAngleX=-30 ParamAngleY=10\nidle on\n\
-             expression smile\nexpression stop\ntalk 2\nseed 9\n",
+             expression smile\nexpression stop\ntalk 2\nvowels 1.5\nseed 9\n",
         )
         .unwrap();
         assert_eq!(
@@ -529,7 +559,8 @@ mod tests {
                 Step::Idle(true),
                 Step::Expression(Some("smile".to_owned())),
                 Step::Expression(None),
-                Step::Talk(2.0),
+                Step::Talk(2.0, false),
+                Step::Talk(1.5, true),
                 Step::Seed(9),
             ]
         );
@@ -543,6 +574,8 @@ mod tests {
         for t in [0.0, 0.3, 1.0, 1.5, 7.7] {
             assert!((0.0..=1.0).contains(&talk_envelope(t)));
         }
+        let vowels: String = (0..6).map(|k| vowel_at(k as f32 / 6.2 + 0.01).0).collect();
+        assert_eq!(vowels, "aiueoa");
     }
 
     #[test]

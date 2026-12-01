@@ -147,7 +147,10 @@ fn rigs_a_full_set_into_a_valid_model_with_every_motion() {
     let back = Model::from_json(&model.to_json().unwrap()).unwrap();
     assert_eq!(back, model);
     let ids: Vec<&str> = model.parameters.iter().map(|p| p.id.as_str()).collect();
-    let expected: Vec<&str> = param::STANDARD.iter().map(|s| s.id).collect();
+    let mut expected: Vec<&str> = param::STANDARD.iter().map(|s| s.id).collect();
+    // And the rigger's own: the eye smiles and the mouth's width (no lock
+    // splits off bangs this short).
+    expected.extend([crate::profile::EYE_L_SMILE, crate::profile::EYE_R_SMILE, crate::profile::MOUTH_WIDTH]);
     assert_eq!(ids, expected, "a full set declares every standard parameter");
     let parts: Vec<&str> = model.parts.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(
@@ -173,7 +176,7 @@ fn rigs_a_full_set_into_a_valid_model_with_every_motion() {
             "hair_back_turn"
         ]
     );
-    assert_eq!(model.expressions.len(), 6);
+    assert_eq!(model.expressions.len(), 7);
     assert!(report.folds.is_empty(), "{:?}", report.folds);
     assert!(report.fold_poses > 500);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
@@ -395,9 +398,13 @@ fn the_mouth_opens_in_two_islands_over_its_interior() {
     assert_eq!(open.opacities()[inner], 1.0);
     let half = pose(&rig, &[(param::MOUTH_OPEN, 0.5)]);
     assert_eq!(half.opacities()[inner], 1.0, "a half-open mouth is not see-through");
-    // H = min(0.6 * 30, 0.12 * hh); a flat blob parts along its middle row,
-    // y 274, and the opening tapers to the corners as sqrt(1 - u²).
-    let h = (0.6f32 * 30.0).min(0.12 * report.measurements["hh"]);
+    // The mouth is 30 px wide, short of 0.3 hh: it widens by 0.1 plus 0.3
+    // of its shortfall, and H = 0.6 * 30 * (1 + widen), within 0.08..0.12
+    // hh; a flat blob parts along its middle row, y 274, and the opening
+    // tapers to the corners as sqrt(1 - u²).
+    let hh = report.measurements["hh"];
+    let widen = 0.1 + 0.3 * (1.0 - 30.0 / (0.3 * hh)).clamp(0.0, 1.0);
+    let h = (0.6f32 * 30.0 * (1.0 + widen)).max(0.08 * hh).min(0.12 * hh);
     let (lip, cx) = (274.0, 200.0);
     let taper = |x: f32| (1.0 - ((x - cx) / 15.0).powi(2)).max(0.0).sqrt();
     let (r, o) = (rest.part(mouth).positions, open.part(mouth).positions);
@@ -411,7 +418,7 @@ fn the_mouth_opens_in_two_islands_over_its_interior() {
             assert!((dy - 0.85 * h * taper(a[0])).abs() < 0.02, "lower island {a:?} -> {b:?}");
             down += 1;
         }
-        assert!((b[0] - a[0] - 0.1 * (a[0] - cx)).abs() < 0.02, "widening {a:?} -> {b:?}");
+        assert!((b[0] - a[0] - widen * (a[0] - cx)).abs() < 0.02, "widening {a:?} -> {b:?}");
     }
     assert!(up > 0 && down > 0);
     assert!(r.iter().any(|p| p[1] == lip), "a row on the parting line");
@@ -462,8 +469,8 @@ fn a_curved_mouth_parts_along_its_line_and_the_interior_fills_the_lens() {
 
 #[test]
 fn a_dot_mouth_opens_its_interior_no_wider_than_its_lips() {
-    // A 3 px mouth opens H = 0.6 * 3 = 1.8 px; the interior's sprite needs
-    // 2 px, but its opening must still be the lips' own.
+    // A 3 px mouth opens at least 0.08 hh (it would open 0.6 * 3 = 1.8 px
+    // by its width); the interior's opening must still be the lips' own.
     let mut set = full_set();
     set.insert(Role::Mouth, layer(|i| rect(i, 199, 272, 202, 276, [150, 50, 60, 255]))).unwrap();
     let Rigged { model, .. } = rigged(&set);
@@ -476,6 +483,33 @@ fn a_dot_mouth_opens_its_interior_no_wider_than_its_lips() {
         let d = lips.iter().map(|q| (q[0] - p[0]).hypot(q[1] - p[1])).fold(f32::INFINITY, f32::min);
         assert!(d < 0.01, "lens point {p:?} is {d} px from the lips");
     }
+}
+
+#[test]
+fn a_small_mouth_still_reads_open_and_takes_vowel_widths() {
+    // Regression: the sample's 17 px ring opened 10 px. A mouth well short
+    // of 0.3 hh opens at least 0.08 hh and widens more; ParamMouthWidth
+    // narrows it for "u" and widens it for "i", interior and lips together.
+    let mut set = full_set();
+    set.insert(Role::Mouth, layer(|i| rect(i, 194, 270, 206, 278, [150, 50, 60, 255]))).unwrap();
+    let Rigged { model, report } = rigged(&set);
+    let hh = report.measurements["hh"];
+    let rig = Rig::new(model).unwrap();
+    let span = |f: &Frame, id: &str, k: usize| {
+        let p = part_points(&rig, f, id);
+        let lo = p.iter().map(|q| q[k]).fold(f32::INFINITY, f32::min);
+        let hi = p.iter().map(|q| q[k]).fold(f32::NEG_INFINITY, f32::max);
+        hi - lo
+    };
+    let open = pose(&rig, &[(param::MOUTH_OPEN, 1.0)]);
+    assert!(span(&open, "mouth_inner", 1) > 0.079 * hh, "opens {} px", span(&open, "mouth_inner", 1));
+    let rest_w = span(&pose(&rig, &[]), "mouth", 0);
+    assert!(span(&open, "mouth", 0) > 1.2 * rest_w, "a small mouth widens as it opens");
+    let w = crate::profile::MOUTH_WIDTH;
+    let narrow = pose(&rig, &[(param::MOUTH_OPEN, 0.4), (w, -1.0)]);
+    let wide = pose(&rig, &[(param::MOUTH_OPEN, 0.4), (w, 1.0)]);
+    assert!(span(&narrow, "mouth", 0) < span(&wide, "mouth", 0) * 0.65);
+    assert!((span(&narrow, "mouth", 0) - span(&narrow, "mouth_inner", 0)).abs() < 1.0);
 }
 
 #[test]
@@ -999,7 +1033,7 @@ fn missing_and_empty_optional_layers_are_dropped_with_a_reason() {
     // Without brows or a blush, the expressions whose look rests on them go
     // (an "angry" with no brows to lower would be a plain frown).
     let ids: Vec<&str> = model.expressions.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(ids, ["smile", "surprised", "eyes_closed"]);
+    assert_eq!(ids, ["smile", "laugh", "surprised", "eyes_closed"]);
     for id in ["sad", "angry", "shy"] {
         assert!(report.dropped.iter().any(|d| d.starts_with(&format!("expression {id}: its look rests on"))));
     }

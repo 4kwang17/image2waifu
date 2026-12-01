@@ -175,6 +175,13 @@ pub const LASH_UNDER: f32 = 0.04;
 pub const LASH_THIN: f32 = 0.5;
 /// ... and its middle sags this share of its height.
 pub const LASH_SAG: f32 = 0.3;
+/// Own: a smiling eye (`EyeSmile` 1) shut closes onto an arch whose ends lie
+/// `SMILE_DROP` of the eye's height under the crease and whose middle rises
+/// `SMILE_ARCH` above them (`^`); open, its lower lid's middle lifts
+/// `SMILE_LIFT` of the eye's height.
+pub const SMILE_DROP: f32 = 0.1;
+pub const SMILE_ARCH: f32 = 0.35;
+pub const SMILE_LIFT: f32 = 0.3;
 /// The iris travels this many iris widths sideways, `GAZE_Y` up and down.
 pub const GAZE_X: f32 = 0.2;
 pub const GAZE_Y: f32 = 0.1;
@@ -193,8 +200,19 @@ pub const MOUTH_UPPER_SHARE: f32 = 0.15;
 /// ellipse), so the corners stay closed and the lips part in a lens.
 pub const MOUTH_OPEN_TAPER: f32 = 0.5;
 /// Own: the open mouth widens by this share of each point's distance from
-/// its centre (Iki widens 1.2x, i.e. 0.2).
+/// its centre (Iki widens 1.2x, i.e. 0.2), ...
 pub const MOUTH_WIDEN: f32 = 0.1;
+/// ... and a small mouth by up to `MOUTH_SMALL_WIDEN` more, in proportion
+/// to how far it falls short of `MOUTH_REF_W` hh wide; its opening is at
+/// least `MOUTH_OPEN_MIN` hh tall, so a small mouth still reads when it
+/// talks (the sample's 17 px ring opened 10 px).
+pub const MOUTH_SMALL_WIDEN: f32 = 0.3;
+pub const MOUTH_REF_W: f32 = 0.3;
+pub const MOUTH_OPEN_MIN: f32 = 0.08;
+/// Own: `ParamMouthWidth` +1 widens the mouth by this share of each point's
+/// distance from its centre, −1 narrows it by `MOUTH_NARROW` (vowels).
+pub const MOUTH_WIDE: f32 = 0.25;
+pub const MOUTH_NARROW: f32 = 0.35;
 /// The interior's colour: the darkest mouth colour mixed this much with
 /// `MOUTH_INNER_TINT`.
 pub const MOUTH_INNER_TINT: [u8; 3] = [0x7a, 0x2a, 0x35];
@@ -488,11 +506,32 @@ pub const SPRINGS: [Spring; 7] = [
 /// `(id, name, min, max, default)`.
 pub type Custom = (&'static str, &'static str, f32, f32, f32);
 
-pub const CUSTOM_PARAMS: [Custom; 4] = [
+/// Live2D's eye-smile ids (not in `vts_model::param`'s list): 0 plain, 1
+/// smiling (3.6).
+pub const EYE_L_SMILE: &str = "ParamEyeLSmile";
+pub const EYE_R_SMILE: &str = "ParamEyeRSmile";
+/// Own: the mouth's width for vowels, −1 pursed .. 1 wide.
+pub const MOUTH_WIDTH: &str = "ParamMouthWidth";
+
+pub const CUSTOM_PARAMS: [Custom; 7] = [
+    (EYE_L_SMILE, "Left eye smile", 0.0, 1.0, 0.0),
+    (EYE_R_SMILE, "Right eye smile", 0.0, 1.0, 0.0),
+    (MOUTH_WIDTH, "Mouth width", -1.0, 1.0, 0.0),
     (HAIR_SIDE_L, "Left lock sway", -1.0, 1.0, 0.0),
     (HAIR_SIDE_L2, "Left lock tip sway", -1.0, 1.0, 0.0),
     (HAIR_SIDE_R, "Right lock sway", -1.0, 1.0, 0.0),
     (HAIR_SIDE_R2, "Right lock tip sway", -1.0, 1.0, 0.0),
+];
+
+/// Own: the vowels as mouth poses a lip-sync host drives
+/// (`docs/design/rig.md` 3.6): `(vowel, MouthOpenY, MouthForm,
+/// MouthWidth)`, the opening scaled by the voice's loudness.
+pub const VOWELS: [(char, f32, f32, f32); 5] = [
+    ('a', 1.0, 0.0, 0.1),
+    ('i', 0.3, 0.5, 0.7),
+    ('u', 0.35, -0.1, -0.8),
+    ('e', 0.55, 0.3, 0.4),
+    ('o', 0.75, -0.1, -0.5),
 ];
 
 // --- 3.8 expressions --------------------------------------------------------
@@ -514,19 +553,37 @@ pub type ExpressionSpec = (&'static str, &'static str, &'static [(&'static str, 
 const BROWS: &[&str] = &[param::BROW_L_Y, param::BROW_R_Y, param::BROW_L_ANGLE, param::BROW_R_ANGLE];
 
 /// Own: a starting set an LLM can pick from; tune by eye.
-pub const EXPRESSIONS: [ExpressionSpec; 6] = [
+pub const EXPRESSIONS: [ExpressionSpec; 7] = [
     (
         "smile",
-        "a warm smile with softened eyes",
+        "a warm smile, the eyes curving with it",
         &[
             (param::MOUTH_FORM, 1.0, Mix::Overwrite),
-            (param::EYE_L_OPEN, 0.85, Mix::Multiply),
-            (param::EYE_R_OPEN, 0.85, Mix::Multiply),
+            (EYE_L_SMILE, 1.0, Mix::Overwrite),
+            (EYE_R_SMILE, 1.0, Mix::Overwrite),
+            (param::EYE_L_OPEN, 0.8, Mix::Multiply),
+            (param::EYE_R_OPEN, 0.8, Mix::Multiply),
             (param::CHEEK, 0.4, Mix::Add),
             (param::BROW_L_Y, 0.2, Mix::Add),
             (param::BROW_R_Y, 0.2, Mix::Add),
         ],
         &[],
+    ),
+    (
+        "laugh",
+        "laughing: eyes shut in happy arcs, mouth open",
+        &[
+            (param::MOUTH_FORM, 1.0, Mix::Overwrite),
+            (param::MOUTH_OPEN, 0.6, Mix::Overwrite),
+            (EYE_L_SMILE, 1.0, Mix::Overwrite),
+            (EYE_R_SMILE, 1.0, Mix::Overwrite),
+            (param::EYE_L_OPEN, 0.0, Mix::Overwrite),
+            (param::EYE_R_OPEN, 0.0, Mix::Overwrite),
+            (param::CHEEK, 0.6, Mix::Add),
+            (param::BROW_L_Y, 0.3, Mix::Add),
+            (param::BROW_R_Y, 0.3, Mix::Add),
+        ],
+        &[EYE_L_SMILE, EYE_R_SMILE],
     ),
     (
         "sad",

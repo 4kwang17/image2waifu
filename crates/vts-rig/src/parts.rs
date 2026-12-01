@@ -16,9 +16,10 @@ use crate::pin::{Own, Pin};
 use crate::profile::{
     BODY_CELLS, CROP_ALPHA, Cells, FACE_CELLS, FEATURE_CELLS, FRAME_SIDE_BAND, HAIR_BACK_CELLS, HAIR_BACK_HANG,
     HAIR_FRONT_CELLS, HAIR_SIDE_CELLS, HAIR_SIDE_HANG, HAIR_SIDE_L, HAIR_SIDE_L2, HAIR_SIDE_R, HAIR_SIDE_R2,
-    MOUTH_INNER_MIX, MOUTH_INNER_ROWS, MOUTH_INNER_TINT, MOUTH_OPEN_HEIGHT, MOUTH_OPEN_MAX, MOUTH_TONGUE,
-    MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX, MOUTH_TONGUE_RADII, MOUTH_TOP_BAND, MOUTH_TOP_SHADE, MOUTH_UPPER_SHARE,
-    OPAQUE_ALPHA, ROLL_DEG, SIDE_HANG_BAND, SWAY_BANGS, SWAY_LOCK, SWAY_LOCK_TIP,
+    MOUTH_INNER_MIX, MOUTH_INNER_ROWS, MOUTH_INNER_TINT, MOUTH_OPEN_HEIGHT, MOUTH_OPEN_MAX, MOUTH_OPEN_MIN,
+    MOUTH_REF_W, MOUTH_SMALL_WIDEN, MOUTH_TONGUE, MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX, MOUTH_TONGUE_RADII,
+    MOUTH_TOP_BAND, MOUTH_TOP_SHADE, MOUTH_UPPER_SHARE, MOUTH_WIDEN, OPAQUE_ALPHA, ROLL_DEG, SIDE_HANG_BAND,
+    SWAY_BANGS, SWAY_LOCK, SWAY_LOCK_TIP,
 };
 use crate::raster::{self, Coverage, luma};
 use crate::turn::{Family, Turn};
@@ -219,12 +220,16 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
         at_one
     };
     match role {
-        Role::Eye(s) | Role::LashLower(s) => {
-            part.morphs.push(motions::blink(s, pos, m.crease(s)));
+        Role::Eye(s) => {
+            part.morphs.push(lids(m, s).white(s, pos));
+            part.closes = Closes::WithEye(s);
+        }
+        Role::LashLower(s) => {
+            part.morphs.push(lids(m, s).lower_lash(s, pos));
             part.closes = Closes::WithEye(s);
         }
         Role::Lash(s) => {
-            part.morphs.push(motions::lash_blink(s, pos, m.crease(s), m.eye[si(s)].h(), layer.lbox));
+            part.morphs.push(lids(m, s).upper_lash(s, pos, layer.lbox));
         }
         Role::Iris(s) => {
             part.morphs.extend(motions::gaze(pos, m.iris_w[si(s)]));
@@ -237,8 +242,9 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
             }
         }
         Role::Mouth => {
-            part.morphs.push(motions::mouth_open(pos, upper, m.mouth, open_height(m)));
+            part.morphs.push(motions::mouth_open(pos, upper, m.mouth, opening(m)));
             part.morphs.push(motions::mouth_form(pos, m.mouth));
+            part.morphs.push(motions::mouth_width(pos, m.mouth));
         }
         Role::Blush(_) => part.morphs.push(motions::blush()),
         Role::HairFront if cut => {
@@ -294,9 +300,19 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
     }
 }
 
-/// `H`: the open mouth's height.
-fn open_height(m: &Measure) -> f32 {
-    (MOUTH_OPEN_HEIGHT * m.mouth.w()).min(MOUTH_OPEN_MAX * m.hh)
+/// An eye's lids: its white's landmark box and its crease.
+fn lids(m: &Measure, side: Side) -> motions::Lids {
+    motions::Lids { eye: m.eye[si(side)], crease: m.crease(side) }
+}
+
+/// How the mouth opens (3.6): a small mouth widens more and opens at least
+/// `MOUTH_OPEN_MIN` hh, so it still reads; any opening at most
+/// `MOUTH_OPEN_MAX` hh, so a wide smile does not drop its jaw.
+fn opening(m: &Measure) -> motions::Opening {
+    let short = (1.0 - m.mouth.w() / (MOUTH_REF_W * m.hh)).clamp(0.0, 1.0);
+    let widen = MOUTH_WIDEN + MOUTH_SMALL_WIDEN * short;
+    let h = (MOUTH_OPEN_HEIGHT * m.mouth.w() * (1.0 + widen)).max(MOUTH_OPEN_MIN * m.hh).min(MOUTH_OPEN_MAX * m.hh);
+    motions::Opening { h, widen }
 }
 
 /// Whether every opaque pixel of `layer` lies on an opaque pixel of `under`;
@@ -320,8 +336,8 @@ fn covered_by(layer: &Layer<'_>, under: &Layer<'_>) -> bool {
 /// follows the lens however it opens.
 fn mouth_inner(mouth: &Layer<'_>, m: &Measure, parting: &[[f32; 2]]) -> PartBuild {
     // It opens exactly as the lips do; only its sprite needs 2 px at least.
-    let open_h = open_height(m);
-    let h = open_h.max(2.0);
+    let open = opening(m);
+    let h = open.h.max(2.0);
     let (x0, x1) = (parting[0][0], parting[parting.len() - 1][0]);
     let band = Bounds::new(
         x0,
@@ -348,7 +364,11 @@ fn mouth_inner(mouth: &Layer<'_>, m: &Measure, parting: &[[f32; 2]]) -> PartBuil
             indices.extend([bl, br, tl, tl, br, tr]);
         }
     }
-    let morphs = vec![motions::mouth_inner_open(&pos, &v, m.mouth, open_h), motions::mouth_form(&pos, m.mouth)];
+    let morphs = vec![
+        motions::mouth_inner_open(&pos, &v, m.mouth, open),
+        motions::mouth_form(&pos, m.mouth),
+        motions::mouth_width(&pos, m.mouth),
+    ];
     PartBuild {
         id: "mouth_inner".to_owned(),
         warp: WarpId::MouthTurn,

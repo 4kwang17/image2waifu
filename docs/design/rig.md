@@ -482,7 +482,10 @@ back to the frame's value.
   `set_mouth_form(Some(f))` optionally overwrites `ParamMouthForm` too (vowel
   width). Lip-sync is applied
   after expressions, so a smiling expression keeps its form while the mouth
-  talks.
+  talks. Vowels (visemes) are mouth poses of the rigger's (3.6): per
+  syllable, `set_lip_sync(Some(loudness · open))`,
+  `set_mouth_form(Some(form))` and `set_param("ParamMouthWidth", width)`
+  from the vowel table there.
 - **Expressions**: `play_expression(id)` / `stop_expression()`; descriptions
   let an LLM choose.
 - **Gaze**: `idle_mut().set_gaze_target(..)` for mouse or camera follow.
@@ -643,9 +646,11 @@ with brows; cheek with blush; body angles with a body; `HairFront` with
 `hair_front`, `HairSide` with a side lock, `HairBack` with `hair_back`, and
 `AmbientSway` with any hair. The rigger also declares parameters of its own
 (not Live2D standard ids; `profile::CUSTOM_PARAMS`) where a part's morph
-uses one: `ParamHairSideL`, `ParamHairSideL2`, `ParamHairSideR`,
+uses one: `ParamEyeLSmile` and `ParamEyeRSmile` (Live2D's ids for the eye
+smile, `0..1`) with eyes, `ParamMouthWidth` (`−1..1`, for vowels) with a
+mouth, and `ParamHairSideL`, `ParamHairSideL2`, `ParamHairSideR`,
 `ParamHairSideR2` for locks split from the bangs (3.6), each `−1..1`,
-default 0. Hosts drive them only through physics.
+default 0, which physics drives.
 
 Deformers, parents first:
 
@@ -861,16 +866,31 @@ the iris flat at the bottom in half-closed and smiling eyes at `EyeOpen`
 0.85); `EyeOpen` is that side's `ParamEyeLOpen` or `ParamEyeROpen`,
 likewise for the brow parameters.
 
-- **eye white**: `EyeOpen` stops `[0, 1]`; key 0: `dy = crease − y` (the white
-  folds flat onto the crease); key 1: none.
-- **lower lash**: the same, onto its eye's crease.
-- **upper lash**: key 0: `dy = y' − y` with
-  `y' = crease + 0.04·eye_h − 0.5·(lash.y1 − y) + 0.3·lash_h·(1 − u²)`,
-  `u = (x − lash.cx)/(lash_w/2)` clamped to `±1` (the vertices span the
-  crop, the box is the landmark box, and a faint tail past it swung up by
-  `u²`): the bottom edge lands just under the crease,
-  the thickness halves and the middle sags so the closed lid does not read as
-  a smile.
+- **lids** *(revised after the first visual review: the eyes had no smile,
+  the smile expression only narrowed them)*: the eye white and both lashes
+  carry one 2D morph on `EyeOpen × EyeSmile` (`ParamEyeLSmile` /
+  `ParamEyeRSmile`, Live2D's ids, declared by the rigger, `0..1`), stops
+  `[0, 1]` each, key `i + 2j` (`i` over the opening). With `u` across the
+  white's box (clamped to `±1`), the smile's **arch**
+  `A(x) = crease + 0.1·eye_h − 0.35·eye_h·(1 − u²)` (highest in the
+  middle) and the open smile's **lift** `0.3·eye_h·(1 − u²)`:
+  - **eye white**: shut (key 0) `dy = crease − y`, folding flat onto the
+    crease: the upper lid falls 0.72 of the eye, the lower lid rises the
+    other 0.28 (the blink's "lower lid rising a little" was there; the
+    smile's lower lid is what was missing); shut and smiling (key 2)
+    `dy = A(x) − y`, the `^` of a laugh; open and smiling (key 3) the lower
+    half lifts, `dy = −lift·clamp((y − eye.cy)/(eye.y1 − eye.cy), 0, 1)`,
+    so the clipped iris loses its bottom, the smiling eye.
+  - **lower lash**: shut onto the crease, shut and smiling onto `A(x)`, open
+    and smiling up by the lift.
+  - **upper lash**: shut, `dy = y' − y` with
+    `y' = crease + 0.04·eye_h − 0.5·(lash.y1 − y) + 0.3·lash_h·(1 − u'²)`,
+    `u' = (x − lash.cx)/(lash_w/2)` clamped to `±1` (the vertices span the
+    crop, the box is the landmark box, and a faint tail past it swung up by
+    `u'²`): the bottom edge lands just under the crease, the thickness
+    halves and the middle sags so the closed lid does not read as a smile;
+    shut and smiling, `y' = A(x) + 0.04·eye_h − 0.5·(lash.y1 − y)`, on the
+    arch without the sag; open and smiling, unmoved.
 - **iris**: `clip: [eye_s]`. `ParamEyeBallX` stops `[-1, 1]`:
   `dx = v·0.2·iris_w`. `ParamEyeBallY` stops `[-1, 1]`: `dy = −v·0.1·iris_w`.
   No blink morph: the folding white cuts it away.
@@ -882,11 +902,16 @@ likewise for the brow parameters.
   pixel with alpha ≥ 128, add `clip: [face]` so a turned brow never shows
   over the hair beside the face.
 - **mouth** (a closed drawing opens in two parts along its drawn line;
-  `H = min(0.6·mouth_w, 0.12·hh)` is the open height). `H`, the widening
-  `dx = 0.1·(x − mouth_c.x)` and the taper below are this design's own
-  values, not Iki's (Iki opens a single drawing to `0.8·width` and widens it
-  1.2×, i.e. `dx = 0.2·(x − c)`); tuned by eye: the cap by `hh` keeps a wide
-  smile (silver's 66 px mouth) from dropping its jaw. At `MouthOpenY` 1 a
+  `H = clamp(0.6·mouth_w·(1 + k), 0.08·hh, 0.12·hh)` is the open height
+  and every point widens by `dx = k·(x − mouth_c.x)`, with
+  `k = 0.1 + 0.3·clamp(1 − mouth_w/(0.3·hh), 0, 1)`). `H`, the widening
+  and the taper below are this design's own values, not Iki's (Iki opens a
+  single drawing to `0.8·width` and widens it 1.2×, i.e.
+  `dx = 0.2·(x − c)`); tuned by eye: the cap by `hh` keeps a wide smile
+  (silver's 66 px mouth) from dropping its jaw, and the floor and the extra
+  widening let a small mouth read when it talks *(revised after the first
+  visual review: the sample's 17 px ring opened 10 px; now 15.6 px, and
+  23 px wide)*. At `MouthOpenY` 1 a
   point at `x` on the upper lip moves `(dx, −0.15·H·τ(x))`, on the lower lip
   `(dx, 0.85·H·τ(x))`, with the taper `τ(x) = (1 − u²)^0.5` (`u` as in
   `lip`, 0 outside the box): the corners stay shut and the lips part in a
@@ -922,6 +947,19 @@ likewise for the brow parameters.
     `dy = −v·0.3·mouth_h·(u² − 0.3)`, `u = (x − mouth_c.x)/(mouth_w/2)`
     clamped to `±1` as for the lash (a smile lifts the corners). Every offset depends on `x` alone, so the
     interior and the islands stay together.
+  - Both: `ParamMouthWidth` (the rigger's own, `−1..1`), stops
+    `[-1, 0, 1]`: `dx = v·(v > 0 ? 0.25 : 0.35)·(x − mouth_c.x)`, a wide
+    or pursed mouth for vowels, `x` alone again.
+  - **Vowels** (own, tuned by eye; a lip-sync host plays them per syllable,
+    2.9; `profile::VOWELS`), the opening scaled by the voice's loudness:
+
+    | vowel | `MouthOpenY` | `MouthForm` | `MouthWidth` |
+    |---|---|---|---|
+    | a | 1.0 | 0 | 0.1 |
+    | i | 0.3 | 0.5 | 0.7 |
+    | u | 0.35 | −0.1 | −0.8 |
+    | e | 0.55 | 0.3 | 0.4 |
+    | o | 0.75 | −0.1 | −0.5 |
   - Later layer sets with `mouth_open` or lip roles replace this path.
 - **blush**: base opacity 1; `ParamCheek` stops `[0, 1]`: key opacities
   `0.4`, `1`.
@@ -1070,14 +1108,15 @@ A default set with descriptions an LLM can pick from (a starting point; tune
 by eye). Parameters the model does not declare are dropped, and an expression
 left empty is dropped, as is one whose look rests on parameters the model
 declares none of (Iki's `needs`): `sad` and `angry` on the brows, `shy` on
-the cheek, since an LLM choosing by description would otherwise get a plain
+the cheek, `laugh` on the eye smiles, since an LLM choosing by description would otherwise get a plain
 frown for "angry" or a small smile for "blushing". (See-through layer sets
 have no blush layer, so their models offer no `shy`.) `L/R` means both
 sides.
 
 | id | parameters (value, blend) |
 |---|---|
-| `smile` | MouthForm (1, overwrite), EyeL/ROpen (0.85, multiply), Cheek (0.4, add), BrowL/RY (0.2, add) |
+| `smile` | MouthForm (1, overwrite), EyeL/RSmile (1, overwrite), EyeL/ROpen (0.8, multiply), Cheek (0.4, add), BrowL/RY (0.2, add) |
+| `laugh` | MouthForm (1, overwrite), MouthOpenY (0.6, overwrite), EyeL/RSmile (1, overwrite), EyeL/ROpen (0, overwrite), Cheek (0.6, add), BrowL/RY (0.3, add); needs the eye smiles |
 | `sad` | MouthForm (−0.7, overwrite), BrowL/RAngle (−0.6, overwrite), BrowL/RY (−0.2, add), EyeL/ROpen (0.85, multiply) |
 | `angry` | BrowL/RAngle (0.8, overwrite), BrowL/RY (−0.4, add), MouthForm (−0.5, overwrite) |
 | `surprised` | BrowL/RY (1, overwrite), MouthOpenY (0.4, overwrite) |
@@ -1093,10 +1132,13 @@ sides.
   evaluate, as Iki's `foldPoses` does, the rest pose, every parameter alone
   at its min and its max, every corner of the parameter box (head angles ×
   body angles × eyes × mouth open × mouth form × breath: a smile while
-  lip-syncing, the breath on a bowing body) and the corners of the head and
-  body angles and the breath with every hair sway at its min, then its max
-  (what the sway stacks on, on hair cut by the frame above all; 2345 poses
-  for the sample, 569 before the form, the breath and the body joined), and
+  lip-syncing, the breath on a bowing body), every corner of the head's turn
+  and nod with the eyes' opening and smile and the mouth's opening, form and
+  width (a laugh, a vowel over a smile), and the corners of the head and
+  body angles and the breath with every hair sway (`ParamHair*`, the split
+  locks' links included) at its min, then its max (what the sway stacks on,
+  on hair cut by the frame above all; 2871 poses for either real set, 2345
+  before the eye smile and the mouth's width joined), and
   report triangles whose signed area flips or falls below 10 % of rest (a
   NaN ratio, which finite frames cannot give, would count as the worst),
   one line per part (how many triangles, the worst one, its ratio and
@@ -1534,7 +1576,7 @@ Keyframed motions (nod, shake, wave), occlusion parts, draw-order keyforms,
 per-part tint and blend modes, pendulum chains of more than two links (two
 are springs chained in model order, 3.7), arm roles and
 poses (with rigid-frame rotations under warps, 2.4), `mouth_open` / lip-set
-roles, eyewear, vowel mouth shapes, a binary container format.
+roles, eyewear, a binary container format.
 
 Frame cuts beyond hair and the body (3.5, 3.7): a hold for parts cut by the
 canvas top (tall hair, an ahoge or a hat; looking down moves the plate
