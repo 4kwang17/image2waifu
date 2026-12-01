@@ -1,0 +1,15 @@
+[package]
+name = "vts-render"
+description = "Renderer for vtuber-studio models (wgpu, native and wasm)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = "2.0.21"
+vts-engine.workspace = true
+vts-model.workspace = true
+
+[lints]
+workspace = true

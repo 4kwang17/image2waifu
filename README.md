@@ -54,10 +54,16 @@ whose ideas we study and port, not runtime dependencies:
 | Crate | Role |
 |---|---|
 | `vts-layers` | layer sets (role-named RGBA layers on one canvas); mapping decomposition output onto roles; bust crop |
+| `vts-model` | the model format: one JSON file with parts, morphs, deformers, physics and expressions; load, save, validation |
+| `vts-engine` | CPU evaluation of a model: parameters, deformers, physics, idle motion, expressions, lip-sync input; native and wasm |
+| `vts-rig` | auto-rigger from a layer set (in progress) |
+| `vts-render` | wgpu renderer for native and the browser (in progress) |
+| `vts-studio` | viewer and desktop companion (in progress) |
 | `vts` (`crates/vts-cli`) | command-line tool |
 
-More crates (model format, auto-rigger, engine, renderer, app, inference) are
-added as each stage is built.
+The rig pipeline's design (format, engine, auto-rigger, renderer, viewer) is
+in [docs/design/rig.md](./docs/design/rig.md). Inference crates are added when
+that stage is built.
 
 ## Requirements
 

@@ -12,6 +12,8 @@ license = "Apache-2.0"
 vts-layers = { path = "crates/vts-layers" }
 vts-model = { path = "crates/vts-model" }
 vts-engine = { path = "crates/vts-engine" }
+vts-rig = { path = "crates/vts-rig" }
+vts-render = { path = "crates/vts-render" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

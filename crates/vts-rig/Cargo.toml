@@ -1,0 +1,18 @@
+[package]
+name = "vts-rig"
+description = "Auto-rigger: turns a vtuber-studio layer set into a rigged model."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = "2.0.21"
+vts-layers.workspace = true
+vts-model.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25.9", default-features = false, features = ["png"] }
+
+[lints]
+workspace = true
