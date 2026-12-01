@@ -367,9 +367,12 @@ mod tests {
         model
     }
 
-    /// Saves `model` to a fresh file named `name` and returns its path.
+    /// Saves `model` to a file named `name` in a directory of its own (tests
+    /// run in parallel and remove their directories) and returns its path.
     fn saved(model: &Model, name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("vts-studio-test-{}-{name}", std::process::id()));
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("vts-studio-test-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         model.save(&path).unwrap();
