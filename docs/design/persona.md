@@ -22,9 +22,9 @@ streamed reply into expression events and sentence chunks for the voice.
 
 AIRI (MIT, <https://github.com/moeru-ai/airi>) is the reference for the
 chat side: how a character prompt is put together, the streaming marker
-parser and the TTS chunker. Files with ported logic name their AIRI source
-in a header comment; AIRI's license is in
-`third_party/licenses/airi-LICENSE.txt`. Qwen3-TTS
+parser and the TTS chunker. Files with ported logic carry AIRI's copyright
+line and name their AIRI source in a header comment; AIRI's license is in
+`third_party/licenses/airi-LICENSE.txt`, and `NOTICE` lists the files. Qwen3-TTS
 (<https://github.com/QwenLM/Qwen3-TTS>) decides how the voice is described
 (1.4).
 
@@ -347,7 +347,9 @@ the character speaks (Korean or Japanese), after AIRI's layout:
    an AI VTuber may be admitted in character), short spoken sentences (at
    most `max_sentences`, 3), no emoji, markdown or bracketed actions, only
    this language even when spoken to in another; a note when the card's
-   descriptive text is in the other language; the viewer's name if known;
+   descriptive text is in the other language; the viewer's name if known
+   (a live viewer picks it, so it is taken as a name only: one line, no
+   quotes, brackets or markup, at most 32 characters);
 5. expressions: the marker protocol (4.3) with the hint for each expression
    the avatar has (the card's, or a stock one when empty), the resting
    expression, the pause marker, and a two-sentence example in the
@@ -356,6 +358,11 @@ the character speaks (Korean or Japanese), after AIRI's layout:
 `PromptOptions::expressions` limits the list to what the rigged model has
 (`Emotion::from_expression_id` over `Model::expressions`): a See-through
 model has no `shy` (rig.md 3.8), so the prompt does not offer it.
+
+Every piece of card text is written on one line (validation keeps it so,
+and the prompt flattens what a hand edit let through), so no card field can
+start a `#` section of its own. Instructions written inline in the card's
+descriptive text are guarded only by the user's review of the card (6).
 
 ### 4.2 History
 
@@ -369,7 +376,11 @@ vocabularies), four per message. `ChatSession` puts it together: the
 system prompt plus the window within `context_budget` (6000), the reply
 limit (300 tokens) and the temperature (0.8). The reply is stored raw,
 markers included, so the model keeps using them; `<think>` blocks are
-dropped. `undo_user_turn` takes back a turn whose request failed.
+dropped. `undo_user_turn` takes back a turn whose request failed, and
+`assistant_turn` takes it back itself when the reply has nothing left to
+keep (empty, or only thoughts): two viewer turns in a row would make the
+chat templates of Gemma and Mistral refuse the next request. For the same
+reason the request joins any turns of one role in a row.
 
 ### 4.3 Reply protocol
 
@@ -388,7 +399,9 @@ from the table in rig.md 3.8, the contract `vts_rig::profile::EXPRESSIONS`
 follows, so the crate's tests do not build the rigger). Markers are read
 loosely: any case, full-width brackets `［］`, spaces or hyphens for
 underscores, synonyms (`happy`, `blush`, `surprise`, ...), `pause: 2`,
-`wait 500ms`, `delay 1` (AIRI's `DELAY`).
+`wait 500ms`, `delay 1` (AIRI's `DELAY`). A pause is in seconds (`2`,
+`2s`, `2 sec`) or `ms`; another unit (`pause 2min`) makes it an unknown
+marker rather than a wrong wait.
 
 ### 4.4 Reply parser
 
@@ -401,31 +414,50 @@ AIRI's marker parser and TTS chunker:
 **Markup.** `[` starts a marker that ends at `]` within 40 characters on
 the same line; until it closes the text is held back (AIRI holds back a
 possible `<|` the same way); longer, broken by a line or another `[`, it is
-text. `<think>...</think>` is dropped, held back across deltas.
+text, and one cut off at the end of the reply (`[smil`, the token limit) is
+dropped whole. `<think>...</think>` is dropped, held back across deltas. A
+model control token leaked into the text (`<|im_end|>`,
+`<｜end▁of▁sentence｜>`, `<end_of_turn>`, `</s>`) is dropped, held back
+while unfinished; `a < b` stays text.
 `*narration*` (an asterisk followed by text and a closing asterisk on the
-same line within 80 characters) is dropped, `**bold**` keeps its words,
-and a lone `*` is dropped. A short parenthesised aside (at most 16
+same line within 80 characters) is dropped, `**bold**` and
+`***bold italic***` keep their words, and a lone `*` is dropped. A short parenthesised aside (at most 16
 characters inside, one line: `(웃음)`, `（笑）`, `(^^)`) is dropped too
 (`ChunkOptions::strip_asides`, on by default): a 2B model wrote `（笑）` in
 most Japanese replies despite the prompt, and a voice would read it out.
-Emoji are dropped. A marker first flushes the
-speech held so far, so the expression changes where it was written.
+Emoji are dropped (`‼` and `⁉` first become `!!` and `!?`). A marker
+first flushes the speech held so far (its sentences, then the rest), so
+the expression changes where it was written.
 
 **Chunks.** Speech is cut after a sentence end: `. ! ? 。 ！ ？ … ‥ ～ ~ ．`
 and line breaks, with a run of them (`?!`, `...`, `……`) and closing quotes
 or brackets right after kept with the sentence. Not a sentence end: `.`
-between digits (`3.5`) or before a letter (`vtuber.studio`); `~` or `～`
-before anything but a space (`1~2`, `ね～え`); a sentence end inside open
-quotes or brackets (`「`, `『`, `“`, `"`, `(` ...), or one whose closing quote
-runs straight on (`"정말?"라고`, `「行こう。」って`). An end at the very end of
+between digits (`3.5`, `３．１４`) or before a letter (`vtuber.studio`);
+`~` or `～` before anything but a space (`1~2`, `ね～え`); a sentence end
+inside open quotes or brackets (`「`, `『`, `“`, `"`, `(` ...), or one whose
+closing quote runs straight on (`"정말?"라고`, `「行こう。」って`). A quote
+that stays open longer than half of `max_chars`, or is still open at the
+end of the reply or at a marker, was never one (`:(`, a stray `"` or `「`):
+its opener is read as text and the sentence ends after it count, so one
+stray character cannot make the whole reply one chunk. `"` opens a quote
+only before a word and not right after one (`끝이야." 그럼` closes
+nothing), and `(` after `:` `;` `=` is a face. An end at the very end of
 the text so far waits for the next delta (it may become `...` or `3.5`). A
 sentence with fewer than `min_chars` (3) letters or digits joins the next
 (`응.`), since every TTS request has a fixed cost; one that grows past
 `max_chars` (120) without an end is cut at the last soft punctuation (`,`
-`、` `：` ...) or space past a third of the limit, else at the limit. A
-chunk loses marker brackets, markdown characters, leading commas and
-closing brackets, and line breaks; one with nothing to say (`……」`) is
-dropped.
+`、` `：` ...; not a `,` or `:` between digits, `1,000`, `12:30`) or space
+past a third of the limit, else at the limit. The cut is made in text
+order, as soon as the scanned text passes the limit and before any sentence
+end further on, so a long sentence is cut the same whether it arrives whole
+(`parse_reply`, a server that answers JSON to a stream) or a character at a
+time; spaces that start a chunk are dropped whatever the split, so lengths
+count from the same place. A chunk loses marker brackets, markdown
+characters, leading commas and closing brackets, and line breaks; one with
+nothing to say (`……」`) is dropped. Split invariance is tested for every
+split point and character by character, on hand-written replies and on
+1500 random ones built from the characters the parser cares about (a
+30,000-reply run with three settings found no difference).
 
 `display_text()` is the reply for the chat window (no markers, thoughts or
 emoji, one space where a marker was); `raw_text()` is what goes into the

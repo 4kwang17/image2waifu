@@ -315,10 +315,10 @@ fn chat(client: &Client<UreqTransport>, card: &Card, lang: Option<&str>) -> Resu
             }
         }
         show(parser.finish());
-        if failed && parser.raw_text().is_empty() {
-            session.undo_user_turn();
-        } else {
-            session.assistant_turn(parser.raw_text());
+        // Nothing to keep (an empty or thoughts-only reply, or a failure
+        // before any text): the viewer turn is taken back too.
+        if !session.assistant_turn(parser.raw_text()) && !failed {
+            eprintln!("(no reply; say it again)");
         }
     }
 }

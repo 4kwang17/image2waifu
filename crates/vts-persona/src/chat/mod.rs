@@ -89,24 +89,40 @@ impl ChatSession {
         self.request()
     }
 
-    /// The request for a reply to the conversation as it stands.
+    /// The request for a reply to the conversation as it stands. Turns of
+    /// the same role in a row (a history edited by the host) are joined, as
+    /// the chat templates of Gemma and Mistral refuse them.
     pub fn request(&self) -> ChatRequest {
         let budget = self.options.context_budget.saturating_sub(estimate_tokens(&self.system));
         let mut messages = vec![Message::system(self.system.clone())];
         for turn in self.history.window(budget) {
-            messages.push(Message { role: turn.role, parts: vec![crate::llm::Part::Text(turn.text.clone())] });
+            match messages.last_mut() {
+                Some(last) if last.role == turn.role => {
+                    if let Some(crate::llm::Part::Text(text)) = last.parts.last_mut() {
+                        text.push('\n');
+                        text.push_str(&turn.text);
+                    }
+                }
+                _ => messages.push(Message { role: turn.role, parts: vec![crate::llm::Part::Text(turn.text.clone())] }),
+            }
         }
         ChatRequest::new(messages).temperature(self.options.temperature).max_tokens(self.options.max_reply_tokens)
     }
 
     /// Records the character's reply as received (markers included, so the
-    /// model keeps using them; thoughts dropped).
-    pub fn assistant_turn(&mut self, raw: &str) {
+    /// model keeps using them; thoughts dropped). A reply with nothing left
+    /// (empty, or only thoughts) is not kept, and neither is the viewer
+    /// turn it answered: the next request would otherwise hold two viewer
+    /// turns in a row. Returns whether the reply was kept.
+    pub fn assistant_turn(&mut self, raw: &str) -> bool {
         let text = strip_think(raw);
         let text = text.trim();
-        if !text.is_empty() {
-            self.history.push(Role::Assistant, text);
+        if text.is_empty() {
+            self.undo_user_turn();
+            return false;
         }
+        self.history.push(Role::Assistant, text);
+        true
     }
 
     /// Takes back the last viewer turn, e.g. when its request failed.
@@ -142,6 +158,23 @@ mod tests {
         assert_eq!(&texts[1..], ["안녕!", "[smile] 어서 와!", "뭐 해?"]);
         s.undo_user_turn();
         assert_eq!(s.history().len(), 2);
+    }
+
+    #[test]
+    fn an_empty_reply_takes_its_turn_back() {
+        let card = sample();
+        let mut s = ChatSession::new(&card, ChatOptions::default());
+        s.user_turn("안녕!");
+        assert!(!s.assistant_turn("<think>뭐라고 하지</think>  "));
+        assert!(s.history().is_empty());
+        let r = s.user_turn("왜 말이 없어?");
+        let roles: Vec<Role> = r.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, [Role::System, Role::User]);
+        // A history the host filled in with two viewer turns in a row.
+        s.history_mut().push(Role::User, "하나 더");
+        let r = s.request();
+        assert_eq!(r.messages.len(), 2);
+        assert_eq!(r.messages[1].text(), "왜 말이 없어?\n하나 더");
     }
 
     #[test]
