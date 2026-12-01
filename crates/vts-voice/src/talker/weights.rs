@@ -29,6 +29,7 @@ pub struct SafeTensors {
     path: PathBuf,
     file: Mutex<File>,
     data_start: u64,
+    file_len: u64,
     entries: HashMap<String, Entry>,
 }
 
@@ -39,8 +40,9 @@ impl SafeTensors {
         let mut len = [0u8; 8];
         file.read_exact(&mut len).map_err(|e| Error::io(path, e))?;
         let len = u64::from_le_bytes(len);
-        if len > 100 << 20 {
-            return Err(Error::Format(format!("{}: safetensors header of {len} bytes", path.display())));
+        let file_len = file.metadata().map_err(|e| Error::io(path, e))?.len();
+        if len > 100 << 20 || 8 + len > file_len {
+            return Err(Error::Format(format!("{}: a safetensors header of {len} bytes does not fit", path.display())));
         }
         let mut header = vec![0u8; len as usize];
         file.read_exact(&mut header).map_err(|e| Error::io(path, e))?;
@@ -53,7 +55,7 @@ impl SafeTensors {
                 .map_err(|e| Error::Format(format!("{}: tensor {name}: {e}", path.display())))?;
             entries.insert(name, entry);
         }
-        Ok(Self { path: path.to_owned(), file: Mutex::new(file), data_start: 8 + len, entries })
+        Ok(Self { path: path.to_owned(), file: Mutex::new(file), data_start: 8 + len, file_len, entries })
     }
 
     /// Whether the file holds a tensor of this name.
@@ -83,17 +85,17 @@ impl SafeTensors {
     /// Reads a tensor, converted to `dtype`, onto `device`.
     pub fn get(&self, name: &str, dtype: DType, device: &Device) -> Result<Tensor, Error> {
         let entry = self.entry(name)?;
+        let stored = stored_dtype(name, &entry.dtype)?;
         let [start, end] = entry.data_offsets;
-        let mut bytes = vec![0u8; (end - start) as usize];
+        // Checked before anything is allocated or read: a corrupt header
+        // is an error, not a panic or an allocation the size of its claim.
+        let len = crate::codec::tensor_bytes((start, end), &entry.shape, stored, self.data_start, self.file_len)
+            .map_err(|m| Error::Format(format!("{}: {name}: {m}", self.path.display())))?;
+        let mut bytes = vec![0u8; len];
         {
             let mut file = self.file.lock().map_err(|_| Error::Format("safetensors reader poisoned".into()))?;
             file.seek(SeekFrom::Start(self.data_start + start)).map_err(|e| Error::io(&self.path, e))?;
             file.read_exact(&mut bytes).map_err(|e| Error::io(&self.path, e))?;
-        }
-        let stored = stored_dtype(name, &entry.dtype)?;
-        let count: usize = entry.shape.iter().product();
-        if bytes.len() != count * stored.size_in_bytes() {
-            return Err(Error::Format(format!("{name}: {} bytes for shape {:?}", bytes.len(), entry.shape)));
         }
         if stored == DType::BF16 && dtype == DType::F32 {
             // The common case, done straight from the bytes so the bf16 copy
@@ -204,5 +206,43 @@ impl<'a> Weights<'a> {
         let w = self.matrix(&format!("{name}.weight"), (out_dim, in_dim))?;
         let b = if bias { Some(self.get(&format!("{name}.bias"), out_dim)?) } else { None };
         Ok(super::linear::Linear::new(w, b))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_offsets_and_shapes_are_errors() {
+        let dir = std::env::temp_dir().join(format!("vts-voice-talker-weights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.safetensors");
+        let write = |entry: &str| {
+            let header = format!("{{\"a\": {entry}}}");
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.extend_from_slice(&[0; 8]);
+            std::fs::write(&path, bytes).unwrap();
+        };
+        write(r#"{"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}"#);
+        let ok = SafeTensors::open(&path).unwrap().get("a", DType::F32, &Device::Cpu).unwrap();
+        assert_eq!(ok.to_vec1::<f32>().unwrap(), [0.0, 0.0]);
+        for (entry, want) in [
+            (r#"{"dtype": "F32", "shape": [2], "data_offsets": [8, 0]}"#, "bad offsets"),
+            (r#"{"dtype": "F32", "shape": [1], "data_offsets": [0, 18446744073709551615]}"#, "past the end"),
+            (r#"{"dtype": "BF16", "shape": [4611686018427387904, 8], "data_offsets": [0, 8]}"#, "too large"),
+            (r#"{"dtype": "F32", "shape": [3], "data_offsets": [0, 8]}"#, "do not hold"),
+        ] {
+            write(entry);
+            let file = SafeTensors::open(&path).unwrap();
+            let error = file.get("a", DType::F32, &Device::Cpu).unwrap_err().to_string();
+            assert!(error.contains(want), "{entry}: {error}");
+        }
+        let mut bytes = 1000u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"{}");
+        std::fs::write(&path, bytes).unwrap();
+        assert!(SafeTensors::open(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

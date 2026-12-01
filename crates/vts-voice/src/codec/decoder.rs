@@ -4,6 +4,7 @@
 // Qwen3TTSTokenizerV2Model.decode) and
 // qwen_tts/inference/qwen3_tts_tokenizer.py (Qwen3TTSTokenizer.decode).
 // Copyright 2026 The Qwen team, Alibaba Group and the HuggingFace Inc. team.
+// Copyright 2026 The Alibaba Qwen team.
 
 //! Codes to waveform.
 //!
@@ -49,6 +50,13 @@ impl Restart {
     pub const REFERENCE: Self = Self { chunk_frames: 300, left_context_frames: 25 };
 }
 
+/// Frames per forward pass when the caller does not choose
+/// ([`DecodeOptions::default`], [`CodecDecoder::decode_step`]): 0.32 s.
+/// The late decoder blocks hold a few tensors of `7 × channels × samples`
+/// per pass, so a pass's memory grows with its length (a 6.6 s reference
+/// clip in one pass took 0.7 GB more on the CPU and 0.9 GB more on the GPU).
+pub const STEP_FRAMES: usize = 4;
+
 /// Options for [`CodecDecoder::decode_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeOptions {
@@ -64,7 +72,7 @@ impl Default for DecodeOptions {
     /// The reference's chunking, run 4 frames (0.32 s) per pass: on CPU the
     /// working set then stays in cache, which beats larger passes.
     fn default() -> Self {
-        Self { step_frames: 4, restart: Some(Restart::REFERENCE) }
+        Self { step_frames: STEP_FRAMES, restart: Some(Restart::REFERENCE) }
     }
 }
 
@@ -95,6 +103,8 @@ pub struct DecoderState {
     blocks: Vec<DecoderBlockCache>,
     out_conv: Cache,
     frames: usize,
+    /// The most frames one forward pass has run on (memory grows with it).
+    widest_pass: usize,
 }
 
 impl DecoderState {
@@ -207,15 +217,36 @@ impl CodecDecoder {
         DecoderState::default()
     }
 
-    /// Runs the network on `codes` (`[batch, quantizers, frames]`, integer)
-    /// after whatever `state` has seen, giving `[batch, 1, frames * 1920]`
-    /// samples in `[-1, 1]`. With a fresh state this is the reference's
+    /// Runs the network on `codes` (`[batch, quantizers, frames]`, integer,
+    /// each below [`codebook_size`](Self::codebook_size)) after whatever
+    /// `state` has seen, giving `[batch, 1, frames * 1920]` samples in
+    /// `[-1, 1]`, in one pass. With a fresh state this is the reference's
     /// `Qwen3TTSTokenizerV2Decoder.forward`.
     pub fn forward(&self, codes: &Tensor, state: &mut DecoderState) -> Result<Tensor> {
-        let (_, q, t) = codes.dims3()?;
+        let (_, q, _) = codes.dims3()?;
         if q != self.num_quantizers() {
             return Err(Error::Codes(format!("expected {} codebooks, got {q}", self.num_quantizers())));
         }
+        if codes.dtype().is_float() {
+            return Err(Error::Codes(format!("codes must be integers, not {:?}", codes.dtype())));
+        }
+        if codes.elem_count() > 0 {
+            // A code outside the codebook would index past its table (on a
+            // GPU without any check).
+            let wide = codes.to_dtype(DType::I64)?;
+            let (lo, hi) = (wide.min_all()?.to_scalar::<i64>()?, wide.max_all()?.to_scalar::<i64>()?);
+            if lo < 0 || hi >= self.codebook_size() as i64 {
+                let bad = if lo < 0 { lo } else { hi };
+                return Err(Error::Codes(format!("code {bad} is outside the codebook of {}", self.codebook_size())));
+            }
+        }
+        self.run(codes, state)
+    }
+
+    /// [`forward`](Self::forward) on codes already checked.
+    fn run(&self, codes: &Tensor, state: &mut DecoderState) -> Result<Tensor> {
+        let t = codes.dim(2)?;
+        state.widest_pass = state.widest_pass.max(t);
         let h = self.quantizer.decode(codes)?;
         let h = self.pre_conv.forward(&h, &mut state.pre_conv)?;
         let h = self.transformer.forward(&h.transpose(1, 2)?.contiguous()?, &mut state.kv)?;
@@ -236,15 +267,43 @@ impl CodecDecoder {
         Ok(h.clamp(-1f32, 1f32)?)
     }
 
-    /// Decodes the next frames of a sequence: `codes.frames() * 1920` samples.
+    /// Decodes the next frames of a sequence: `codes.frames() * 1920`
+    /// samples. However many frames come at once, they go through the
+    /// network [`STEP_FRAMES`] at a time, so memory does not grow with them
+    /// (the samples are the same either way).
     pub fn decode_step(&self, state: &mut DecoderState, codes: &Codes) -> Result<Vec<f32>> {
-        if codes.frames() == 0 {
-            return Ok(Vec::new());
-        }
+        let mut out = Vec::with_capacity(codes.frames() * self.samples_per_frame());
+        self.decode_pieces(state, codes, STEP_FRAMES, |wav| out.extend_from_slice(wav))?;
+        Ok(out)
+    }
+
+    /// Runs `codes` through `state` without keeping their audio: how a
+    /// stream continues after frames that are only context (a reference
+    /// clip). In passes of [`STEP_FRAMES`], like [`decode_step`](Self::decode_step).
+    pub fn prime(&self, state: &mut DecoderState, codes: &Codes) -> Result<()> {
+        self.decode_pieces(state, codes, STEP_FRAMES, |_| {})
+    }
+
+    /// Decodes `codes` after `state`, `step` frames per forward pass,
+    /// handing each pass's samples to `sink`.
+    fn decode_pieces(
+        &self,
+        state: &mut DecoderState,
+        codes: &Codes,
+        step: usize,
+        mut sink: impl FnMut(&[f32]),
+    ) -> Result<()> {
         self.check(codes)?;
-        let x = codes.to_tensor(&self.device)?;
-        let y = self.forward(&x, state)?;
-        Ok(y.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?)
+        let step = step.max(1);
+        let mut at = 0;
+        while at < codes.frames() {
+            let end = (at + step).min(codes.frames());
+            let x = codes.slice(at, end).to_tensor(&self.device)?;
+            let y = self.run(&x, state)?;
+            sink(&y.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?);
+            at = end;
+        }
+        Ok(())
     }
 
     /// Decodes a whole sequence exactly as the reference
@@ -262,15 +321,12 @@ impl CodecDecoder {
         let mut out = Vec::with_capacity(n * spf);
         let run = |out: &mut Vec<f32>, from: usize, to: usize, skip: usize| -> Result<()> {
             let mut state = self.new_state();
-            let mut at = from;
-            while at < to {
-                let end = (at + step).min(to);
-                let wav = self.decode_step(&mut state, &codes.slice(at, end))?;
-                let drop = skip.saturating_sub((at - from) * spf).min(wav.len());
+            let mut skip = skip;
+            self.decode_pieces(&mut state, &codes.slice(from, to), step, |wav| {
+                let drop = skip.min(wav.len());
                 out.extend_from_slice(&wav[drop..]);
-                at = end;
-            }
-            Ok(())
+                skip -= drop;
+            })
         };
         match opts.restart {
             None => run(&mut out, 0, n, 0)?,
@@ -337,44 +393,49 @@ impl Stream<'_> {
 /// Finds a cached Qwen3-TTS 12 Hz `speech_tokenizer` directory.
 ///
 /// Looks at `$VTS_SPEECH_TOKENIZER` first, then the Hugging Face hub cache
-/// (`$HF_HUB_CACHE`, `$HF_HOME/hub`, `~/.cache/huggingface/hub`) for any
-/// `Qwen/Qwen3-TTS-12Hz-*` snapshot. Every 12 Hz model ships the same
+/// as [`crate::talker::hub::cache_dir`] resolves it (`$HF_HUB_CACHE`,
+/// `$HF_HOME/hub`, `$XDG_CACHE_HOME/huggingface/hub`,
+/// `~/.cache/huggingface/hub`) for any `Qwen/Qwen3-TTS-12Hz-*` snapshot,
+/// the one `refs/main` names first. Every 12 Hz model ships the same
 /// tokenizer.
 pub fn find_speech_tokenizer() -> Option<PathBuf> {
-    let ok = |d: &Path| d.join("config.json").is_file() && d.join("model.safetensors").is_file();
-    if let Some(d) = std::env::var_os("VTS_SPEECH_TOKENIZER").map(PathBuf::from) {
-        return ok(&d).then_some(d);
+    if let Some(d) = std::env::var_os("VTS_SPEECH_TOKENIZER").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        return speech_tokenizer_in(&d).then_some(d);
     }
-    let mut hubs = Vec::new();
-    if let Some(d) = std::env::var_os("HF_HUB_CACHE") {
-        hubs.push(PathBuf::from(d));
-    }
-    if let Some(d) = std::env::var_os("HF_HOME") {
-        hubs.push(PathBuf::from(d).join("hub"));
-    }
-    if let Some(d) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        hubs.push(PathBuf::from(d).join(".cache/huggingface/hub"));
-    }
-    for hub in hubs {
-        let Ok(models) = std::fs::read_dir(&hub) else { continue };
-        let mut models: Vec<PathBuf> = models
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("models--Qwen--Qwen3-TTS-12Hz-"))
-            })
-            .collect();
-        models.sort();
-        for model in models {
-            let Ok(snaps) = std::fs::read_dir(model.join("snapshots")) else { continue };
-            let mut snaps: Vec<PathBuf> = snaps.flatten().map(|e| e.path().join("speech_tokenizer")).collect();
-            snaps.sort();
-            if let Some(d) = snaps.into_iter().find(|d| ok(d)) {
-                return Some(d);
-            }
+    find_speech_tokenizer_in(&crate::talker::hub::cache_dir()?)
+}
+
+/// [`find_speech_tokenizer`] in a given hub cache.
+pub fn find_speech_tokenizer_in(hub: &Path) -> Option<PathBuf> {
+    let models = std::fs::read_dir(hub).ok()?;
+    let mut repos: Vec<String> = models
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter_map(|n| n.strip_prefix("models--").map(|r| r.replacen("--", "/", 1)))
+        .filter(|r| r.starts_with("Qwen/Qwen3-TTS-12Hz-"))
+        .collect();
+    repos.sort();
+    for repo in repos {
+        // The snapshot refs/main names (else the newest), then any other.
+        if let Ok(snapshot) = crate::talker::hub::find_snapshot_in(hub, &repo)
+            && speech_tokenizer_in(&snapshot.join("speech_tokenizer"))
+        {
+            return Some(snapshot.join("speech_tokenizer"));
+        }
+        let snapshots = hub.join(format!("models--{}", repo.replacen('/', "--", 1))).join("snapshots");
+        let Ok(snaps) = std::fs::read_dir(snapshots) else { continue };
+        let mut snaps: Vec<PathBuf> = snaps.flatten().map(|e| e.path().join("speech_tokenizer")).collect();
+        snaps.sort();
+        if let Some(d) = snaps.into_iter().find(|d| speech_tokenizer_in(d)) {
+            return Some(d);
         }
     }
     None
+}
+
+/// Whether `dir` holds a speech tokenizer (its config and weights).
+pub fn speech_tokenizer_in(dir: &Path) -> bool {
+    dir.join("config.json").is_file() && dir.join("model.safetensors").is_file()
 }
 
 #[cfg(test)]
@@ -495,5 +556,34 @@ mod tests {
         assert!(dec.decode(&Codes::new(3, vec![0, 1, 8]).unwrap()).is_err());
         assert!(dec.decode(&Codes::new(2, vec![0, 1]).unwrap()).is_err());
         assert!(dec.decode(&Codes::empty(3)).unwrap().is_empty());
+        // The raw tensor entry point checks too: negative, too large, or
+        // not integers at all.
+        let raw = |v: &[i64]| Tensor::from_slice(v, (1, 3, 1), &Device::Cpu).unwrap();
+        assert!(dec.forward(&raw(&[0, 1, 2]), &mut dec.new_state()).is_ok());
+        let error = dec.forward(&raw(&[0, -1, 2]), &mut dec.new_state()).unwrap_err().to_string();
+        assert!(error.contains("code -1"), "{error}");
+        assert!(dec.forward(&raw(&[0, 1, 8]), &mut dec.new_state()).is_err());
+        let float = Tensor::from_slice(&[0f32, 1.0, 2.0], (1, 3, 1), &Device::Cpu).unwrap();
+        assert!(dec.forward(&float, &mut dec.new_state()).is_err());
+    }
+
+    #[test]
+    fn long_steps_and_priming_run_in_short_passes() {
+        let dec = tiny();
+        let c = codes(23);
+        let whole = dec.decode_with(&c, &DecodeOptions { step_frames: 100, restart: None }).unwrap();
+        // However many frames one call gets, the network sees at most
+        // STEP_FRAMES at a time, and the samples are those of one pass.
+        let mut state = dec.new_state();
+        let stepped = dec.decode_step(&mut state, &c).unwrap();
+        assert!(max_diff(&whole, &stepped) < 1e-5);
+        assert_eq!(state.widest_pass, STEP_FRAMES);
+        assert_eq!(state.frames(), 23);
+        // Priming with context frames leaves the state a decode would.
+        let mut primed = dec.new_state();
+        dec.prime(&mut primed, &c.slice(0, 17)).unwrap();
+        assert_eq!((primed.frames(), primed.widest_pass), (17, STEP_FRAMES));
+        let rest = dec.decode_step(&mut primed, &c.slice(17, 23)).unwrap();
+        assert!(max_diff(&whole[17 * 12..], &rest) < 1e-5);
     }
 }

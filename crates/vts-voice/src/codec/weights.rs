@@ -30,6 +30,7 @@ struct Entry {
 pub struct SafeTensorsFile {
     path: PathBuf,
     data_start: u64,
+    file_len: u64,
     entries: HashMap<String, Entry>,
 }
 
@@ -41,8 +42,9 @@ impl SafeTensorsFile {
         let mut n = [0u8; 8];
         f.read_exact(&mut n).map_err(|e| Error::io(&path, e))?;
         let n = u64::from_le_bytes(n);
-        if n > MAX_HEADER {
-            return Err(Error::Weights(format!("{}: header of {n} bytes is too large", path.display())));
+        let file_len = f.metadata().map_err(|e| Error::io(&path, e))?.len();
+        if n > MAX_HEADER || 8 + n > file_len {
+            return Err(Error::Weights(format!("{}: a header of {n} bytes does not fit", path.display())));
         }
         let mut header = vec![0u8; n as usize];
         f.read_exact(&mut header).map_err(|e| Error::io(&path, e))?;
@@ -57,7 +59,7 @@ impl SafeTensorsFile {
                 .map_err(|e| Error::Weights(format!("{}: bad entry {name}: {e}", path.display())))?;
             entries.insert(name, entry);
         }
-        Ok(Self { path, data_start: 8 + n, entries })
+        Ok(Self { path, data_start: 8 + n, file_len, entries })
     }
 
     /// Names of every tensor in the file.
@@ -81,20 +83,41 @@ impl SafeTensorsFile {
         for (name, e) in wanted {
             let src = parse_dtype(&e.dtype)
                 .ok_or_else(|| Error::Weights(format!("{name}: unsupported dtype {}", e.dtype)))?;
-            let (start, end) = e.data_offsets;
-            let len = end.checked_sub(start).ok_or_else(|| Error::Weights(format!("{name}: bad offsets")))?;
-            let count: usize = e.shape.iter().product();
-            if len != (count * src.size_in_bytes()) as u64 {
-                return Err(Error::Weights(format!("{name}: {len} bytes do not hold {:?} {:?}", e.shape, src)));
-            }
-            buf.resize(len as usize, 0);
-            f.seek(SeekFrom::Start(self.data_start + start)).map_err(|err| Error::io(&self.path, err))?;
+            let len = tensor_bytes(e.data_offsets, &e.shape, src, self.data_start, self.file_len)
+                .map_err(|m| Error::Weights(format!("{name}: {m}")))?;
+            buf.resize(len, 0);
+            f.seek(SeekFrom::Start(self.data_start + e.data_offsets.0)).map_err(|err| Error::io(&self.path, err))?;
             f.read_exact(&mut buf).map_err(|err| Error::io(&self.path, err))?;
             let t = Tensor::from_raw_buffer(&buf, src, &e.shape, &Device::Cpu)?.to_dtype(dtype)?.to_device(device)?;
             out.insert(name[prefix.len()..].to_string(), t);
         }
         Ok(out)
     }
+}
+
+/// The byte length of a tensor stored at `offsets` (relative to
+/// `data_start`) with `shape` and `dtype`, checked before anything is
+/// allocated: the offsets must be in order, inside the file, and hold
+/// exactly the shape's bytes. The error says what is wrong.
+pub(crate) fn tensor_bytes(
+    (start, end): (u64, u64),
+    shape: &[usize],
+    dtype: DType,
+    data_start: u64,
+    file_len: u64,
+) -> std::result::Result<usize, String> {
+    let len = end.checked_sub(start).ok_or("bad offsets")?;
+    if data_start.checked_add(end).is_none_or(|e| e > file_len) {
+        return Err(format!("bytes {start}..{end} run past the end of the file"));
+    }
+    let want = shape
+        .iter()
+        .try_fold(dtype.size_in_bytes(), |n, &d| n.checked_mul(d))
+        .ok_or_else(|| format!("shape {shape:?} is too large"))?;
+    if u64::try_from(want).ok() != Some(len) {
+        return Err(format!("{len} bytes do not hold {shape:?} {dtype:?}"));
+    }
+    usize::try_from(len).map_err(|_| "too large for this machine".into())
 }
 
 fn parse_dtype(s: &str) -> Option<DType> {
@@ -133,6 +156,40 @@ mod tests {
         assert_eq!(got["a"].to_vec2::<f32>().unwrap(), vec![vec![1., 2., 3.], vec![4., 5., 6.]]);
         assert_eq!(got["b"].to_vec1::<f32>().unwrap(), vec![7., 8.]);
         assert!(f.load_prefix("nope.", DType::F32, &Device::Cpu).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file with one tensor `a` described by `entry` (JSON) and `data`.
+    pub(crate) fn crafted(path: &Path, entry: &str, data: &[u8]) {
+        let header = format!("{{\"a\": {entry}}}");
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(data);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn corrupt_offsets_and_shapes_are_errors() {
+        let dir = std::env::temp_dir().join(format!("vts-voice-weights-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.safetensors");
+        for (entry, want) in [
+            (r#"{"dtype": "F32", "shape": [2], "data_offsets": [8, 0]}"#, "bad offsets"),
+            (r#"{"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}"#, "past the end"),
+            (r#"{"dtype": "F32", "shape": [1], "data_offsets": [0, 18446744073709551615]}"#, "past the end"),
+            (r#"{"dtype": "F32", "shape": [4611686018427387904, 8], "data_offsets": [0, 8]}"#, "too large"),
+            (r#"{"dtype": "F32", "shape": [3], "data_offsets": [0, 8]}"#, "do not hold"),
+        ] {
+            crafted(&path, entry, &[0; 8]);
+            let f = SafeTensorsFile::open(&path).unwrap();
+            let error = f.load_prefix("a", DType::F32, &Device::Cpu).unwrap_err().to_string();
+            assert!(error.contains(want), "{entry}: {error}");
+        }
+        // A header longer than the file.
+        let mut bytes = 1000u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"{}");
+        std::fs::write(&path, bytes).unwrap();
+        assert!(SafeTensorsFile::open(&path).unwrap_err().to_string().contains("does not fit"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

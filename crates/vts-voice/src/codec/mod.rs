@@ -37,10 +37,14 @@ use std::path::{Path, PathBuf};
 
 pub use codes::Codes;
 pub use config::{CodecConfig, DecoderConfig, EncoderConfig, MODEL_TYPE_12HZ};
-pub use decoder::{CodecDecoder, DecodeOptions, DecoderState, Restart, Stream, find_speech_tokenizer};
+pub use decoder::{
+    CodecDecoder, DecodeOptions, DecoderState, Restart, STEP_FRAMES, Stream, find_speech_tokenizer,
+    find_speech_tokenizer_in, speech_tokenizer_in,
+};
 pub use encoder::CodecEncoder;
 pub use wav::{SampleFormat, Wav};
 pub use weights::SafeTensorsFile;
+pub(crate) use weights::tensor_bytes;
 
 /// Errors from loading or running the codec.
 #[derive(Debug, thiserror::Error)]

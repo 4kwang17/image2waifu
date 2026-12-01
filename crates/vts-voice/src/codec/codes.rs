@@ -64,9 +64,13 @@ impl Codes {
     }
 
     /// From an integer tensor of shape `(frames, quantizers)`. Negative codes
-    /// (the reference pads batches with -1) are rejected.
+    /// (the reference pads batches with -1) are rejected, and so are
+    /// floating-point tensors (which would be cut to integers silently).
     pub fn from_tensor(t: &Tensor) -> Result<Self> {
         let (frames, q) = t.dims2()?;
+        if t.dtype().is_float() {
+            return Err(Error::Codes(format!("codes must be integers, not {:?}", t.dtype())));
+        }
         let v = t.to_dtype(DType::I64)?.flatten_all()?.to_vec1::<i64>()?;
         let data = v
             .into_iter()
@@ -122,5 +126,7 @@ mod tests {
         assert_eq!(c.as_slice(), [0, 5, 2047, 3]);
         let t = Tensor::new(&[[0i64, 5], [-1, -1]], &Device::Cpu).unwrap();
         assert!(Codes::from_tensor(&t).is_err());
+        let t = Tensor::new(&[[0.7f32, 5.2], [3.9, 1.0]], &Device::Cpu).unwrap();
+        assert!(Codes::from_tensor(&t).unwrap_err().to_string().contains("integers"));
     }
 }

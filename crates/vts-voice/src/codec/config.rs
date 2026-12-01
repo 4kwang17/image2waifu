@@ -174,6 +174,10 @@ impl EncoderConfig {
         if ratio < 1.0 || ratio.fract() != 0.0 || self.upsampling_ratios.contains(&0) || self.compress == 0 {
             return bad(format!("frame rate {} does not divide {}", self.frame_rate, self.encodec_frame_rate()));
         }
+        if ratio < 2.0 {
+            // Mimi has no downsampling layer then; this port always has one.
+            return bad(format!("frame rate {} needs no downsampling, which is not supported", self.frame_rate));
+        }
         if self.num_semantic_quantizers == 0 || self.num_semantic_quantizers >= self.num_quantizers {
             return bad("needs semantic and acoustic codebooks".into());
         }
@@ -293,8 +297,15 @@ impl DecoderConfig {
         if self.upsample_rates.iter().chain(&self.upsampling_ratios).any(|&r| r == 0) {
             return bad("upsampling factors must be positive".into());
         }
-        if self.decoder_dim >> self.upsample_rates.len() == 0 {
-            return bad(format!("decoder_dim {} is too small for the blocks", self.decoder_dim));
+        // Each block halves the channels: there must be one left at the end
+        // (and a shift by the block count must exist at all).
+        let halved = u32::try_from(self.upsample_rates.len()).ok().and_then(|n| self.decoder_dim.checked_shr(n));
+        if halved.is_none_or(|c| c == 0) {
+            return bad(format!(
+                "decoder_dim {} is too small for {} blocks",
+                self.decoder_dim,
+                self.upsample_rates.len()
+            ));
         }
         Ok(())
     }
@@ -372,5 +383,11 @@ mod tests {
         assert!(CodecConfig::from_json(&rate).is_err());
         let act = RELEASED.replace("\"hidden_size\": 512", "\"hidden_size\": 512, \"hidden_act\": \"gelu\"");
         assert!(CodecConfig::from_json(&act).is_err());
+        // More blocks than decoder_dim has bits: an error, not a shift overflow.
+        let mut c = CodecConfig::from_json(RELEASED).unwrap().decoder_config;
+        c.upsample_rates = vec![1; 70];
+        assert!(c.validate().unwrap_err().to_string().contains("70 blocks"));
+        c.upsample_rates = vec![1; 11];
+        assert!(c.validate().is_err(), "1536 >> 11 is 0");
     }
 }

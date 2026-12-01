@@ -253,7 +253,11 @@ encoder always runs in f32 (it is small and runs once per clip), so a
 voice's embedding does not depend on the talker's precision.
 The safetensors are read tensor by tensor with plain file reads
 (`talker::weights`), so loading peaks at the final size (memory-mapping
-would need `unsafe`, which the workspace forbids).
+would need `unsafe`, which the workspace forbids). Before a tensor's bytes
+are allocated or read, its offsets must be in order and inside the file
+and hold exactly its shape's bytes (checked arithmetic, shared with the
+codec's reader, `codec::tensor_bytes`): a damaged file is an error, never a
+panic or an allocation the size of its claim.
 
 Per frame the code predictor's 15 sequential steps cost about twice the
 talker's one (0.6B: 60 ms against 25 ms on the laptop under load), both near
@@ -358,7 +362,12 @@ must first have decoded the reference clip's frames; `Speaker` keeps that
 primed state for the last voice it used, so only the first utterance in a
 voice pays for it. With the 0.6B model under load, the first audio arrives
 about 0.6 s (embedding only) to 0.9 s (in context, primed) after the call;
-priming a 6.6 s clip costs about 3 s once.
+priming a 6.6 s clip costs about 3 s once. Priming runs 4 frames per pass
+like the rest of the stream: decoded in one pass, the 83 frames of a 6.6 s
+clip raised the CPU peak from 2.58 GB (`say`) to 3.30 GB (`say --stream`);
+in passes, both peak at 2.43 GB, with the same samples (at most one PCM
+step apart), and the first audio came after 3.9-4.0 s instead of 5.6 s on
+the loaded laptop.
 
 ## Voice reuse: design once, then reuse
 
@@ -418,7 +427,7 @@ description and by both Base models in the stored voice (in context):
 | VoiceDesign, ko | 8.4 (1.72) | 4.5 GB | 0.979 | 0.065 | |
 | VoiceDesign, ja | 8.6 (1.68) | 4.5 GB | 0.980 | 0.114 (kana 0.024) | 0.114 (kana 0.024) |
 | 0.6B Base, ko | 7.6 (1.19) | 2.6 GB | 0.991 | 0.065 | |
-| 0.6B Base, ja (streamed) | 7.9 (1.17) | 3.6 GB | 0.993 | 0.086 (kana 0.049) | 0.086 (kana 0.049) |
+| 0.6B Base, ja (streamed) | 7.9 (1.17) | 3.6 GB* | 0.993 | 0.086 (kana 0.049) | 0.086 (kana 0.049) |
 | 1.7B Base, ko | 7.4 (1.91) | 4.7 GB | 0.984 | 0.097 | |
 | 1.7B Base, ja | 7.2 (1.78) | 4.7 GB | 0.994 | 0.086 (kana 0.024) | 0.143 (kana 0.024) |
 
@@ -431,7 +440,9 @@ Japanese kana error is 灯して
 (ともして), read as とごして, はずして or とおして: a rare kanji reading the
 talker gets wrong, not noise. The streamed Japanese take's first audio came
 5.5 s after the call, most of it priming the 9 s clip once. Memory is the
-whole `vts` process (`/usr/bin/time`). Similarity is the 0.6B speaker
+whole `vts` process (`/usr/bin/time`). *Priming then decoded the whole clip
+in one pass; it now runs 4 frames per pass, and a streamed take peaks
+where a whole one does (2.4 GB, see "Streaming"). Similarity is the 0.6B speaker
 encoder's cosine to the voice's clip; the control voice above scored 0.867.
 
 On the GPU (the default bf16, `--features cuda`), the same card, seed and
@@ -550,7 +561,11 @@ reference's left zero padding. Feeding frames one at a time, or in any
 pieces, therefore gives the same samples as one pass over the whole
 sequence. `DecoderState` holds all of it; `CodecDecoder::stream()` wraps it
 for the talker: push frames as they are generated, get `frames × 1920`
-samples back at once. RoPE angles are formed in f64 so an hours-long stream
+samples back at once. However many frames one `decode_step` (or
+`Stream::push`) gets, they go through the network `codec::STEP_FRAMES` (4)
+at a time, so memory does not grow with them; `CodecDecoder::prime` runs
+context frames (a reference clip) through a state the same way without
+keeping their audio. RoPE angles are formed in f64 so an hours-long stream
 keeps its precision (the reference forms them in f32 but restarts at 0).
 
 **Whole sequences** (`CodecDecoder::decode`) follow the reference's
@@ -563,7 +578,10 @@ changes utterances longer than 24 s, and only near the chunk seams.
 streaming gives. Inside either, frames go through the network
 `step_frames` at a time (default 4, 0.32 s): this changes only memory and
 speed, not the samples, and on CPU small passes keep the 24 kHz layers'
-working set in cache.
+working set in cache. Memory grows with a pass's length: the late decoder
+blocks hold tap-stacked tensors of `7 × channels × samples`, so a 6.6 s
+clip in one pass took 0.7 GB more on the CPU (and the reviewer measured
+0.9 GB more on the GPU) than in passes of 4.
 
 **CPU speed.** A second of audio costs about 60 GFLOP, almost all in the
 last three decoder blocks. Two things matter on CPU:
@@ -586,7 +604,11 @@ would need `unsafe`). Without a filesystem (the browser),
 `CodecDecoder::from_var_builder` takes any candle `VarBuilder`, e.g.
 `VarBuilder::from_buffered_safetensors(bytes, ..).pp("decoder")`. The config
 is read from `config.json` with the Python defaults for missing fields; only
-`silu` MLPs and even head widths are accepted.
+`silu` MLPs and even head widths are accepted, and as many decoder blocks as
+`decoder_dim` can halve (the check cannot overflow its shift). The encoder
+needs a downsampling layer (`frame_rate` below the SEANet rate): Mimi
+has none when the two are equal, and the port always builds one. Its
+stride is 2 whatever the ratio, as in transformers' `MimiModel`.
 
 Besides the parity tests below, a unit test runs a tiny decoder with
 pseudo-random weights (any name, any shape) to check, without the
@@ -598,9 +620,19 @@ the restarts cut exactly where the reference's do.
 `Codes` is frame-major (`frames × 16`, the reference's `audio_codes`
 layout), checked against the codebook size before decoding; it reads and
 writes `.npy` (C order: candle refuses Fortran order, so fixtures are saved
-with `np.ascontiguousarray`). `Wav` reads 8/16/24/32-bit PCM, 32/64-bit
-float and the extensible header, and writes 16-bit PCM or 32-bit float, from
-and to bytes, so the browser build needs no filesystem.
+with `np.ascontiguousarray`), and refuses a floating-point array rather
+than cut it to integers. `CodecDecoder::forward`, which takes a raw tensor,
+checks it too (integers, each in `0..codebook_size`): on a GPU nothing else
+would stop a bad code from indexing past its table. `Wav` reads
+8/16/24/32-bit PCM, 32/64-bit float and the extensible header (refusing 0
+channels or 0 Hz), and writes 16-bit PCM or 32-bit float, from and to
+bytes, so the browser build needs no filesystem.
+
+`codec::find_speech_tokenizer` looks at `$VTS_SPEECH_TOKENIZER`, then the
+hub cache as `talker::hub` resolves it (`$HF_HUB_CACHE`, `$HF_HOME/hub`,
+`$XDG_CACHE_HOME/huggingface/hub`, `~/.cache/huggingface/hub`, empty
+variables ignored), in each 12 Hz snapshot `refs/main` names first;
+`find_speech_tokenizer_in(cache)` looks in one given cache.
 
 ### Parity and speed
 

@@ -146,6 +146,9 @@ impl Wav {
                     if channels == 0 {
                         return Err(bad("zero channels"));
                     }
+                    if sample_rate == 0 {
+                        return Err(bad("a sample rate of 0 Hz"));
+                    }
                     let samples = decode_samples(chunk, tag, bits)?;
                     return Ok(Self { sample_rate, channels, samples });
                 }
@@ -198,6 +201,9 @@ mod tests {
         for (a, b) in back.samples.iter().zip([0.0, 0.5, -0.5, 1.0, -1.0, 1.0]) {
             assert!((a - b).abs() < 1.0 / 16000.0, "{a} vs {b}");
         }
+        // A header claiming 0 Hz has no duration to speak of.
+        let silent = Wav::mono(0, vec![0.0, 0.5]).to_bytes(SampleFormat::Pcm16);
+        assert!(Wav::from_bytes(&silent).unwrap_err().to_string().contains("0 Hz"));
     }
 
     #[test]

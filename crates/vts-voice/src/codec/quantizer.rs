@@ -26,8 +26,10 @@ struct Group {
     table: Tensor,
     /// The group's `output_proj` 1x1 convolution as `[dim, out]`.
     proj_t: Tensor,
+    /// Where each codebook starts in `table`: `[1, quantizers, 1]` (u32),
+    /// made once rather than on every pass.
+    offsets: Tensor,
     quantizers: usize,
-    codebook_size: usize,
 }
 
 impl Group {
@@ -43,16 +45,16 @@ impl Group {
             .collect::<Result<Vec<_>>>()?;
         let table = Tensor::cat(&tables, 0)?;
         let proj_t = vb.get((out, dim, 1), "output_proj.weight")?.squeeze(2)?.t()?.contiguous()?;
-        Ok(Self { table, proj_t, quantizers, codebook_size })
+        let offsets: Vec<u32> = (0..quantizers).map(|i| (i * codebook_size) as u32).collect();
+        let offsets = Tensor::from_vec(offsets, (1, quantizers, 1), vb.device())?;
+        Ok(Self { table, proj_t, offsets, quantizers })
     }
 
     /// `codes`: `[batch, quantizers, time]` (u32) to `[batch, time, out]`.
     fn decode(&self, codes: &Tensor) -> Result<Tensor> {
         let (b, q, t) = codes.dims3()?;
         debug_assert_eq!(q, self.quantizers);
-        let offsets: Vec<u32> = (0..q).map(|i| (i * self.codebook_size) as u32).collect();
-        let offsets = Tensor::from_vec(offsets, (1, q, 1), codes.device())?;
-        let idx = codes.broadcast_add(&offsets)?.flatten_all()?;
+        let idx = codes.broadcast_add(&self.offsets)?.flatten_all()?;
         let rows = self.table.index_select(&idx, 0)?;
         let dim = rows.dim(1)?;
         let summed = rows.reshape((b, q, t, dim))?.sum(1)?;
