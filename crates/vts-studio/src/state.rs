@@ -192,6 +192,17 @@ impl Studio {
         self.loaded.insert(loaded)
     }
 
+    /// Hands the running puppet back to the viewer after the wizard posed
+    /// it: every base value at its default, idle motion as
+    /// [`Studio::idle_on_load`] says.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hand_over(&mut self) {
+        if let Some(loaded) = &mut self.loaded {
+            loaded.puppet.base_mut().reset();
+            loaded.puppet.set_idle_enabled(self.idle_on_load);
+        }
+    }
+
     /// Whether the running model shows nothing in its current frame (no
     /// parts, or every part at opacity 0); false without a model.
     pub fn shows_nothing(&self) -> bool {

@@ -1,0 +1,15 @@
+# The web build: `trunk build --release` in this folder writes the player to
+# `dist/` (docs/design/app.md, section 4). The tool versions are pinned so a
+# build never downloads others: wasm-bindgen must be the version of the
+# wasm-bindgen crate in Cargo.lock.
+trunk-version = "^0.22"
+
+[build]
+target = "index.html"
+dist = "dist"
+# Relative URLs, so `dist/` works from any path on any static server.
+public_url = "./"
+
+[tools]
+wasm_bindgen = "0.2.130"
+wasm_opt = "version_133"

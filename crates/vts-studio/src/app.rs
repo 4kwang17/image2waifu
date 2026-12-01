@@ -1,6 +1,6 @@
 //! The eframe app: loading models, the per-frame loop (update with
-//! `stable_dt`, render, repaint policy) and the switch between the editor
-//! and companion mode.
+//! `stable_dt`, render, repaint policy), the switch between the editor and
+//! companion mode, and (natively) the creation wizard.
 
 use anyhow::Context as _;
 use eframe::egui;
@@ -14,6 +14,8 @@ use crate::render;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::screenshot::Screenshot;
 use crate::state::{Loaded, Studio, gaze_from_pointer};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::wizard::{self, Wizard};
 
 /// What the app starts with.
 pub struct Startup {
@@ -23,6 +25,12 @@ pub struct Startup {
     pub companion: Companion,
     #[cfg(not(target_arch = "wasm32"))]
     pub screenshot: Option<Screenshot>,
+    /// The wizard, when the app starts in it (`--wizard`, `--project`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub wizard: Option<Wizard>,
+    /// A model to fetch at start (`?model=<url>`).
+    #[cfg(target_arch = "wasm32")]
+    pub model_url: Option<String>,
 }
 
 pub struct StudioApp {
@@ -31,18 +39,26 @@ pub struct StudioApp {
     /// The last load error, shown in the side panel, or over the top of the
     /// companion window until clicked.
     error: Option<String>,
+    /// The generation of the model the title and companion window were last
+    /// set for, so a model the wizard loads updates them too.
+    shown_generation: Option<u64>,
     #[cfg(not(target_arch = "wasm32"))]
     screenshot: Option<Screenshot>,
-    /// Files dropped on the web arrive asynchronously, read by a browser
-    /// future: (file name, bytes or error).
+    /// The creation wizard, once opened; it keeps its project while the
+    /// viewer shows.
+    #[cfg(not(target_arch = "wasm32"))]
+    wizard: Option<Wizard>,
+    /// Whether the wizard, not the viewer, fills the window.
+    #[cfg(not(target_arch = "wasm32"))]
+    wizard_shown: bool,
+    /// Model files the browser reads asynchronously (dropped, picked or
+    /// fetched) arrive here: (name, bytes or error).
     #[cfg(target_arch = "wasm32")]
-    dropped: (std::sync::mpsc::Sender<DroppedBytes>, std::sync::mpsc::Receiver<DroppedBytes>),
+    incoming: (std::sync::mpsc::Sender<crate::web::Incoming>, std::sync::mpsc::Receiver<crate::web::Incoming>),
+    /// What the browser is reading or fetching, for the side panel.
+    #[cfg(target_arch = "wasm32")]
+    loading: Option<String>,
 }
-
-/// A file dropped on the web page: its name, and its bytes or why the
-/// browser could not read them.
-#[cfg(target_arch = "wasm32")]
-type DroppedBytes = (String, Result<Vec<u8>, String>);
 
 impl StudioApp {
     /// The app on eframe's wgpu renderer, with the startup model (if any)
@@ -67,18 +83,32 @@ impl StudioApp {
             );
         }
         render::install(render_state);
+        #[cfg(not(target_arch = "wasm32"))]
+        let wizard_shown = startup.wizard.is_some();
         let mut app = Self {
             studio: startup.studio,
             companion: startup.companion,
             error: None,
+            shown_generation: None,
             #[cfg(not(target_arch = "wasm32"))]
             screenshot: startup.screenshot,
+            #[cfg(not(target_arch = "wasm32"))]
+            wizard: startup.wizard,
+            #[cfg(not(target_arch = "wasm32"))]
+            wizard_shown,
             #[cfg(target_arch = "wasm32")]
-            dropped: std::sync::mpsc::channel(),
+            incoming: std::sync::mpsc::channel(),
+            #[cfg(target_arch = "wasm32")]
+            loading: None,
         };
         if let Some(loaded) = &app.studio.loaded {
             upload(render_state, loaded)?;
             app.loaded_changed(&cc.egui_ctx);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(url) = startup.model_url {
+            app.loading = Some(url.clone());
+            crate::web::fetch(url, app.incoming.0.clone(), cc.egui_ctx.clone());
         }
         Ok(app)
     }
@@ -89,11 +119,8 @@ impl StudioApp {
     /// its GPU side and the title as they were, and shows why.
     fn open(&mut self, ctx: &egui::Context, frame: &eframe::Frame, model: anyhow::Result<Model>, source: String) {
         let result = model.and_then(|model| {
-            let loaded = self.studio.prepare(model, source.clone())?;
             let render_state = frame.wgpu_render_state().context("no wgpu renderer")?;
-            upload(render_state, &loaded)?;
-            self.studio.commit(loaded);
-            Ok(())
+            load_model(&mut self.studio, render_state, model, source.clone())
         });
         match result {
             Ok(()) => {
@@ -109,10 +136,15 @@ impl StudioApp {
     }
 
     fn loaded_changed(&mut self, ctx: &egui::Context) {
+        self.shown_generation = self.studio.loaded.as_ref().map(|l| l.generation);
         let title = match &self.studio.loaded {
             Some(loaded) => format!("{} — vts-studio", loaded.puppet.rig().model().name),
             None => "vts-studio".to_owned(),
         };
+        // eframe's web backend has no window title to set: the page's is.
+        #[cfg(target_arch = "wasm32")]
+        crate::web::set_title(&title);
+        #[cfg(not(target_arch = "wasm32"))]
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         let framing = self.framing();
         self.companion.fit(ctx, framing);
@@ -140,7 +172,8 @@ impl StudioApp {
     }
 
     /// Opens files dropped on the window: natively by path, on the web from
-    /// bytes the browser reads asynchronously (`Model::from_slice`).
+    /// bytes the browser reads asynchronously (`Model::from_slice`), as it
+    /// does for picked and fetched files.
     fn receive_files(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         // One model runs at a time: of several files, the last one wins.
@@ -151,10 +184,11 @@ impl StudioApp {
         #[cfg(target_arch = "wasm32")]
         {
             if let Some(file) = dropped.last().cloned() {
-                let sender = self.dropped.0.clone();
+                let name = file.path().display().to_string();
+                self.loading = Some(name.clone());
+                let sender = self.incoming.0.clone();
                 let repaint = ctx.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let name = file.path().display().to_string();
                     let bytes = file.bytes_async().await;
                     // The app outlives the read; a closed channel only means
                     // the page is going away.
@@ -162,53 +196,44 @@ impl StudioApp {
                     repaint.request_repaint();
                 });
             }
-            while let Ok((name, bytes)) = self.dropped.1.try_recv() {
+            while let Ok((name, bytes)) = self.incoming.1.try_recv() {
+                self.loading = None;
                 let model = bytes
-                    .map_err(|e| anyhow::anyhow!("the browser could not read the file: {e}"))
+                    .map_err(|e| anyhow::anyhow!("the browser could not read it: {e}"))
                     .and_then(|b| Model::from_slice(&b).map_err(anyhow::Error::from));
                 self.open(ctx, frame, model, name);
             }
         }
     }
 
-    /// The puppet over the rest of `ui`, advanced by this frame's
-    /// `stable_dt`; returns the view's response.
-    fn puppet_view(&mut self, ui: &mut egui::Ui, sense: egui::Sense) -> egui::Response {
-        let rect = ui.available_rect_before_wrap();
-        let response = ui.allocate_rect(rect, sense);
-        let (dt, pointer) = ui.input(|i| (i.stable_dt, i.pointer.hover_pos()));
-        let pixels_per_point = ui.ctx().pixels_per_point();
-        let size = render::viewport_size(rect, pixels_per_point);
-        let gaze = self.studio.loaded.as_ref().and_then(|loaded| {
-            let pointer = pointer?;
-            let view = View::new(loaded.framing, size);
-            let at = [(pointer.x - rect.min.x) * pixels_per_point, (pointer.y - rect.min.y) * pixels_per_point];
-            gaze_from_pointer(at, view.to_target(loaded.gaze_origin), [size[0] as f32 / 2.0, size[1] as f32 / 2.0])
-        });
-        self.studio.step(dt, gaze);
-        if let Some(loaded) = &self.studio.loaded {
-            render::paint(ui, rect, loaded.generation, loaded.puppet.frame(), loaded.framing);
-        }
-        response
-    }
-
     fn editor(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        #[cfg(target_arch = "wasm32")]
+        let loading = self.loading.as_deref();
+        #[cfg(not(target_arch = "wasm32"))]
+        let loading = None;
         let actions = egui::Panel::left("controls")
             .default_size(360.0)
             .min_size(260.0)
-            .show(ui, |ui| panels::side_panel(ui, &mut self.studio, self.error.as_deref()))
+            .show(ui, |ui| panels::side_panel(ui, &mut self.studio, self.error.as_deref(), loading))
             .inner;
         egui::CentralPanel::default().show(ui, |ui| {
-            self.puppet_view(ui, egui::Sense::hover());
+            puppet_view(&mut self.studio, ui, egui::Sense::hover());
         });
-        #[cfg(not(target_arch = "wasm32"))]
         if actions.open {
+            #[cfg(not(target_arch = "wasm32"))]
             self.open_dialog(ui.ctx(), frame);
+            #[cfg(target_arch = "wasm32")]
+            crate::web::pick_file(self.incoming.0.clone(), ui.ctx().clone());
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = (frame, actions.open);
+        let _ = frame;
         if actions.companion {
             self.companion.enter(ui.ctx(), self.framing());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if actions.wizard {
+            self.wizard.get_or_insert_with(Wizard::new);
+            self.wizard_shown = true;
         }
     }
 
@@ -216,7 +241,7 @@ impl StudioApp {
         let action = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                let response = self.puppet_view(ui, egui::Sense::click_and_drag());
+                let response = puppet_view(&mut self.studio, ui, egui::Sense::click_and_drag());
                 if self.studio.loaded.is_none() {
                     companion::empty_hint(ui, response.rect, "Drop a .vts.json model here");
                 } else if self.studio.shows_nothing() {
@@ -242,6 +267,50 @@ impl StudioApp {
             None => {}
         }
     }
+
+    /// The wizard fills the window; returns whether it did (else the
+    /// viewer shows).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wizard(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
+        let Some(wizard) = self.wizard.as_mut().filter(|_| self.wizard_shown && !self.companion.active) else {
+            return false;
+        };
+        let action = wizard.ui(ui, frame, &mut self.studio);
+        if action != wizard::Action::Stay {
+            self.wizard_shown = false;
+            // The wizard's check poses leave the viewer's sliders alone
+            // unless it was posing the model the viewer now shows.
+            if wizard.posed(&self.studio) {
+                self.studio.hand_over();
+            }
+        }
+        if action == wizard::Action::Companion {
+            self.companion.enter(ui.ctx(), self.framing());
+        }
+        true
+    }
+
+    /// Whether the wizard is working in the background (a screenshot waits
+    /// for it).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn busy(&self) -> bool {
+        self.wizard_shown && self.wizard.as_ref().is_some_and(Wizard::busy)
+    }
+}
+
+#[cfg(test)]
+impl StudioApp {
+    pub(crate) fn wizard_for_test(&mut self) -> Option<&mut Wizard> {
+        self.wizard.as_mut()
+    }
+
+    pub(crate) fn studio_for_test(&self) -> &Studio {
+        &self.studio
+    }
+
+    pub(crate) fn wizard_shown_for_test(&self) -> bool {
+        self.wizard_shown
+    }
 }
 
 impl eframe::App for StudioApp {
@@ -255,9 +324,15 @@ impl eframe::App for StudioApp {
         if active {
             self.studio.touch(now);
         }
-        self.receive_files(&ctx, frame);
         #[cfg(not(target_arch = "wasm32"))]
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+        let wizard_takes_files = self.wizard_shown && !self.companion.active;
+        #[cfg(target_arch = "wasm32")]
+        let wizard_takes_files = false;
+        if !wizard_takes_files {
+            self.receive_files(&ctx, frame);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !wizard_takes_files && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
             self.open_dialog(&ctx, frame);
         }
         let framing = self.framing();
@@ -271,10 +346,19 @@ impl eframe::App for StudioApp {
         }
         self.companion.refit_when_settled(&ctx, framing);
 
-        if self.companion.active {
-            self.companion(ui);
-        } else {
-            self.editor(ui, frame);
+        #[cfg(not(target_arch = "wasm32"))]
+        let in_wizard = self.wizard(ui, frame);
+        #[cfg(target_arch = "wasm32")]
+        let in_wizard = false;
+        if !in_wizard {
+            if self.companion.active {
+                self.companion(ui);
+            } else {
+                self.editor(ui, frame);
+            }
+        }
+        if self.studio.loaded.as_ref().map(|l| l.generation) != self.shown_generation {
+            self.loaded_changed(&ctx);
         }
 
         if hovering {
@@ -283,10 +367,11 @@ impl eframe::App for StudioApp {
                 egui::Id::unique("vts-studio drop overlay"),
             ));
             painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
+            let text = if wizard_takes_files { "Drop to use it in this step" } else { "Drop to open" };
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop to open",
+                text,
                 egui::FontId::proportional(24.0),
                 egui::Color32::WHITE,
             );
@@ -295,8 +380,11 @@ impl eframe::App for StudioApp {
             ctx.request_repaint();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(screenshot) = &mut self.screenshot {
-            screenshot.on_frame(&ctx);
+        {
+            let busy = self.busy();
+            if let Some(screenshot) = &mut self.screenshot {
+                screenshot.on_frame(&ctx, busy);
+            }
         }
     }
 
@@ -305,6 +393,36 @@ impl eframe::App for StudioApp {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         if self.companion.active { [0.0; 4] } else { visuals.panel_fill.to_normalized_gamma_f32() }
     }
+}
+
+/// Sets `model` up and uploads it, then makes it `studio`'s running model;
+/// on failure the running model, its GPU side and the title stay.
+pub fn load_model(studio: &mut Studio, render_state: &RenderState, model: Model, source: String) -> anyhow::Result<()> {
+    let loaded = studio.prepare(model, source)?;
+    upload(render_state, &loaded)?;
+    studio.commit(loaded);
+    Ok(())
+}
+
+/// The puppet over the rest of `ui`, advanced by this frame's
+/// `stable_dt`; returns the view's response.
+pub fn puppet_view(studio: &mut Studio, ui: &mut egui::Ui, sense: egui::Sense) -> egui::Response {
+    let rect = ui.available_rect_before_wrap();
+    let response = ui.allocate_rect(rect, sense);
+    let (dt, pointer) = ui.input(|i| (i.stable_dt, i.pointer.hover_pos()));
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    let size = render::viewport_size(rect, pixels_per_point);
+    let gaze = studio.loaded.as_ref().and_then(|loaded| {
+        let pointer = pointer?;
+        let view = View::new(loaded.framing, size);
+        let at = [(pointer.x - rect.min.x) * pixels_per_point, (pointer.y - rect.min.y) * pixels_per_point];
+        gaze_from_pointer(at, view.to_target(loaded.gaze_origin), [size[0] as f32 / 2.0, size[1] as f32 / 2.0])
+    });
+    studio.step(dt, gaze);
+    if let Some(loaded) = &studio.loaded {
+        render::paint(ui, rect, loaded.generation, loaded.puppet.frame(), loaded.framing);
+    }
+    response
 }
 
 /// Uploads `loaded`'s rig as the puppet's GPU side; on failure the running
@@ -339,7 +457,7 @@ mod tests {
         let mut studio = Studio::new(Some(1));
         studio.idle_on_load = false;
         studio.load(model, "small.vts.json").unwrap();
-        let startup = Startup { studio, companion: Companion::new(false), screenshot: None };
+        let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None };
         let mut harness = Harness::builder()
             .with_size(size)
             .wgpu()
@@ -536,13 +654,17 @@ mod tests {
     fn a_startup_model_that_cannot_be_drawn_fails_the_app() {
         let mut studio = Studio::new(Some(1));
         studio.load(broken_model(), "broken.vts.json").unwrap();
-        let startup = Startup { studio, companion: Companion::new(false), screenshot: None };
+        let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None };
         let mut failure = None;
         let harness = Harness::builder().wgpu().build_eframe(|cc| {
             StudioApp::new(cc, startup).unwrap_or_else(|error| {
                 failure = Some(format!("{error:#}"));
-                let empty =
-                    Startup { studio: Studio::new(Some(1)), companion: Companion::new(false), screenshot: None };
+                let empty = Startup {
+                    studio: Studio::new(Some(1)),
+                    companion: Companion::new(false),
+                    screenshot: None,
+                    wizard: None,
+                };
                 StudioApp::new(cc, empty).expect("the app starts without a model")
             })
         });
@@ -649,7 +771,7 @@ mod tests {
         let mut studio = Studio::new(Some(1));
         studio.idle_on_load = false;
         studio.load(model, "sample.vts.json").unwrap();
-        let startup = Startup { studio, companion: Companion::new(false), screenshot: None };
+        let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None };
         let mut harness = Harness::builder()
             .with_size(egui::vec2(1000.0, 1300.0))
             .wgpu()

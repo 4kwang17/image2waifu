@@ -10,23 +10,26 @@ use crate::state::{LipSync, Loaded, Studio};
 /// What the panel asked the app to do.
 #[derive(Debug, Default)]
 pub struct Actions {
-    /// Show the native file dialog.
+    /// Show the file dialog (natively) or the browser's file picker.
     pub open: bool,
     /// Switch to desktop companion mode.
     pub companion: bool,
+    /// Show the character creation wizard.
+    pub wizard: bool,
 }
 
-/// Shows the panel's contents. `error` is the last load error, if any.
-pub fn side_panel(ui: &mut egui::Ui, studio: &mut Studio, error: Option<&str>) -> Actions {
+/// Shows the panel's contents. `error` is the last load error, if any;
+/// `loading` names a file the browser is still reading or fetching.
+pub fn side_panel(ui: &mut egui::Ui, studio: &mut Studio, error: Option<&str>, loading: Option<&str>) -> Actions {
     let mut actions = Actions::default();
     ui.horizontal(|ui| {
         ui.heading("vts-studio");
         ui.weak(env!("CARGO_PKG_VERSION"));
     });
     ui.horizontal_wrapped(|ui| {
-        if cfg!(not(target_arch = "wasm32"))
-            && ui.button("Open…").on_hover_text("Open a .vts.json model (Ctrl+O)").clicked()
-        {
+        let open_hint =
+            if cfg!(target_arch = "wasm32") { "Open a .vts.json model" } else { "Open a .vts.json model (Ctrl+O)" };
+        if ui.button("Open…").on_hover_text(open_hint).clicked() {
             actions.open = true;
         }
         if cfg!(not(target_arch = "wasm32"))
@@ -34,7 +37,21 @@ pub fn side_panel(ui: &mut egui::Ui, studio: &mut Studio, error: Option<&str>) -
         {
             actions.companion = true;
         }
+        if cfg!(not(target_arch = "wasm32"))
+            && ui
+                .button("Create a character…")
+                .on_hover_text("The wizard: picture → layers → rig → persona → voice")
+                .clicked()
+        {
+            actions.wizard = true;
+        }
     });
+    if let Some(name) = loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(format!("Loading {name}…"));
+        });
+    }
     match &studio.loaded {
         Some(loaded) => {
             let model = loaded.puppet.rig().model();

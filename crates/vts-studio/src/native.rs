@@ -15,6 +15,7 @@ use crate::app::{Startup, StudioApp, display_name};
 use crate::companion::Companion;
 use crate::screenshot::{Outcome, Screenshot};
 use crate::state::Studio;
+use crate::wizard::{self, Wizard};
 
 /// View a vtuber-studio model and run it as a desktop companion.
 #[derive(Debug, Parser)]
@@ -47,6 +48,20 @@ pub struct Args {
     /// that companion mode leaves a maximized window).
     #[arg(long, hide = true, conflicts_with = "companion")]
     pub maximized: bool,
+    /// Start in the character creation wizard.
+    #[arg(long, conflicts_with_all = ["model", "companion"])]
+    pub wizard: bool,
+    /// Open this character project in the wizard.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["model", "companion"])]
+    pub project: Option<PathBuf>,
+    /// The wizard step to show: picture, layers, rig, persona, voice or
+    /// finish (default: the first one not approved yet).
+    #[arg(long, value_name = "STEP", requires = "project", value_parser = parse_step)]
+    pub step: Option<wizard::Step>,
+}
+
+fn parse_step(text: &str) -> Result<wizard::Step, String> {
+    text.parse()
 }
 
 pub fn main() -> anyhow::Result<()> {
@@ -62,6 +77,16 @@ pub fn main() -> anyhow::Result<()> {
         let model = Model::load(path).with_context(|| format!("cannot open {}", path.display()))?;
         studio.load(model, display_name(path)).with_context(|| format!("cannot run {}", path.display()))?;
     }
+    let wizard = if let Some(dir) = &args.project {
+        let mut wizard = Wizard::new();
+        wizard.open(dir).with_context(|| format!("cannot open the project {}", dir.display()))?;
+        if let Some(step) = args.step {
+            wizard.go(step);
+        }
+        Some(wizard)
+    } else {
+        args.wizard.then(Wizard::new)
+    };
     let companion = Companion::new(args.companion);
     let mut viewport = companion.root_viewport(studio.loaded.as_ref().map(|l| l.framing));
     if args.maximized {
@@ -77,7 +102,7 @@ pub fn main() -> anyhow::Result<()> {
     if let Some(screenshot) = &screenshot {
         screenshot.spawn_watchdog();
     }
-    let startup = Startup { studio, companion, screenshot };
+    let startup = Startup { studio, companion, screenshot, wizard };
     // eframe flattens the app's error into one line; keep it whole.
     let startup_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::default();
     let slot = Arc::clone(&startup_error);
@@ -191,5 +216,16 @@ mod tests {
         assert_eq!(args.toggle_companion_at, Some(10));
         assert!(Args::try_parse_from(["vts-studio", "--maximized"]).unwrap().maximized);
         assert!(Args::try_parse_from(["vts-studio", "--maximized", "--companion"]).is_err());
+    }
+
+    #[test]
+    fn parses_the_wizard_flags() {
+        let args = Args::try_parse_from(["vts-studio", "--project", "mika", "--step", "rig"]).unwrap();
+        assert_eq!((args.project, args.step), (Some(PathBuf::from("mika")), Some(wizard::Step::Rig)));
+        assert!(Args::try_parse_from(["vts-studio", "--wizard"]).unwrap().wizard);
+        assert!(Args::try_parse_from(["vts-studio", "--step", "rig"]).is_err(), "--step needs --project");
+        assert!(Args::try_parse_from(["vts-studio", "--project", "p", "--step", "nope"]).is_err());
+        assert!(Args::try_parse_from(["vts-studio", "m.vts.json", "--project", "p"]).is_err());
+        assert!(Args::try_parse_from(["vts-studio", "--wizard", "--companion"]).is_err());
     }
 }

@@ -1391,11 +1391,14 @@ aspect-preserving view fit are ported from Iki's `player.ts` and `view.ts`.
 WebGPU and WebGL2 on the web, Wayland and X11, system font fallback for
 Korean and Japanese text), one app for desktop and the browser; an
 `eframe::WebRunner` entry point runs it on `<canvas id="vts-studio">` for
-wasm (packaging, an `index.html` and a trunk build, comes with the web
-build). eframe is a workspace dependency next to wgpu, bumped together.
+wasm, packaged with trunk (`index.html`, `Trunk.toml`; `docs/design/app.md`
+section 4). eframe is a workspace dependency next to wgpu, bumped together.
 Modules: `state` (the puppet and how the host drives it; no GPU, no egui),
 `panels` (the side panel), `render` (the GPU glue), `companion`, `app`
-(the eframe app), `native` / `screenshot` and `web` (entry points).
+(the eframe app), `native` / `screenshot` and `web` (entry points). On the
+desktop the same app also holds the character creation wizard (`wizard`,
+`docs/design/app.md` section 3), which shares the puppet view
+(`app::puppet_view`) and model loading (`app::load_model`) described here.
 
 - **Drawing.** The puppet renders through `vts-render` into an offscreen
   `Rgba8Unorm` colour texture (`RENDER_ATTACHMENT | TEXTURE_BINDING`) plus its
@@ -1451,13 +1454,17 @@ Modules: `state` (the puppet and how the host drives it; no GPU, no egui),
   dialog (`rfd`, also Ctrl+O) or drag-and-drop (natively by path with
   `Model::load`; on the web the browser reads the dropped file's bytes
   asynchronously, `DroppedFile::bytes_async`, loaded with
-  `Model::from_slice`; a fetched URL comes with the web build); a failed load
+  `Model::from_slice`, and so are a file chosen in the browser's file
+  picker, which "Open…" shows there, and `?model=<url>`, fetched at start;
+  app.md 4); natively, "Create a character…" switches to the wizard. While
+  the browser reads a file the panel says so, and a failed load
   shows its error and keeps the running model. *(Revised after review: a
   model whose upload failed, e.g. a page whose pixels do not decode, had
   already replaced the running one.)* `Studio::prepare` sets the new model
   up beside the running one, the renderer is built for it (and replaces
   the old one only when that succeeded), and only then `Studio::commit`
-  makes it the running model and the title changes. A model given on the
+  makes it the running model and the title changes (on the web, the
+  page's title: eframe has no window title there). A model given on the
   command line that cannot be loaded or drawn ends the run with its error,
   so a `--screenshot` run fails rather than capturing an empty window.
   Parameter sliders grouped
@@ -1565,10 +1572,12 @@ Modules: `state` (the puppet and how the host drives it; no GPU, no egui),
   the companion window's commands (maximized and fullscreen editors, the
   refit once the monitor is known) on a bare `egui::Context`; the
   watchdog; and the wgpu setup (the DX12 swapchain kind, the device
-  limits). GPU tests skip when no adapter exists. The web build compiles
-  for `wasm32-unknown-unknown` but has not run in a browser: the WebGL2
-  framebuffer format, the primitive restart (4) and file drops there are
-  untested.
+  limits). GPU tests skip when no adapter exists. The web build runs in
+  Chrome 158 on WebGL2 and on WebGPU, both with an `Rgba8Unorm`
+  framebuffer, where loading by URL, file picker and drop, an expression,
+  the talk test and follow-mouse were checked (app.md 4); the primitive
+  restart (4) is still untested there, since no model at hand has a part
+  with 65 536 vertices.
 
 ## 6. Deferred
 

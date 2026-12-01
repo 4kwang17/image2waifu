@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>vts-studio</title>
+  <meta name="description" content="vtuber-studio player: open a .vts.json model by dropping it, picking it, or ?model=URL.">
+  <meta name="color-scheme" content="dark light">
+  <!-- No icon yet; this stops the browser asking for /favicon.ico. -->
+  <link rel="icon" href="data:,">
+  <!-- Trunk builds the vts-studio binary for wasm32 and runs wasm-bindgen and wasm-opt on it. -->
+  <link data-trunk rel="rust" data-bin="vts-studio" data-wasm-opt="2">
+  <style>
+    html {
+      /* No double-tap zoom on touch screens: egui handles gestures. */
+      touch-action: manipulation;
+    }
+    body {
+      /* egui's dark panel colour, so nothing flashes before the first frame. */
+      background: #1b1b1b;
+    }
+    @media (prefers-color-scheme: light) {
+      body { background: #f8f8f8; }
+    }
+    html, body {
+      overflow: hidden;
+      margin: 0 !important;
+      padding: 0 !important;
+      height: 100%;
+      width: 100%;
+    }
+    /* eframe sizes the canvas's pixels from its CSS size and the device pixel ratio. */
+    canvas {
+      display: block;
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+    }
+    #vts-status {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      max-width: 80%;
+      color: #999;
+      font: 16px system-ui, sans-serif;
+      text-align: center;
+    }
+    #vts-status.error {
+      color: #ffb0b0;
+      background: rgba(0, 0, 0, 0.85);
+      padding: 12px 16px;
+      border-radius: 8px;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="vts-studio"></canvas>
+  <div id="vts-status">Loading vts-studio…</div>
+  <noscript><div id="vts-status" class="error">vts-studio needs JavaScript and WebAssembly.</div></noscript>
+</body>
+</html>

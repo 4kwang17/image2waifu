@@ -1,12 +1,16 @@
-//! vts-studio: the vtuber-studio viewer and desktop companion, one eframe app
-//! on the wgpu backend for the desktop and the browser. The design is section 5
-//! of `docs/design/rig.md`.
+//! vts-studio: the vtuber-studio app, one eframe app on the wgpu backend: on
+//! the desktop the character creation wizard, the viewer and the desktop
+//! companion; in the browser the player. The viewer's design is section 5
+//! of `docs/design/rig.md`; the wizard and the web build are
+//! `docs/design/app.md`.
 //!
 //! - `state`: the loaded puppet and how the host drives it; no GPU, no egui.
-//! - `panels`: the editor's side panel.
+//! - `panels`: the viewer's side panel.
 //! - `render`: vts-render into an offscreen texture, shown through an
 //!   `egui_wgpu` paint callback.
 //! - `companion`: the transparent, always-on-top companion window.
+//! - `wizard` (native): picture → layers → rig → persona → voice, each
+//!   step checked by the user, over a `vts-project` folder.
 //! - `app`: the eframe app tying them together; `native` (command line,
 //!   `--screenshot` in `screenshot`) and `web` are the entry points.
 
@@ -21,6 +25,8 @@ mod screenshot;
 mod state;
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(not(target_arch = "wasm32"))]
+mod wizard;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> anyhow::Result<()> {

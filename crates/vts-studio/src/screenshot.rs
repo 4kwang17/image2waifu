@@ -120,10 +120,14 @@ impl Screenshot {
         self.toggle_at == Some(self.seen)
     }
 
-    /// Call once per frame, after the UI is laid out.
-    pub fn on_frame(&mut self, ctx: &egui::Context) {
+    /// Call once per frame, after the UI is laid out. Frames while the app
+    /// is `busy` (background work the picture should show, such as the
+    /// wizard loading a step's result) do not count towards the capture.
+    pub fn on_frame(&mut self, ctx: &egui::Context, busy: bool) {
         ctx.request_repaint();
-        self.seen = self.seen.saturating_add(1);
+        if !busy {
+            self.seen = self.seen.saturating_add(1);
+        }
         if !self.requested {
             self.watchdog.beat(self.watchdog.now_ms());
         }
@@ -196,7 +200,7 @@ mod tests {
         let path = std::env::temp_dir().join("vts-studio-unused.png");
         let mut shot = Screenshot::new(path, 3, None, Outcome::default());
         let frame = |shot: &mut Screenshot| {
-            ctx.run_ui(egui::RawInput::default(), |ui| shot.on_frame(ui.ctx())).textures_delta.clear();
+            ctx.run_ui(egui::RawInput::default(), |ui| shot.on_frame(ui.ctx(), false)).textures_delta.clear();
         };
         frame(&mut shot);
         shot.watchdog.last.store(0, Ordering::Relaxed);

@@ -1,5 +1,7 @@
 # build output and dependencies
 /target/
+# the web player's trunk build (crates/vts-studio, `trunk build`)
+/crates/vts-studio/dist/
 node_modules/
 .venv/
 __pycache__/

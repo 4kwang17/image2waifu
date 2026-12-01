@@ -1,6 +1,6 @@
 [package]
 name = "vts-studio"
-description = "vtuber-studio viewer and desktop companion."
+description = "vtuber-studio app: the character creation wizard, the viewer and the desktop companion; the player in the browser."
 version.workspace = true
 edition.workspace = true
 # eframe 0.37 needs Rust 1.95, newer than the workspace's 1.88 (see
@@ -22,14 +22,39 @@ vts-render.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
 env_logger = { version = "0.11.12", default-features = false, features = ["auto-color", "humantime"] }
 getrandom = "0.4.3"
-image = { version = "0.25.9", default-features = false, features = ["png"] }
+# Pictures for the wizard come as PNG, JPEG or WebP.
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp"] }
 rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+vts-layers.workspace = true
+vts-project.workspace = true
+vts-rig.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Browsers give randomness through `crypto.getRandomValues`; eframe already
 # depends on wasm-bindgen there, so the feature costs nothing extra.
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
+# The versions eframe already uses; the features add the file picker and
+# `?model=<url>` fetches.
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
+web-sys = { version = "0.3.107", features = [
+  "Blob",
+  "Document",
+  "Element",
+  "File",
+  "FileList",
+  "HtmlCanvasElement",
+  "HtmlElement",
+  "HtmlInputElement",
+  "Location",
+  "Node",
+  "Response",
+  "UrlSearchParams",
+  "Window",
+] }
 
 [dev-dependencies]
 # Drives the whole app headlessly on wgpu: clicks, menus, rendered frames.
