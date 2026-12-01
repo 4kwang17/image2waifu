@@ -52,10 +52,15 @@ pub struct StudioApp {
     #[cfg(not(target_arch = "wasm32"))]
     wizard_shown: bool,
     /// Model files the browser reads asynchronously (dropped, picked or
-    /// fetched) arrive here: (name, bytes or error).
+    /// fetched) arrive here.
     #[cfg(target_arch = "wasm32")]
     incoming: (std::sync::mpsc::Sender<crate::web::Incoming>, std::sync::mpsc::Receiver<crate::web::Incoming>),
-    /// What the browser is reading or fetching, for the side panel.
+    /// The browser's loads, numbered as they start: only the last one
+    /// started is opened.
+    #[cfg(target_arch = "wasm32")]
+    loads: crate::web::Loads,
+    /// What the browser is reading or fetching (the last load started), for
+    /// the side panel.
     #[cfg(target_arch = "wasm32")]
     loading: Option<String>,
 }
@@ -99,6 +104,8 @@ impl StudioApp {
             #[cfg(target_arch = "wasm32")]
             incoming: std::sync::mpsc::channel(),
             #[cfg(target_arch = "wasm32")]
+            loads: crate::web::Loads::default(),
+            #[cfg(target_arch = "wasm32")]
             loading: None,
         };
         if let Some(loaded) = &app.studio.loaded {
@@ -108,7 +115,8 @@ impl StudioApp {
         #[cfg(target_arch = "wasm32")]
         if let Some(url) = startup.model_url {
             app.loading = Some(url.clone());
-            crate::web::fetch(url, app.incoming.0.clone(), cc.egui_ctx.clone());
+            let load = app.loads.start();
+            crate::web::fetch(url, load, app.incoming.0.clone(), cc.egui_ctx.clone());
         }
         Ok(app)
     }
@@ -183,25 +191,34 @@ impl StudioApp {
         }
         #[cfg(target_arch = "wasm32")]
         {
+            use crate::web::Incoming;
             if let Some(file) = dropped.last().cloned() {
-                let name = file.path().display().to_string();
-                self.loading = Some(name.clone());
-                let sender = self.incoming.0.clone();
-                let repaint = ctx.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let bytes = file.bytes_async().await;
-                    // The app outlives the read; a closed channel only means
-                    // the page is going away.
-                    let _ = sender.send((name, bytes));
-                    repaint.request_repaint();
-                });
+                self.loading = Some(file.path().display().to_string());
+                let load = self.loads.start();
+                crate::web::read_dropped(file, load, self.incoming.0.clone(), ctx.clone());
             }
-            while let Ok((name, bytes)) = self.incoming.1.try_recv() {
-                self.loading = None;
-                let model = bytes
-                    .map_err(|e| anyhow::anyhow!("the browser could not read it: {e}"))
-                    .and_then(|b| Model::from_slice(&b).map_err(anyhow::Error::from));
-                self.open(ctx, frame, model, name);
+            while let Ok(incoming) = self.incoming.1.try_recv() {
+                match incoming {
+                    Incoming::Started { load, name } => {
+                        if load == self.loads.latest() {
+                            self.loading = Some(name);
+                        }
+                    }
+                    // A load another one replaced since it started.
+                    Incoming::Done { load, name, .. } if load != self.loads.latest() => {
+                        log::info!("not opening {name}: a model opened after it was asked for");
+                    }
+                    Incoming::Done { name, bytes, .. } => {
+                        self.loading = None;
+                        let model = bytes
+                            .map_err(|e| anyhow::anyhow!("the browser could not read it: {e}"))
+                            .and_then(|b| Model::from_slice(&b).map_err(anyhow::Error::from));
+                        self.open(ctx, frame, model, name);
+                    }
+                }
+            }
+            if let Some(error) = render::take_gpu_error() {
+                self.error = Some(format!("The GPU reported an error: {error}"));
             }
         }
     }
@@ -223,7 +240,7 @@ impl StudioApp {
             #[cfg(not(target_arch = "wasm32"))]
             self.open_dialog(ui.ctx(), frame);
             #[cfg(target_arch = "wasm32")]
-            crate::web::pick_file(self.incoming.0.clone(), ui.ctx().clone());
+            crate::web::pick_file(self.loads.clone(), self.incoming.0.clone(), ui.ctx().clone());
         }
         #[cfg(target_arch = "wasm32")]
         let _ = frame;

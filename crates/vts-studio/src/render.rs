@@ -270,6 +270,14 @@ pub fn viewport_size(rect: egui::Rect, pixels_per_point: f32) -> [u32; 2] {
 /// Puts a [`PuppetGpu`] into egui_wgpu's callback resources, for the
 /// framebuffer format eframe chose.
 pub fn install(render_state: &RenderState) {
+    // On the web, error scopes answer only from the event loop, so GPU
+    // errors reach the device's handler, whose default panics and ends the
+    // player: they are kept for the side panel instead.
+    #[cfg(target_arch = "wasm32")]
+    render_state.device.on_uncaptured_error(std::sync::Arc::new(|error| {
+        log::error!("GPU error: {error}");
+        *GPU_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
+    }));
     let gpu = PuppetGpu::new(&render_state.device, render_state.target_format);
     log::info!(
         "rendering on {} ({:?}), framebuffer {:?}",
@@ -295,8 +303,18 @@ fn catch_gpu_errors<T>(device: &wgpu::Device, f: impl FnOnce() -> Result<T, Rend
     vts_render::catch_gpu_errors(device, f)
 }
 
+/// The last GPU error the device reported on the web, not yet shown.
+#[cfg(target_arch = "wasm32")]
+static GPU_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The GPU error reported since the last call, if any (the web only).
+#[cfg(target_arch = "wasm32")]
+pub fn take_gpu_error() -> Option<String> {
+    GPU_ERROR.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// On the web, error scopes report from the event loop, so `f` runs
-/// without them and GPU errors stay with wgpu's handler.
+/// without them and GPU errors go to the handler [`install`] sets.
 #[cfg(target_arch = "wasm32")]
 fn catch_gpu_errors<T>(_device: &wgpu::Device, f: impl FnOnce() -> Result<T, RenderError>) -> Result<T, RenderError> {
     f()

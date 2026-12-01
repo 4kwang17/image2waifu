@@ -487,17 +487,31 @@ gzipped): not worth the speed.
 - **Canvas size and DPI**: eframe sizes the canvas's pixels from its CSS
   box and `devicePixelContentBoxSize`; at a device scale factor of 2 the
   canvas is 2560 × 1600 for a 1280 × 800 page and the text is sharp.
-- **Models**: `?model=<url>` is fetched at start (relative to the page); a
-  failed fetch shows "the server answered 404 …" in the side panel. "Open…"
+- **Models**: `?model=<url>` is fetched at start (relative to the page, or
+  any URL whose server allows it: a model may live elsewhere); a failed
+  fetch shows "the server answered 404 …" in the side panel. "Open…"
   shows the browser's file picker (an `<input type=file>` clicked from the
-  button's frame, within the browser's user-activation window); dropped
+  button's frame, within the browser's user-activation window; its
+  `cancel` event frees the handler a cancelled pick would leave); dropped
   files are read with `bytes_async`. All three load with
-  `Model::from_slice`, and the page's title follows the model.
+  `Model::from_slice`, and the page's title follows the model. A model
+  over 256 MB is refused before it is read into the player's memory (by
+  `Content-Length`, the file's size, or the fetched body's size before it
+  is copied), where it would end the wasm instance, and a fetch gives up
+  after 120 s. Loads are numbered as they start (a fetch when asked, a
+  pick when its file is chosen, a drop when dropped) and only the last one
+  started is opened: a slow `?model=` fetch does not replace a model the
+  user opened since, nor clear its "Loading…".
+- **GPU errors**: error scopes answer only from the event loop on the web,
+  so the device's uncaptured-error handler, whose default panics and ends
+  the player, is replaced by one that logs the error and shows it in the
+  side panel.
 - **Panics**: `WebRunner::new` installs eframe's panic hook, which logs the
   message and the stack with `console.error` (what `console_error_panic_hook`
   would do, so that crate is not added: it would log each panic twice); a
   hook after it also puts the message in the page's status line, since the
-  canvas stops drawing.
+  canvas stops drawing. A page without the canvas says so there too;
+  JavaScript errors show by their message.
 - **Korean and Japanese text**: eframe's web runner rasterizes glyphs its
   fonts lack with the browser's canvas, so names and descriptions in either
   language draw without bundling CJK fonts.
