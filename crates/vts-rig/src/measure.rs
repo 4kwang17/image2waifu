@@ -259,68 +259,124 @@ impl Measure {
     }
 }
 
-/// Pixels within this much luma of a column's darkest count as its line.
-const LIP_DARK: f32 = 12.0;
+/// A column's line is the mean height of its pixels at least this share as
+/// dark as its darkest (darkness: alpha times `255 − luma`).
+const LIP_CORE: f32 = 0.9;
+/// The tilt term is kept only when it leaves at most this share of the
+/// symmetric curve's weighted squared error.
+const LIP_TILT_GAIN: f64 = 0.5;
 
-/// The closed mouth's parting line, own (3.6): a symmetric parabola
-/// `y = k₀ + k₂·u²`, `u = (x − mouth.cx)/(mouth.w/2)` clamped to `±1` (a
-/// front-facing mouth curves alike on both sides; a tilt term made a small
-/// ring part on a slant), fitted by least squares to each column of the
-/// mouth's landmark box at the mean height of its darkest opaque pixels
-/// (within `LIP_DARK` luma of the darkest), weighted by that darkness. A
-/// drawn mouth line (a smile's curve) parts along itself; a ring or a blob
-/// parts about its middle.
+/// The closed mouth's parting line, own (3.6): a parabola
+/// `y = k₀ + k₁·u + k₂·u²`, `u = (x − mouth.cx)/(mouth.w/2)` clamped to
+/// `±1`, fitted by weighted least squares to one height per column of the
+/// mouth's landmark box: the mean height of the column's darkest pixels,
+/// darkness being alpha times `255 − luma` over every pixel of alpha ≥ 8 (a
+/// faint stroke counts, a light lip under it does not outweigh it by being
+/// opaque). A column weighs its darkest darkness squared, so where a stroke
+/// fades out (silver's, across its middle) the columns where it is clear set
+/// the line, rather than the top of the lip below it. The tilt `k₁` is kept
+/// only when it cuts the weighted squared error to under half the symmetric
+/// curve's: a 3/4-view mouth parts along its slanted stroke, while a small
+/// ring, whose noise a tilt would follow, parts level about its middle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LipLine {
     cx: f32,
     half: f32,
-    k: [f32; 2],
+    k: [f32; 3],
     /// The landmark box's rows: the line stays inside them.
     y0: f32,
     y1: f32,
 }
 
+/// Solves the 3 x 3 system `a · k = b` (Gaussian elimination with partial
+/// pivoting); `None` when it is singular.
+fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for c in 0..3 {
+        let p = (c..3).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))?;
+        if a[p][c].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(c, p);
+        b.swap(c, p);
+        for r in c + 1..3 {
+            let f = a[r][c] / a[c][c];
+            let pivot = a[c];
+            for (v, p) in a[r].iter_mut().zip(pivot).skip(c) {
+                *v -= f * p;
+            }
+            b[r] -= f * b[c];
+        }
+    }
+    let mut k = [0.0; 3];
+    for c in (0..3).rev() {
+        k[c] = (b[c] - (c + 1..3).map(|j| a[c][j] * k[j]).sum::<f64>()) / a[c][c];
+    }
+    k.iter().all(|v| v.is_finite()).then_some(k)
+}
+
 impl LipLine {
     pub fn fit(img: &RgbaImage, mouth: Bounds) -> Self {
         let (cx, half) = (mouth.cx(), (mouth.w() / 2.0).max(0.5));
-        let flat = Self { cx, half, k: [mouth.cy(), 0.0], y0: mouth.y0, y1: mouth.y1 };
-        // Weighted sums for the normal equations on the basis (1, u²).
-        let (mut sw, mut sq, mut sqq, mut sy, mut sqy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        let mut columns = 0;
+        let flat = Self { cx, half, k: [mouth.cy(), 0.0, 0.0], y0: mouth.y0, y1: mouth.y1 };
+        // One (u, height, weight) per column that holds any paint.
+        let mut samples: Vec<(f64, f64, f64)> = Vec::new();
         for x in mouth.x0 as u32..mouth.x1 as u32 {
-            let column: Vec<(f32, u32)> = (mouth.y0 as u32..mouth.y1 as u32)
-                .filter(|&y| opaque(img, x, y))
+            let column: Vec<(f32, f32)> = (mouth.y0 as u32..mouth.y1 as u32)
+                .filter(|&y| x < img.width() && y < img.height() && img.get_pixel(x, y)[3] >= CROP_ALPHA)
                 .map(|y| {
                     let p = img.get_pixel(x, y);
-                    (luma([f32::from(p[0]), f32::from(p[1]), f32::from(p[2])]), y)
+                    let dark =
+                        f32::from(p[3]) / 255.0 * (255.0 - luma([f32::from(p[0]), f32::from(p[1]), f32::from(p[2])]));
+                    (dark, y as f32 + 0.5)
                 })
                 .collect();
-            let Some(l) = column.iter().map(|c| c.0).min_by(f32::total_cmp) else { continue };
+            let Some(top) = column.iter().map(|c| c.0).max_by(f32::total_cmp) else { continue };
+            if top <= 0.0 {
+                continue;
+            }
             // The middle of the column's darkest pixels (a stroke, or both
             // sides of a ring, or all of a flat blob).
-            let dark: Vec<f32> = column.iter().filter(|c| c.0 <= l + LIP_DARK).map(|c| c.1 as f32 + 0.5).collect();
-            let y = f64::from(dark.iter().sum::<f32>() / dark.len() as f32);
-            columns += 1;
+            let core: Vec<f32> = column.iter().filter(|c| c.0 >= LIP_CORE * top).map(|c| c.1).collect();
+            let y = f64::from(core.iter().sum::<f32>() / core.len() as f32);
             let u = f64::from(((x as f32 + 0.5 - cx) / half).clamp(-1.0, 1.0));
-            let (w, q) = (f64::from((255.0 - l).max(1.0)), u * u);
-            (sw, sq, sqq, sy, sqy) = (sw + w, sq + w * q, sqq + w * q * q, sy + w * y, sqy + w * q * y);
+            samples.push((u, y, f64::from(top).powi(2)));
         }
-        let det = sw * sqq - sq * sq;
-        if columns < 3 || det.abs() < 1e-9 * sw * sw.max(1.0) {
+        if samples.len() < 3 {
             return flat;
         }
-        let k2 = (sw * sqy - sq * sy) / det;
-        let k0 = (sy - k2 * sq) / sw;
-        if !(k0.is_finite() && k2.is_finite()) {
-            return flat;
-        }
-        Self { k: [k0 as f32, k2 as f32], ..flat }
+        // Weighted least squares on the basis (1, u, u²), with and without u.
+        let fit = |tilt: bool| -> Option<([f64; 3], f64)> {
+            let basis = |u: f64| [1.0, if tilt { u } else { 0.0 }, u * u];
+            let (mut a, mut b) = ([[0.0f64; 3]; 3], [0.0f64; 3]);
+            for &(u, y, w) in &samples {
+                let e = basis(u);
+                for i in 0..3 {
+                    b[i] += w * e[i] * y;
+                    for j in 0..3 {
+                        a[i][j] += w * e[i] * e[j];
+                    }
+                }
+            }
+            if !tilt {
+                // Without the tilt its row and column are empty; pin k₁ to 0.
+                a[1][1] = 1.0;
+            }
+            let k = solve3(a, b)?;
+            let sse = samples.iter().map(|&(u, y, w)| w * (k[0] + k[1] * u + k[2] * u * u - y).powi(2)).sum();
+            Some((k, sse))
+        };
+        let Some((level, level_sse)) = fit(false) else { return flat };
+        let k = match fit(true) {
+            Some((tilted, sse)) if sse < LIP_TILT_GAIN * level_sse => tilted,
+            _ => level,
+        };
+        Self { k: k.map(|v| v as f32), ..flat }
     }
 
     /// The line's height at canvas `x`.
     pub fn y(&self, x: f32) -> f32 {
         let u = ((x - self.cx) / self.half).clamp(-1.0, 1.0);
-        (self.k[0] + self.k[1] * u * u).clamp(self.y0, self.y1)
+        (self.k[0] + self.k[1] * u + self.k[2] * u * u).clamp(self.y0, self.y1)
     }
 }
 
@@ -355,4 +411,48 @@ fn side_root(lock: &RgbaImage, crop: Bounds, bangs: Option<&RgbaImage>) -> Optio
     (crop.y0 as u32..crop.y1 as u32)
         .find(|&y| (x0..x1).any(|x| opaque(lock, x, y) && !bangs.is_some_and(|b| opaque(b, x, y))))
         .map(|y| y as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use image::Rgba;
+
+    use super::*;
+
+    /// A mouth like silver's after the cleanup: a dark stroke, strong toward
+    /// the corners and faint (alpha 18–90) across the middle, tilted a
+    /// little (3/4 view), over an opaque pink lower lip whose top edge sits
+    /// 2–3 px below the stroke.
+    fn faint_middle_mouth() -> (RgbaImage, Bounds) {
+        let mut img = RgbaImage::new(120, 60);
+        for x in 20..100u32 {
+            let u = (x as f32 + 0.5 - 60.0) / 40.0;
+            // The stroke: a smile curve, its left end 4 px above its right.
+            let stroke = 22.0 + 6.0 * (1.0 - u * u) - 2.0 * u;
+            let faint = (u.abs() / 0.5).min(1.0);
+            let a = (18.0 + faint * (230.0 - 18.0)) as u8;
+            let y = stroke.round() as u32;
+            img.put_pixel(x, y, Rgba([90, 60, 55, a]));
+            img.put_pixel(x, y + 1, Rgba([180, 140, 130, a / 2 + 40]));
+            // The lower lip, opaque pink, from 2 px under the stroke down.
+            let lip_top = y + 2;
+            let lip_bottom = (30.0 + 8.0 * (1.0 - u * u)) as u32;
+            for yy in lip_top..lip_bottom.max(lip_top + 1) {
+                img.put_pixel(x, yy, Rgba([250, 185, 170, 255]));
+            }
+        }
+        let b = crate::raster::alpha_box(&img, OPAQUE_ALPHA).unwrap();
+        (img, b)
+    }
+
+    #[test]
+    fn a_faint_stroke_still_sets_the_lip_line() {
+        let (img, b) = faint_middle_mouth();
+        let lip = LipLine::fit(&img, b);
+        for x in [24.0f32, 40.0, 60.0, 80.0, 96.0] {
+            let u = (x - 60.0) / 40.0;
+            let stroke = 22.0 + 6.0 * (1.0 - u * u) - 2.0 * u + 0.5;
+            assert!((lip.y(x) - stroke).abs() < 1.5, "x {x}: line at {}, stroke at {stroke}", lip.y(x));
+        }
+    }
 }
