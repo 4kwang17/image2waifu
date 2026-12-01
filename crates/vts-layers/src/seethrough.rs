@@ -100,7 +100,7 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
     let to_canvas =
         |x: i64, y: i64| (((x - crop.x0) as f64 * scale).round() as i64, ((y - crop.y0) as f64 * scale).round() as i64);
 
-    let mut merged = BTreeMap::new();
+    let mut merged: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut skipped = Vec::new();
     let mut dropped = Vec::new();
     let mut cleaned = Vec::new();
@@ -156,14 +156,34 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         }
         if let Some(img) = out {
             roles.insert(role, img);
-            merged.insert(role.to_string(), used);
+            merged.entry(role.to_string()).or_default().extend(used);
         }
         Ok::<_, LayersError>(())
     };
 
-    // The bangs first: earwear is judged under them. The face plate carries
-    // the ears: they turn with the face.
-    merge(Role::HairFront, &["front hair", "headwear"], &tags, &mut roles)?;
+    // The bangs first: earwear is judged under them. Their own paint is
+    // recoloured where the picture does not show it before their headwear
+    // goes on top: the picture shows a hat's or a flower's colours, which
+    // would teach the bangs them, and a pin a few pixels off the picture
+    // (which the accessory check allows) would be recoloured as hair. What
+    // the picture can show in front of the bangs: the cleaned headwear, and
+    // a hand or a held object.
+    merge(Role::HairFront, &["front hair"], &tags, &mut roles)?;
+    let bangs = roles.remove(&Role::HairFront);
+    merge(Role::HairFront, &["headwear"], &tags, &mut roles)?;
+    if let Some(mut bangs) = bangs {
+        if let Some(src) = &source {
+            let mut front = tags.coverage(["handwear", "objects"])?;
+            if let Some(headwear) = roles.get(&Role::HairFront) {
+                cover(&mut front, headwear);
+            }
+            note_recolour(Role::HairFront, recolour_unseen(&mut bangs, src, &front), &mut cleaned);
+        }
+        if let Some(headwear) = roles.get(&Role::HairFront) {
+            ops::over(&mut bangs, headwear);
+        }
+        roles.insert(Role::HairFront, bangs);
+    }
     merge(Role::Face, &["face", "ears", "earwear"], &tags, &mut roles)?;
     merge(Role::HairBack, &["back hair"], &tags, &mut roles)?;
     merge(Role::Body, &BODY_TAGS, &tags, &mut roles)?;
@@ -244,27 +264,15 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
 
     // Hair painted in colours the picture shows of it nowhere, where the
     // picture does not show it (See-through's grey behind the face), takes
-    // the hair's own colours.
+    // the hair's own colours (the bangs' were above). Everything else is
+    // drawn in front of the back hair, and glasses, which are not mapped.
     if let Some(src) = &source {
-        for role in [Role::HairBack, Role::HairFront] {
-            // Everything else is drawn in front of the back hair; nothing
-            // mapped here in front of the bangs (their headwear is in them).
-            let mut front = Vec::new();
-            if role == Role::HairBack {
-                for (_, img) in roles.iter().filter(|(r, _)| **r != Role::HairBack) {
-                    cover(&mut front, img);
-                }
-            }
-            let Some(img) = roles.get_mut(&role) else { continue };
-            match recolour_unseen(img, src, &front) {
-                Recolour::Done { moved: 0, .. } => {}
-                Recolour::Done { confirmed, moved } => cleaned.push(format!(
-                    "{role}: {moved} source px the picture does not show, painted far from the {confirmed} px it \
-                     does show, recoloured toward those"
-                )),
-                Recolour::TooFewConfirmed { confirmed } => cleaned
-                    .push(format!("{role}: colours left as they are: the picture confirms only {confirmed} px of it")),
-            }
+        let mut front = tags.coverage(["eyewear"])?;
+        for (_, img) in roles.iter().filter(|(r, _)| **r != Role::HairBack) {
+            cover(&mut front, img);
+        }
+        if let Some(img) = roles.get_mut(&Role::HairBack) {
+            note_recolour(Role::HairBack, recolour_unseen(img, src, &front), &mut cleaned);
         }
     }
 
@@ -374,6 +382,20 @@ fn cover(guard: &mut Vec<u8>, img: &RgbaImage) {
     }
     for (g, p) in guard.iter_mut().zip(img.pixels()) {
         *g = (*g).max(p[3]);
+    }
+}
+
+/// Notes in the report what [`recolour_unseen`] did to `role`.
+fn note_recolour(role: Role, done: Recolour, cleaned: &mut Vec<String>) {
+    match done {
+        Recolour::Done { moved: 0, .. } => {}
+        Recolour::Done { confirmed, moved } => cleaned.push(format!(
+            "{role}: {moved} source px the picture does not show, painted far from the {confirmed} px it does \
+             show, recoloured toward those"
+        )),
+        Recolour::TooFewConfirmed { confirmed } => {
+            cleaned.push(format!("{role}: colours left as they are: the picture confirms only {confirmed} px of it"))
+        }
     }
 }
 
@@ -563,6 +585,24 @@ mod tests {
         let err = map_dir(&dir, Options::default()).unwrap_err();
         fs::remove_dir_all(&dir).unwrap();
         assert!(err.to_string().contains("no face layer"), "{err}");
+    }
+
+    #[test]
+    fn the_bangs_headwear_is_never_recoloured_as_hair() {
+        // Regression: the headwear was merged into the bangs before they
+        // were recoloured, so a pearl pin the accessory check keeps 3 px off
+        // the picture (the recolour's reach is 2) was painted over as hair.
+        let dir = temp("pearl");
+        let bangs = [(140, 80, 260, 130)];
+        let pearl = [(200, 90, 204, 94)];
+        picture(&dir, &[(&bangs, [200, 200, 220]), (&[(203, 90, 207, 94)], [250, 250, 250])]);
+        blob(&pearl, [250, 250, 250]).save(dir.join("headwear.png")).unwrap();
+        let (set, report) = map_dir(&dir, Options { width: 300 }).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(report.dropped.is_empty(), "{:?}", report.dropped);
+        assert_eq!(report.merged["hair_front"], ["front hair", "headwear"]);
+        // Canvas px = source px - (50, 10).
+        assert_eq!(set.get(Role::HairFront).unwrap().get_pixel(150, 80), &Rgba([250, 250, 250, 255]));
     }
 
     #[test]

@@ -579,22 +579,45 @@ paint the picture never showed; `mapping.json` lists what it did (`dropped`,
   paints each layer whole and filled the sample's hidden back hair with
   grey. For `hair_back` and `hair_front` (`recolour.rs`), a solid pixel
   (alpha ≥ 200) is **confirmed** when nothing drawn in front of the layer
-  (every other role, for the back hair) has alpha ≥ 128 within 2 px and the
-  picture holds a colour within RGB distance 36 within 2 px. The layer's
-  own colours are learnt from confirmed pixels where the picture is smooth
-  (5 × 5 luma deviation under 16: antialiased line art confirms a little
-  of every grey), trimmed to their 3rd–97th brightness percentiles
-  (sample: luma 31–65; silver 131–229), with their hue (colour less luma)
-  per luma bin. Every unconfirmed solid pixel moves toward them by how far
-  its luma lies above that range (fully from 16 over), far below it (from
-  40 under, so dark line art in hidden strands stays) or its hue from theirs
-  while it is greyer (12–24 away; a more colourful pixel is an ornament,
-  silver's flowers under the bangs), with the translucent fringe within
-  2 px of moved pixels. The movers take the confirmed colour of the same
-  brightness rank, so painted strands keep their shading. `mapping.json`
-  says what moved: the sample's back hair 82 982 source px (of 1879
-  confirmed), silver's 21 930 (hidden bright highlights under the bangs,
-  toned down slightly) and 620 of its bangs.
+  (every other role and glasses, for the back hair; the cleaned headwear, a
+  hand or a held object, for the bangs) has alpha ≥ 128 within 2 px and the
+  picture holds a colour within RGB distance 36 within 2 px. The bangs are
+  recoloured before their headwear goes on top, so a hat or a flower never
+  teaches them its colours and a pin the accessory check keeps 3 px off the
+  picture is never recoloured as hair. The layer's own colours are learnt
+  from confirmed pixels where the picture is smooth (5 × 5 luma deviation
+  under 16: antialiased line art confirms a little of every grey), trimmed
+  to their 3rd–97th brightness percentiles (sample: luma 31–65; silver
+  131–229), with their hue (colour less luma) per luma bin. An unconfirmed
+  solid pixel moves toward them by how far its luma lies above that range
+  (fully from 16 over), below it (fully from 40 under) or its hue from
+  theirs (12–24 away), but only while it is greyer than their hue at its
+  luma (4 under its norm, none from 8 over; at least norm 12 counts as
+  grey, since the sample's black hair has 1.6 and its fill 3): a more
+  colourful pixel, at any brightness, is an ornament (silver's flowers, a
+  red pin on lavender hair); and not when it is as dark as line art below
+  the range (none under luma 48, or the range's bottom less 24 on darker
+  hair, fully from 24 above that), so dark line art in hidden strands
+  stays. The translucent fringe within 2 px of moved pixels moves too. A
+  mover inside the range keeps its luma and takes the confirmed hue there;
+  the movers above it take the confirmed colour of their brightness rank
+  among themselves over the top `reach` of the trimmed colours, `reach`
+  rising (smoothstep) from none where their median lies a quarter of the
+  range's width over its top to all of it a whole width over (the sample's
+  fill, two widths over, keeps its shading over the whole range; silver's
+  hidden highlights, a tenth over, stay at its top), and those below
+  likewise at the bottom. *(Revised after review: the ornament guard
+  spared only the hue term, so a red pin darker than lavender hair or a
+  gold one brighter was painted over; every pixel 40 under the range moved
+  fully, line art most; every mover took the colour of its rank among all
+  movers, so a hidden highlight just over the hair's brightest spread over
+  the whole range, its edge turning into the darkest shadow, a dark ring;
+  and the bangs learnt their colours with their headwear in them.)*
+  `mapping.json` says what moved: the sample's back hair 83 363 source px
+  (of 1879 confirmed), silver's 21 843 (hidden bright highlights under the
+  bangs, toned down slightly; its line art now stays) and 2217 of its bangs
+  (620 before; of the 1446 that change, 659 lie under the flowers, which
+  go on top afterwards).
 
 ### 3.2 Measurements
 
@@ -1665,3 +1688,10 @@ on the plate instead of moving with the feature; a closed or hidden eye (a
 wink, an eyepatch) leaves no second eye white, and both are required; an
 accessory the bangs partly hide in the picture keeps only its visible part,
 drawn over the bangs, where an occlusion part could keep it behind them.
+Recolouring hidden hair (3.1) tells See-through's grey fill from hair by
+colour alone: a white or grey ornament the picture hides (a ribbon, pearls,
+a silver pin) is as neutral as the fill and takes the hair's colours, and
+so does the hidden inner colour of two-tone hair when it is greyer than the
+outer colour the picture shows (a more colourful one is spared as an
+ornament); a shape cue, or the wizard showing which pixels were recoloured
+for the user to undo, would tell them apart.

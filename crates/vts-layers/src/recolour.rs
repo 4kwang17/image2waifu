@@ -11,13 +11,19 @@
 //! source picture confirms (nothing drawn in front covers them, their
 //! colour appears in the picture at or next to them, and the picture is
 //! smooth there, not line art), trimmed to the bulk of their brightness,
-//! and moves every solid pixel the picture does not confirm whose
-//! brightness lies above that range (or far below it), or whose hue differs
-//! from theirs at its brightness, toward them, with the translucent fringe
-//! beside such pixels. The movers are matched by brightness rank (the
-//! darkest takes the darkest confirmed colour, and so on), so the painted
-//! strands keep their shading. A pixel is moved by how far it lies, so no
-//! edge appears where recolouring starts, and line art and the layer's
+//! and moves every solid pixel the picture does not confirm that is no more
+//! colourful than they are (the fill is grey; a more colourful pixel is an
+//! ornament) and whose brightness lies above that range (or below it, but
+//! not as dark as line art), or whose hue differs from theirs at its
+//! brightness, toward them, with the translucent fringe beside such pixels.
+//! A mover inside the range keeps its brightness and takes the hue there;
+//! the movers above it are matched by brightness rank to the top of the
+//! confirmed colours, over as much of them as they lie above the range as a
+//! whole (all of them for a fill painted far off the hair's colours, which
+//! so keeps its shading; a sliver for highlights just over the hair's
+//! brightest, whose edges would otherwise turn dark), and those below
+//! likewise to the bottom. A pixel is moved by how far it lies, so no edge
+//! appears where recolouring starts, and line art and the layer's
 //! antialiased outline stay.
 //!
 //! This design's own; `docs/design/rig.md` 3.1 describes it.
@@ -50,15 +56,29 @@ const TRIM_HI: f32 = 0.97;
 const BINS: usize = 32;
 /// An unconfirmed pixel moves as far as its luma lies above the trimmed
 /// range (all the way from `LUMA_OVER` levels over), below it (from
-/// `LUMA_UNDER` under: dark line art in hidden strands stays), or its hue
-/// (colour less luma) from the confirmed hue at its luma (all the way from
-/// `HUE_TO` on, none below `HUE_FROM`) while it is greyer than that hue: a
-/// more colourful pixel is an ornament (silver's hair flowers under the
-/// bangs), not the grey a decomposition fills hidden hair with.
+/// `LUMA_UNDER` under), or its hue (colour less luma) from the confirmed
+/// hue at its luma (all the way from `HUE_TO` on, none below `HUE_FROM`);
+/// but only while it is greyer than the confirmed hue at its luma (a more
+/// colourful pixel, whatever its brightness, is an ornament: silver's hair
+/// flowers under the bangs, a red pin on lavender hair, not the grey a
+/// decomposition fills hidden hair with), and not when it is as dark as
+/// line art below the range: none under `LINE_ART` luma (or the range's
+/// bottom less `LINE_ART_RAMP`, on darker hair), rising over the next
+/// `LINE_ART_RAMP`, so dark line art in hidden strands stays.
+/// A pixel is more colourful than the hair (an ornament) from 8 over the
+/// norm of the confirmed hue at its luma, or of `ORNAMENT_CHROMA` on more
+/// neutral hair, and greyer from 4 under it (the sample's black hair has a
+/// hue of norm 1.6 and its grey fill one of 3).
+const ORNAMENT_CHROMA: f32 = 12.0;
 const LUMA_OVER: f32 = 16.0;
 const LUMA_UNDER: f32 = 40.0;
+const LINE_ART: f32 = 48.0;
+const LINE_ART_RAMP: f32 = 24.0;
 const HUE_FROM: f32 = 12.0;
 const HUE_TO: f32 = 24.0;
+/// See [`recolour_unseen`]'s targets: movers whose median lies within this
+/// share of the range's width outside it stay at its end.
+const REACH_FROM: f32 = 0.25;
 /// A translucent pixel (whose straight colour the picture cannot judge)
 /// moves only beside a moved solid pixel, within this many pixels.
 const FRINGE: i64 = 2;
@@ -184,15 +204,18 @@ pub(crate) fn recolour_unseen(layer: &mut RgbaImage, source: &RgbaImage, cover: 
         let b = bin(l.clamp(lo, hi));
         filled.iter().min_by_key(|(fb, _)| fb.abs_diff(b)).map_or([0.0; 3], |f| f.1)
     };
+    let line_art = (LINE_ART + LINE_ART_RAMP).min(lo);
     let weight = |c: [f32; 3]| {
         let l = luma(c);
         let over = smoothstep(0.0, LUMA_OVER, l - hi);
         let under = smoothstep(0.0, LUMA_UNDER, lo - l);
         let (own, theirs) = (hue(c), hue_at(l));
         let norm = |h: [f32; 3]| (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt();
-        let greyer = smoothstep(norm(theirs) + 8.0, norm(theirs) - 4.0, norm(own));
-        let off = smoothstep(HUE_FROM, HUE_TO, dist(own, theirs)) * greyer;
-        over.max(under).max(off)
+        let top = norm(theirs).max(ORNAMENT_CHROMA);
+        let greyer = smoothstep(top + 8.0, top - 4.0, norm(own));
+        let off = smoothstep(HUE_FROM, HUE_TO, dist(own, theirs));
+        let drawn = smoothstep(line_art - LINE_ART_RAMP, line_art, l);
+        over.max(under).max(off) * greyer * drawn
     };
     // Every solid pixel the picture does not confirm, by how far it lies;
     // then the translucent fringe beside them.
@@ -232,15 +255,44 @@ pub(crate) fn recolour_unseen(layer: &mut RgbaImage, source: &RgbaImage, cover: 
             }
         }
     }
-    // Brightness rank among the movers -> the trimmed confirmed colour of
-    // the same rank.
-    let mut order: Vec<usize> = (0..movers.len()).collect();
-    order.sort_by(|&a, &b| movers[a].2.total_cmp(&movers[b].2));
+    // Each mover's target: inside the range, its own luma with the
+    // confirmed hue there; above it, the confirmed colour of its brightness
+    // rank among the movers above, over the top `reach` of the trimmed
+    // colours, `reach` rising (smoothstep) from none where their median lies
+    // a quarter of the range's width over its top to all of it a whole width
+    // or more over: a fill painted far off keeps its shading over the whole
+    // range (the sample's grey, two widths over its black hair), highlights
+    // just over the top stay near it (silver's, a tenth of a width over);
+    // below it, likewise at the bottom.
+    let mut targets: Vec<[f32; 3]> = vec![[0.0; 3]; movers.len()];
+    let (mut above, mut below) = (Vec::new(), Vec::new());
+    for (i, &(_, _, l, _)) in movers.iter().enumerate() {
+        if l > hi {
+            above.push(i);
+        } else if l < lo {
+            below.push(i);
+        } else {
+            let h = hue_at(l);
+            targets[i] = [l + h[0], l + h[1], l + h[2]];
+        }
+    }
     let last = (trimmed.len() - 1) as f32;
-    let span = (movers.len().max(2) - 1) as f32;
-    for (rank, &i) in order.iter().enumerate() {
-        let (x, y, _, wgt) = movers[i];
-        let target = trimmed[((rank as f32 / span) * last).round() as usize];
+    let width = (hi - lo).max(1.0);
+    for (side, up) in [(&mut above, true), (&mut below, false)] {
+        if side.is_empty() {
+            continue;
+        }
+        side.sort_by(|&a, &b| movers[a].2.total_cmp(&movers[b].2));
+        let median = movers[side[side.len() / 2]].2;
+        let reach = smoothstep(REACH_FROM * width, width, if up { median - hi } else { lo - median });
+        let n = side.len() as f32;
+        for (rank, &i) in side.iter().enumerate() {
+            let r = (rank as f32 + 0.5) / n;
+            let q = if up { 1.0 - reach * (1.0 - r) } else { reach * r };
+            targets[i] = trimmed[(q * last).round() as usize];
+        }
+    }
+    for (&(x, y, _, wgt), target) in movers.iter().zip(&targets) {
         let p = layer.get_pixel_mut(x, y);
         for k in 0..3 {
             let v = f32::from(p[k]) * (1.0 - wgt) + target[k] * wgt;
@@ -333,6 +385,95 @@ mod tests {
         let p = layer.get_pixel(10, 50);
         assert!(p[2] > p[1] + 15, "the grey took the hair's hue: {p:?}");
         assert_eq!(layer.get_pixel(50, 50), &Rgba(PINK));
+    }
+
+    /// Lavender hair shaded over luma 165..215 down its columns, the top
+    /// half shown by the picture, the bottom half hidden behind skin and
+    /// painted with `hidden` (by column).
+    fn lavender(hidden: impl Fn(u32) -> Rgba<u8>) -> (RgbaImage, RgbaImage, Vec<u8>) {
+        let shaded = |x: u32| {
+            let t = (x % 20) as f32 / 19.0;
+            let c = [180.0, 160.0, 205.0].map(|v: f32| (v + 55.0 * t - 15.0).round() as u8);
+            Rgba([c[0], c[1], c[2], 255])
+        };
+        let layer = RgbaImage::from_fn(60, 60, |x, y| if y < 30 { shaded(x) } else { hidden(x) });
+        let source = RgbaImage::from_fn(60, 60, |x, y| if y < 30 { shaded(x) } else { Rgba(SKIN) });
+        let cover = (0..60 * 60).map(|i| if i / 60 >= 30 { 255 } else { 0 }).collect();
+        (layer, source, cover)
+    }
+
+    #[test]
+    fn a_hidden_ornament_brighter_or_darker_than_the_hair_keeps_its_colours() {
+        // Regression: only the hue term spared a colourful pixel, so a red
+        // ornament darker than lavender hair (or a coloured one brighter)
+        // was painted over in the hair's colours. The grey fill beside it
+        // still moves.
+        const RED: [u8; 4] = [230, 90, 120, 255];
+        const GOLD: [u8; 4] = [255, 240, 120, 255];
+        let (mut layer, source, cover) = lavender(|x| match x {
+            0..20 => Rgba(RED),
+            20..40 => Rgba(GOLD),
+            _ => Rgba([120, 120, 120, 255]),
+        });
+        recolour_unseen(&mut layer, &source, &cover);
+        assert_eq!(layer.get_pixel(10, 50), &Rgba(RED));
+        assert_eq!(layer.get_pixel(30, 50), &Rgba(GOLD));
+        let p = layer.get_pixel(50, 50);
+        assert!(luma(rgb(p)) > 150.0 && p[2] > p[1] + 15, "the grey took the hair's colours: {p:?}");
+    }
+
+    #[test]
+    fn dark_line_art_in_hidden_strands_stays() {
+        // Regression: everything 40 levels under the hair's range moved
+        // fully, so the darkest pixels, line art, moved the most and a hidden
+        // strand's outline was lost.
+        const STROKE: [u8; 4] = [45, 35, 55, 255];
+        let (mut layer, source, cover) =
+            lavender(|x| if x % 10 == 0 { Rgba(STROKE) } else { Rgba([120, 118, 122, 255]) });
+        recolour_unseen(&mut layer, &source, &cover);
+        assert_eq!(layer.get_pixel(20, 50), &Rgba(STROKE));
+        assert!(luma(rgb(layer.get_pixel(25, 50))) > 150.0, "{:?}", layer.get_pixel(25, 50));
+    }
+
+    #[test]
+    fn a_hidden_highlight_keeps_its_brightness() {
+        // Regression: every mover took the confirmed colour of its rank
+        // among all movers, so a hidden highlight just over the hair's
+        // brightest spread over the whole range, its edge turning into the
+        // hair's darkest shadow: a dark ring. A neutral highlight rising
+        // from just over the range (luma 159..208) to 236, hidden, beside
+        // the hair: it stays near the hair's brightest, its order kept.
+        let (mut layer, source, cover) = lavender(|x| {
+            let v = (212.0 + 24.0 * x as f32 / 59.0).round() as u8;
+            Rgba([v, v, v, 255])
+        });
+        let before = layer.clone();
+        recolour_unseen(&mut layer, &source, &cover);
+        for x in 0..60 {
+            let (was, now) = (luma(rgb(before.get_pixel(x, 50))), luma(rgb(layer.get_pixel(x, 50))));
+            assert!(now > 200.0 && now <= was + 0.5, "x {x}: luma {was} -> {now}");
+            if x > 0 {
+                assert!(now >= luma(rgb(layer.get_pixel(x - 1, 50))) - 0.5, "x {x}: order kept");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_patch_off_the_hairs_hue_keeps_its_brightness() {
+        // A neutral patch inside the hair's brightness range takes the hue
+        // there and keeps its own luma (a rank among all movers moved it to
+        // whatever brightness its rank fell on).
+        let (mut layer, source, cover) = lavender(|x| {
+            let v = 170 + (x % 20) as u8 * 2;
+            Rgba([v, v, v, 255])
+        });
+        let before = layer.clone();
+        recolour_unseen(&mut layer, &source, &cover);
+        for x in 0..60 {
+            let (was, now) = (luma(rgb(before.get_pixel(x, 50))), luma(rgb(layer.get_pixel(x, 50))));
+            let p = layer.get_pixel(x, 50);
+            assert!((now - was).abs() < 2.0 && p[2] > p[1] + 15, "x {x}: {was} -> {now}, {p:?}");
+        }
     }
 
     #[test]
