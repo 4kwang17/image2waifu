@@ -148,7 +148,10 @@ An `Endpoint` is a base URL (usually ending in `/v1`; a URL ending in
 `Provider` knows the usual base URLs and key variables of Ollama
 (`:11434/v1`), LM Studio (`:1234/v1`), llama.cpp (`:8080/v1`), vLLM
 (`:8000/v1`), OpenRouter, OpenAI and Gemini's OpenAI-compatible endpoint
-(`.../v1beta/openai`).
+(`.../v1beta/openai`). Ollama's OpenAI endpoint uses the model's default
+context length, which the API cannot set, and silently cuts a longer
+prompt: a draft takes about 2.5k prompt tokens with the picture and up to
+4096 out, so Ollama should run with `OLLAMA_CONTEXT_LENGTH=8192` or more.
 
 Requests are `POST {base}/chat/completions` with `model`, `messages`,
 `temperature`, the length limit, `response_format` and `stream`. A message
@@ -476,7 +479,11 @@ history.
   project's card from its picture (or takes `--card FILE`) through the
   project boundary (`docs/design/app.md` 2.5).
 - The wizard's persona step (`docs/design/app.md` 3.2) drafts, edits,
-  rewrites one field and approves the card in `vts-studio`.
+  rewrites one field and approves the card in `vts-studio`. A draft that
+  stays invalid opens unsaved in the editor with each issue under its
+  field (an issue no section holds, such as the header or the language, at
+  the top), to be finished by hand and saved before a part is rewritten
+  (6).
 - `cargo run -p vts-persona --example persona -- draft --image P --out
   card.json [--name N] [--vibe V] [--lang ko|ja]`, `refine --card C --field
   speech_ko.examples --feedback "..."`, `chat --card C [--lang ja]`, `prompt`,
@@ -554,4 +561,42 @@ a black-haired girl in glasses, drafted in Japanese):
   before TTS (the voice stage's text normalisation).
 - Cards in other languages (`Language` is Korean and Japanese only).
 - A script check for the descriptive fields (concept, backstory,
-  appearance), which a small model sometimes writes in English.
+  appearance), which a small model sometimes writes in English. Inline
+  instructions in that text (drafted from a picture, or in a card someone
+  else wrote) reach the chat prompt on one line; the user's review of the
+  card is the guard until then.
+- Rewriting a part of an unfinished draft in the wizard: its rewrite job
+  refines the saved card, so a draft is finished by hand first. The CLI
+  refines an unfinished card (`vts persona refine CARD.invalid.json`).
+- The token estimate per tokenizer: 1.5 tokens per Hangul, kana or kanji
+  errs high for Qwen (measured 54 against 82 for a Korean sample) but low
+  for byte-level vocabularies that spend 2 to 3 tokens on a syllable; a
+  setting, or learning the ratio from `usage.prompt_tokens`, would fit
+  them. Until then lower `context_budget` for such a model.
+- Reasoning models (OpenAI o-series and gpt-5, Gemini 2.5, Qwen3 thinking)
+  spend `max_tokens` on reasoning too: a draft can end `NoJson` cut off at
+  4096 and a chat reply come back empty (it is then taken back, 4.2). A
+  larger limit, or `reasoning_effort`, for such models.
+- A `</think>` with no opening tag in a streamed reply (a server template
+  that opens the block itself and returns the thoughts as content): the
+  parser has spoken the thoughts by the time it sees the end. Such servers
+  should split reasoning out (`reasoning_content`); `strip_think` keeps it
+  out of the history and of structured replies.
+- Japanese quoted speech that runs straight on (`「おはよう！」今日も…`) stays
+  one chunk, by the rule that keeps `「行こう。」って` whole.
+- Unicode normalisation: lengths count characters, so a card typed in
+  decomposed Hangul (NFD) counts two or three per syllable against the
+  tight limits, and particles cannot read its final consonant.
+- Caps on what a misbehaving server can make the client buffer (a body,
+  an SSE line), and `Retry-After` given as an HTTP date (ignored now: the
+  client backs off on its own).
+- A strict-mode schema without `minItems`/`maxItems` for a server that
+  refuses them: such a rejection names the schema, so the client falls
+  back to `json_object` and remembers it, losing constrained decoding.
+- For the web app, also: `Transport::sleep` blocks by default (a wasm
+  transport overrides it), and the helpers a fetch client would share
+  (`WireOptions`, `unsupported_param`, `ApiKey::redact`, tidying) are
+  crate-private until it exists.
+- AIRI's notice in a standalone `vts-persona` package: the license text is
+  in the repository's `third_party/licenses`, which `cargo package` of the
+  crate alone would not carry.

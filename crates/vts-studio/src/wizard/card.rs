@@ -71,6 +71,12 @@ impl Editor {
         });
         let schema = card_schema(self.language());
         let Schema::Object { properties, .. } = &schema else { return };
+        // What no section shows (the header, the language, a card that does
+        // not read) is shown here, or Save would be off with no reason given.
+        let sections: Vec<&str> = properties.iter().map(|(key, _)| *key).collect();
+        for issue in issues_outside(&self.issues, &sections) {
+            ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {issue}"));
+        }
         for (key, node) in properties {
             let slot = self.value.as_object_mut().map(|o| o.entry(*key).or_insert(Value::Null));
             let Some(slot) = slot else { continue };
@@ -113,6 +119,16 @@ fn issues_within<'a>(issues: &'a [String], path: &'a str) -> impl Iterator<Item 
         let inside = at == path || at.strip_prefix(path).is_some_and(|rest| rest.starts_with(['.', '[']));
         inside.then_some(message)
     })
+}
+
+/// The issues no section in `sections` holds, whole (`format: ...`,
+/// `default_language: unknown variant ...`, or an error with no path).
+fn issues_outside<'a>(issues: &'a [String], sections: &[&str]) -> Vec<&'a str> {
+    issues
+        .iter()
+        .filter(|issue| !sections.iter().any(|key| issues_within(std::slice::from_ref(issue), key).next().is_some()))
+        .map(String::as_str)
+        .collect()
 }
 
 /// The issues at exactly `path` or one of its list lines (`[2]: ...`).
@@ -303,6 +319,21 @@ mod tests {
         );
         assert_eq!(issues_at(&issues, "speech_ja.first_person"), ["it is empty"]);
         assert!(issues_at(&issues, "speech_ja").is_empty());
+    }
+
+    #[test]
+    fn issues_outside_the_sections_are_found() {
+        let issues = vec![
+            "format: expected \"vts-persona\", found \"x\"".to_owned(),
+            "speech_ko.examples[1]: write it in Korean".to_owned(),
+            "default_language: unknown variant `fr`, expected `ko` or `ja`".to_owned(),
+            "invalid type: map, expected a string".to_owned(),
+            "voice: expected an object".to_owned(),
+        ];
+        assert_eq!(
+            issues_outside(&issues, &["speech_ko", "voice"]),
+            [issues[0].as_str(), issues[2].as_str(), issues[3].as_str()]
+        );
     }
 
     #[test]

@@ -105,8 +105,16 @@ impl Open {
             if ui.add_enabled(idle && saved && ready, egui::Button::new("Rewrite")).clicked() {
                 intents.push(Intent::RewriteCard);
             }
-            if !saved && self.persona.editor.is_some() {
-                ui.weak("Save or discard your edits first.");
+            match &self.persona.editor {
+                // The LLM rewrites the saved card (`vts persona refine` also
+                // takes an unfinished one).
+                Some(editor) if editor.fingerprint.is_none() => {
+                    ui.weak("Fix the draft's problems in the editor and save it; then a part can be rewritten.");
+                }
+                Some(_) if !saved => {
+                    ui.weak("Save or discard your edits first.");
+                }
+                _ => {}
             }
         });
         ui.separator();
