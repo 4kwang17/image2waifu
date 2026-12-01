@@ -1,10 +1,14 @@
 //! An incremental server-sent events parser (the subset chat completion
 //! streams use): `data:` and `event:` fields, `:` comments, events ended by
-//! a blank line, lines ended by `\n` or `\r\n`. Bytes may arrive split
-//! anywhere, even inside a UTF-8 character.
+//! a blank line, lines ended by `\n` or `\r\n`, a byte order mark before
+//! the first line. Bytes may arrive split anywhere, even inside a UTF-8
+//! character.
+
+use serde_json::Value;
 
 use super::error::LlmError;
-use super::wire::{StreamEvent, parse_stream_data};
+use super::types::ApiKey;
+use super::wire::{StreamEvent, message_of, parse_stream_data_keyed, quote};
 
 /// One dispatched event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +24,8 @@ pub struct SseParser {
     data: String,
     has_data: bool,
     event: Option<String>,
+    /// A line has been read (a byte order mark can only precede the first).
+    started: bool,
 }
 
 impl SseParser {
@@ -56,6 +62,8 @@ impl SseParser {
     }
 
     fn line_done(&mut self, line: &str, out: &mut Vec<SseEvent>) {
+        let line = if self.started { line } else { line.strip_prefix('\u{FEFF}').unwrap_or(line) };
+        self.started = true;
         if line.is_empty() {
             self.dispatch(out);
             return;
@@ -90,16 +98,30 @@ impl SseParser {
 }
 
 /// SSE parsing plus the chat completion payloads: bytes in, text deltas
-/// out. Nothing is decoded after `[DONE]` or after an error.
+/// out. Nothing is decoded after `[DONE]` or after an error. Events with
+/// no data (keep-alives) and named events other than `message` and
+/// `error` (`event: ping`) are skipped. A refusal (OpenAI's
+/// `delta.refusal`) in a reply with no answer text ends it as
+/// [`LlmError::Refusal`].
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     sse: SseParser,
     done: bool,
+    /// Masked in the server's words quoted in errors.
+    key: Option<ApiKey>,
+    refusal: String,
+    answered: bool,
 }
 
 impl StreamDecoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Masks `key` in every server message an error quotes.
+    pub fn with_api_key(mut self, key: Option<ApiKey>) -> Self {
+        self.key = key;
+        self
     }
 
     /// Whether `data: [DONE]` (or an error) ended the stream.
@@ -116,7 +138,12 @@ impl StreamDecoder {
     /// The end of the body.
     pub fn finish(&mut self) -> Vec<Result<StreamEvent, LlmError>> {
         let events = self.sse.finish();
-        self.decode(events)
+        let mut out = self.decode(events);
+        if !self.done {
+            self.done = true;
+            self.refused(&mut out);
+        }
+        out
     }
 
     fn decode(&mut self, events: Vec<SseEvent>) -> Vec<Result<StreamEvent, LlmError>> {
@@ -125,16 +152,34 @@ impl StreamDecoder {
             if self.done {
                 break;
             }
-            if event.event.as_deref() == Some("error") {
-                self.done = true;
-                out.push(Err(LlmError::Stream(event.data)));
-                break;
+            match event.event.as_deref() {
+                None | Some("message") => {}
+                Some("error") => {
+                    self.done = true;
+                    out.push(Err(LlmError::Stream(self.error_text(&event.data))));
+                    break;
+                }
+                Some(_) => continue, // `ping` and the like
             }
-            match parse_stream_data(&event.data) {
+            if event.data.trim().is_empty() {
+                continue;
+            }
+            match parse_stream_data_keyed(&event.data, self.key.as_ref()) {
                 Ok(parsed) => {
                     for e in parsed {
-                        self.done |= e == StreamEvent::Done;
-                        out.push(Ok(e));
+                        match e {
+                            StreamEvent::Refusal(text) => self.refusal.push_str(&text),
+                            StreamEvent::Done => {
+                                self.done = true;
+                                if !self.refused(&mut out) {
+                                    out.push(Ok(StreamEvent::Done));
+                                }
+                            }
+                            e => {
+                                self.answered |= matches!(e, StreamEvent::Delta(_));
+                                out.push(Ok(e));
+                            }
+                        }
                     }
                 }
                 Err(e) => {
@@ -144,6 +189,25 @@ impl StreamDecoder {
             }
         }
         out
+    }
+
+    /// At the end of the reply: the refusal, if that is all it said.
+    fn refused(&mut self, out: &mut Vec<Result<StreamEvent, LlmError>>) -> bool {
+        let refused = !self.answered && !self.refusal.trim().is_empty();
+        if refused {
+            out.push(Err(LlmError::Refusal(std::mem::take(&mut self.refusal))));
+        }
+        refused
+    }
+
+    /// The message of an `event: error`: its JSON message if it is JSON,
+    /// else the text, with the key masked.
+    fn error_text(&self, data: &str) -> String {
+        let message = match serde_json::from_str::<Value>(data) {
+            Ok(value) => message_of(value.get("error").filter(|e| !e.is_null()).unwrap_or(&value)),
+            Err(_) => data.trim().to_owned(),
+        };
+        quote(&message, self.key.as_ref(), 500)
     }
 }
 
@@ -207,5 +271,43 @@ mod tests {
         assert!(d.is_done());
         let mut d = StreamDecoder::new();
         assert!(matches!(d.push(b"data: {oops\n\n").as_slice(), [Err(LlmError::InvalidResponse(_))]));
+    }
+
+    #[test]
+    fn keep_alives_and_other_events_are_skipped() {
+        let delta = |t: &str| Ok(StreamEvent::Delta(t.into()));
+        let mut d = StreamDecoder::new();
+        let events = d.push(
+            "\u{FEFF}data:\n\nevent: ping\ndata: ok\n\ndata: \n\nevent: message\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"
+                .as_bytes(),
+        );
+        assert_eq!(events, [delta("a")]);
+        // A byte order mark before the first field.
+        let mut d = StreamDecoder::new();
+        let mut events = d.push(&"\u{FEFF}data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n".as_bytes()[..2]);
+        events.extend(d.push(&"\u{FEFF}data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n".as_bytes()[2..]));
+        assert_eq!(events, [delta("b")]);
+    }
+
+    #[test]
+    fn a_refusal_with_no_answer_is_an_error() {
+        let refusal = |t: &str| format!("data: {{\"choices\":[{{\"delta\":{{\"refusal\":\"{t}\"}}}}]}}\n\n");
+        let mut d = StreamDecoder::new();
+        let mut events = d.push(refusal("I can't ").as_bytes());
+        events.extend(d.push(refusal("help with that.").as_bytes()));
+        events.extend(d.push(b"data: [DONE]\n\n"));
+        assert_eq!(events, [Err(LlmError::Refusal("I can't help with that.".into()))]);
+        // Without [DONE], at the end of the body.
+        let mut d = StreamDecoder::new();
+        let mut events = d.push(refusal("no").as_bytes());
+        events.extend(d.finish());
+        assert_eq!(events, [Err(LlmError::Refusal("no".into()))]);
+    }
+
+    #[test]
+    fn error_events_quote_the_message_with_the_key_masked() {
+        let mut d = StreamDecoder::new().with_api_key(Some(ApiKey::new("sk-secret-1")));
+        let events = d.push(b"event: error\ndata: {\"error\":{\"message\":\"bad key sk-secret-1\"}}\n\n");
+        assert_eq!(events, [Err(LlmError::Stream("bad key ***".into()))]);
     }
 }

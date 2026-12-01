@@ -148,7 +148,8 @@ shrinks the longer side to 768 px and encodes a JPEG.
 What a server turns down is learnt once per client: OpenAI's own API gets
 `max_completion_tokens` instead of `max_tokens` from the start; a 400 that
 names `max_tokens` or `temperature` as unsupported switches or drops it and
-resends.
+resends. Each is learnt once and only when the request carried it, so a
+model that turns down both gets there in two resends and nothing loops.
 
 ### 2.3 Errors, retries and timeouts
 
@@ -159,16 +160,17 @@ Gemini's list form, OpenRouter's `metadata.raw`) and names, in this order:
 | `LlmError` | When |
 |---|---|
 | `Auth` | 401, 403 |
-| `NoVision` | the request had an image and the message says images are not supported (llama.cpp without mmproj, vLLM "not a multimodal model", OpenAI "image_url is only supported by certain models", LM Studio) — at any status, so a 500 is not retried |
+| `NoVision` | the request had an image and the message says images are not supported (llama.cpp without mmproj, vLLM "not a multimodal model", OpenAI "image_url is only supported by certain models", LM Studio) — at any status but 429 and 502-504, so llama.cpp's 500 is not retried; a 5xx must say so outright ("not supported", "mmproj"): a busy server "unable to process image" is retried |
 | `ResponseFormatRejected` | the request had a `response_format` and the message names it, a schema or a grammar |
-| `ModelNotFound` | `model_not_found`, or the message pairs "model" with "not found" / "does not exist" / "not a valid model" / "try pulling", or a 404 naming the model; the client then lists `GET /models` into the error ("the server offers: ...") |
+| `ModelNotFound` | a 4xx (not 429) with `model_not_found`, or a message that pairs "model" with "not found" / "does not exist" / "not a valid model" / "try pulling", or a 404 naming the model; the client then lists `GET /models` into the error ("the server offers: ..."). A 503 "the model is not available right now" is a busy server |
 | `EndpointNotFound` | another 404: the base URL is wrong |
 | `ContextTooLong` | "context length", "maximum context", ... |
 | `RateLimited` / `Server` | 429 / 5xx: retried |
 | `BadRequest` | the rest |
 
 429 and 5xx (but 501, 505) are retried `RetryPolicy::max_retries` times
-(3), waiting `Retry-After` (or `retry-after-ms`) when given, else 0.8 s
+(3), waiting `Retry-After` (or `retry-after-ms`) when it is a finite
+number of seconds (an HTTP date or `NaN` is ignored), else 0.8 s
 doubling, capped at 20 s; the final error says how many attempts were
 made. Transport failures are `Timeout` or `Connect`. `UreqTransport`
 times out a connect after 10 s, a whole non-streamed exchange after 600 s
@@ -178,7 +180,10 @@ times out a connect after 10 s, a whole non-streamed exchange after 600 s
 The API key comes from the caller (an environment variable's name in the
 settings, `ApiKey::from_env`); it is only written into the `Authorization`
 header. `ApiKey` and `HttpRequest` print `***` for it, nothing serialises
-it, and every message quoted from a server has it replaced by `***`.
+it, and every message quoted from a server has it replaced by `***` before
+it is cut to length (a key across the cut would leak its start): error
+responses, error bodies sent with HTTP 200, and `error` events and
+payloads in a stream (`StreamDecoder::with_api_key`).
 
 ### 2.4 Structured output
 
@@ -187,18 +192,27 @@ gets, trying in turn:
 
 1. `response_format: {"type": "json_schema", "json_schema": {"name",
    "strict": true, "schema"}}`, constrained decoding where the server has
-   it;
-2. `{"type": "json_object"}` with the schema spelled out in a last user
-   message;
+   it, with a one-line reminder to answer with that object;
+2. `{"type": "json_object"}` with the schema spelled out;
 3. no `response_format`, the schema in the prompt, and the JSON taken from
    the text.
 
-A format the server rejects (`ResponseFormatRejected` or `BadRequest`)
-moves to the next one, and the client remembers to start there next time.
+The reminder and the spelled-out schema end the last user message as a new
+paragraph; they are not a message of their own, since the chat templates of
+Gemma and Mistral (as vLLM, LM Studio and llama.cpp `--jinja` render them)
+refuse two user messages in a row.
+
+A rejection that names the format (`ResponseFormatRejected`) moves to the
+next one, and the client remembers to start there next time. A plain
+`BadRequest` moves on too, but is remembered only when a looser format
+then works: a 400 can be about something else (a picture too large, no
+credit left), and remembering it would lose constrained decoding for good.
 A reply without a JSON object also moves on, but is not remembered (a model
 ignoring the format once is not the server refusing it). Any other error
 stops. Every reply goes through `extract_json_object`: drop `<think>`
-blocks, then the whole text, a fenced code block, or the first balanced
+blocks (and everything before a `</think>` with no opening tag: a chat
+template that opens the block itself), then the whole text, a fenced code
+block, or the first balanced
 `{...}` (strings and escapes respected, at most 16 tries), each parsed as
 is and then with trailing commas removed. When nothing works the error is
 `NoJson` with the last reply and whether it was cut off at the token limit.
@@ -212,10 +226,15 @@ properties in schema order, and a `serde_json::Map` would sort them.
 `Client::chat_stream` sends `stream: true` and returns a `ChatStream`, an
 iterator of `StreamEvent::Delta(text)`, `Reasoning(text)` (DeepSeek/Qwen
 style `reasoning_content`) and `Finish(reason)`, read 4 KiB at a time as
-the bytes arrive. It ends at `[DONE]` or when the server closes. An `error`
-event or a `{"error": ...}` payload is yielded after the deltas before it,
-and ends the stream. A server that ignores `stream` and answers
-`application/json` gives one delta.
+the bytes arrive (an interrupted read is retried). It ends at `[DONE]` or
+when the server closes. An `error` event (its JSON message, else its text)
+or a `{"error": ...}` payload is yielded after the deltas before it, and
+ends the stream. Events with no data (keep-alives) and named events other
+than `message` and `error` (`ping`) are skipped, and a byte order mark
+before the first line is dropped. A refusal (`delta.refusal`) in a reply
+with no answer text ends it as `LlmError::Refusal`. A server that ignores
+`stream` and answers `application/json` (in any letter case) gives one
+delta.
 
 ## 3. Draft and refine (the review loop)
 

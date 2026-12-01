@@ -35,10 +35,15 @@ pub fn extract_json_object(text: &str) -> Option<Value> {
 }
 
 /// `text` without `<think>...</think>` blocks (reasoning models put their
-/// thoughts there). An unclosed block runs to the end.
+/// thoughts there). An unclosed block runs to the end. A `</think>` with no
+/// `<think>` before it ends thoughts that started before the text (a chat
+/// template that opens the block itself, as Qwen3's and DeepSeek-R1's do).
 pub fn strip_think(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    let mut rest = match (text.find("</think>"), text.find("<think>")) {
+        (Some(end), open) if open.is_none_or(|o| o > end) => &text[end + "</think>".len()..],
+        _ => text,
+    };
     while let Some(start) = rest.find("<think>") {
         out.push_str(&rest[..start]);
         match rest[start..].find("</think>") {
@@ -169,5 +174,9 @@ mod tests {
         let text = "<think>maybe {\"wrong\": 1}</think>\n{\"right\": [1, 2,], \"s\": \"a,]\",}";
         assert_eq!(extract_json_object(text), Some(json!({"right": [1, 2], "s": "a,]"})));
         assert_eq!(strip_think("a<think>b</think>c<think>d"), "ac");
+        // The template opened the block: only its end is in the reply.
+        let prefilled = "the user wants {\"a\": 1}... no.\n</think>\n{\"b\": 2}";
+        assert_eq!(strip_think(prefilled), "\n{\"b\": 2}");
+        assert_eq!(extract_json_object(prefilled), Some(json!({"b": 2})));
     }
 }

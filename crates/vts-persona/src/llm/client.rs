@@ -14,9 +14,10 @@ use super::error::LlmError;
 use super::extract::{extract_json_object, strip_think};
 use super::retry::RetryPolicy;
 use super::sse::StreamDecoder;
-use super::types::{ChatRequest, ChatResponse, Endpoint, JsonSchema, Message, ResponseFormat, TokenField};
+use super::types::{ChatRequest, ChatResponse, Endpoint, JsonSchema, Message, Part, ResponseFormat, Role, TokenField};
 use super::wire::{
-    self, ErrorContext, HttpRequest, StreamEvent, WireOptions, classify_error, header, parse_chat_response, retry_after,
+    self, ErrorContext, HttpRequest, StreamEvent, WireOptions, classify_error, header, parse_chat_response_keyed,
+    retry_after,
 };
 
 /// A response as a transport hands it over: status, headers and a body to
@@ -143,18 +144,21 @@ impl<T: Transport> Client<T> {
     pub fn chat(&self, request: &ChatRequest) -> Result<ChatResponse, LlmError> {
         let mut response = self.send(request, false)?;
         let body = read_all(&mut response.body)?;
-        parse_chat_response(&body)
+        parse_chat_response_keyed(&body, self.endpoint.api_key.as_ref())
     }
 
     /// A streamed reply: an iterator of text deltas (and the finish reason).
     pub fn chat_stream(&self, request: &ChatRequest) -> Result<ChatStream, LlmError> {
         let response = self.send(request, true)?;
-        let is_json = header(&response.headers, "content-type").is_some_and(|t| t.contains("application/json"));
+        let is_json = header(&response.headers, "content-type")
+            .is_some_and(|t| t.to_ascii_lowercase().contains("application/json"));
+        let key = self.endpoint.api_key.clone();
         Ok(ChatStream {
             body: response.body,
-            decoder: StreamDecoder::new(),
+            decoder: StreamDecoder::new().with_api_key(key.clone()),
             pending: VecDeque::new(),
             whole_json: is_json.then(Vec::new),
+            key,
             ended: false,
         })
     }
@@ -163,7 +167,7 @@ impl<T: Transport> Client<T> {
     /// say.
     pub fn list_models(&self) -> Result<Vec<String>, LlmError> {
         let http = wire::models_request(&self.endpoint);
-        let mut response = self.transport.send(&http).map_err(|e| self.transport_error(e))?;
+        let mut response = self.transport.send(&http).map_err(|e| self.transport_error(e, &http.url))?;
         let body = read_all(&mut response.body)?;
         if !(200..300).contains(&response.status) {
             return Err(classify_error(response.status, &body, &self.context(&http.url, false, false)));
@@ -175,15 +179,26 @@ impl<T: Transport> Client<T> {
     /// `json_object`, then plain text, skipping formats the server already
     /// turned down, and takes the first reply that holds a JSON object.
     /// The schema is checked by the caller: servers enforce it unevenly.
+    ///
+    /// A rejection that names the format is remembered at once, so later
+    /// calls start at the next format. A plain 400 may be about something
+    /// else (a picture too large, no credit left): the next format is
+    /// tried, but it is remembered only when that format then works.
     pub fn structured(&self, request: &ChatRequest, schema: &JsonSchema) -> Result<Structured, LlmError> {
         let start = usize::from(self.structured_from.load(Ordering::Relaxed)).min(2);
         let mut last_error = None;
+        // The last format a plain 400 may have been about.
+        let mut doubtful = None;
         for mode in &StructuredMode::ORDER[start..] {
             let mode = *mode;
             let req = structured_request(request, schema, mode);
             match self.chat(&req) {
                 Ok(response) => {
                     if let Some(value) = parse_structured(&response.content) {
+                        if let Some(refused) = doubtful {
+                            // A looser format worked: the 400 was about the format.
+                            self.structured_from.fetch_max(refused + 1, Ordering::Relaxed);
+                        }
                         return Ok(Structured { value, mode, text: response.content });
                     }
                     let cut = if response.finish_reason.as_deref() == Some("length") {
@@ -196,11 +211,13 @@ impl<T: Transport> Client<T> {
                         text: response.content,
                     });
                 }
-                Err(e @ (LlmError::ResponseFormatRejected { .. } | LlmError::BadRequest { .. }))
-                    if mode != StructuredMode::Prompt =>
-                {
+                Err(e @ LlmError::ResponseFormatRejected { .. }) if mode != StructuredMode::Prompt => {
                     // Remember, so the next call starts at the next format.
                     self.structured_from.fetch_max(mode.index() + 1, Ordering::Relaxed);
+                    last_error = Some(e);
+                }
+                Err(e @ LlmError::BadRequest { .. }) if mode != StructuredMode::Prompt => {
+                    doubtful = Some(mode.index());
                     last_error = Some(e);
                 }
                 Err(e) => return Err(e),
@@ -212,10 +229,10 @@ impl<T: Transport> Client<T> {
     /// Sends with retries; returns a 2xx response.
     fn send(&self, request: &ChatRequest, stream: bool) -> Result<HttpResponse, LlmError> {
         let mut attempt = 0u32;
-        let mut adjusted = false;
         loop {
-            let http = wire::chat_request_with(&self.endpoint, request, stream, self.options())?;
-            let mut response = self.transport.send(&http).map_err(|e| self.transport_error(e))?;
+            let options = self.options();
+            let http = wire::chat_request_with(&self.endpoint, request, stream, options)?;
+            let mut response = self.transport.send(&http).map_err(|e| self.transport_error(e, &http.url))?;
             if (200..300).contains(&response.status) {
                 return Ok(response);
             }
@@ -225,11 +242,18 @@ impl<T: Transport> Client<T> {
                 &body,
                 &self.context(&http.url, request.has_image(), request.response_format.is_some()),
             );
-            // A parameter this model does not take: drop or rename it once.
-            if !adjusted && let Some(param) = wire::unsupported_param(&error) {
-                adjusted = true;
-                let bit = if param == "temperature" { LEARNED_NO_TEMPERATURE } else { LEARNED_COMPLETION_TOKENS };
-                if self.learned.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            // A parameter this model does not take: drop or rename it and
+            // send again. Each parameter is learnt once (a model may reject
+            // both, one 400 at a time), and only when this request carried
+            // it, so this cannot loop.
+            if let Some(param) = wire::unsupported_param(&error) {
+                let (bit, sent) = if param == "temperature" {
+                    (LEARNED_NO_TEMPERATURE, options.send_temperature && request.temperature.is_some())
+                } else {
+                    (LEARNED_COMPLETION_TOKENS, options.token_field == TokenField::MaxTokens)
+                };
+                if sent {
+                    self.learned.fetch_or(bit, Ordering::Relaxed);
                     continue;
                 }
             }
@@ -252,15 +276,16 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    fn transport_error(&self, e: TransportError) -> LlmError {
+    fn transport_error(&self, e: TransportError, url: &str) -> LlmError {
         let redact = |s: String| match &self.endpoint.api_key {
             Some(key) => key.redact(&s),
             None => s,
         };
         match e {
             TransportError::Timeout(m) => LlmError::Timeout(redact(m)),
-            TransportError::Connect(m) => LlmError::Connect { url: self.endpoint.chat_url(), message: redact(m) },
-            TransportError::Other(m) => LlmError::Connect { url: self.endpoint.chat_url(), message: redact(m) },
+            TransportError::Connect(m) | TransportError::Other(m) => {
+                LlmError::Connect { url: url.to_owned(), message: redact(m) }
+            }
         }
     }
 
@@ -276,25 +301,47 @@ impl<T: Transport> Client<T> {
     }
 }
 
-/// The request for one structured mode: the response format, and for the
-/// looser modes the schema spelled out in a last user message.
+/// The request for one structured mode: the response format, and an
+/// instruction at the end of the last user message (for the looser modes
+/// with the schema spelled out). It is added to that message rather than
+/// sent as a message of its own: the chat templates of Gemma and Mistral
+/// refuse two user messages in a row.
 fn structured_request(request: &ChatRequest, schema: &JsonSchema, mode: StructuredMode) -> ChatRequest {
     let mut req = request.clone();
-    match mode {
+    let instruction = match mode {
         StructuredMode::JsonSchema => {
             req.response_format = Some(ResponseFormat::JsonSchema(schema.clone()));
-            req.messages.push(Message::user("Reply with one JSON object that follows the given schema."));
+            "Reply with one JSON object that follows the given schema.".to_owned()
         }
         StructuredMode::JsonObject | StructuredMode::Prompt => {
             req.response_format = (mode == StructuredMode::JsonObject).then_some(ResponseFormat::JsonObject);
-            req.messages.push(Message::user(format!(
+            format!(
                 "Reply with only one JSON object, no other text, that follows this JSON Schema \
                  (fill in every property, in this order):\n{}",
                 schema.schema
-            )));
+            )
         }
-    }
+    };
+    append_to_last_user(&mut req.messages, &instruction);
     req
+}
+
+/// Adds `text` as a new paragraph at the end of the last message when it is
+/// the user's, else as a new user message.
+fn append_to_last_user(messages: &mut Vec<Message>, text: &str) {
+    match messages.last_mut() {
+        Some(last) if last.role == Role::User => match last.parts.iter_mut().rev().find_map(|p| match p {
+            Part::Text(t) => Some(t),
+            Part::Image(_) => None,
+        }) {
+            Some(t) => {
+                t.push_str("\n\n");
+                t.push_str(text);
+            }
+            None => last.parts.push(Part::Text(text.to_owned())),
+        },
+        _ => messages.push(Message::user(text)),
+    }
 }
 
 fn parse_structured(content: &str) -> Option<Value> {
@@ -338,13 +385,15 @@ fn read_error(e: std::io::Error) -> LlmError {
 }
 
 /// A streamed reply. Yields text deltas as they arrive; the iterator ends
-/// at `[DONE]` or when the server closes the stream.
+/// at `[DONE]` or when the server closes the stream. Errors quote the
+/// server with the API key masked.
 pub struct ChatStream {
     body: Box<dyn Read + Send>,
     decoder: StreamDecoder,
     pending: VecDeque<Result<StreamEvent, LlmError>>,
     /// Some servers ignore `stream: true` and answer with one JSON body.
     whole_json: Option<Vec<u8>>,
+    key: Option<super::types::ApiKey>,
     ended: bool,
 }
 
@@ -363,10 +412,14 @@ impl ChatStream {
     fn fill(&mut self) -> Result<(), LlmError> {
         let mut buf = [0u8; 4096];
         while self.pending.is_empty() && !self.ended {
-            let n = self.body.read(&mut buf).map_err(read_error)?;
+            let n = match self.body.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(read_error(e)),
+            };
             if let Some(whole) = &mut self.whole_json {
                 if n == 0 {
-                    let response = parse_chat_response(whole)?;
+                    let response = parse_chat_response_keyed(whole, self.key.as_ref())?;
                     if !response.content.is_empty() {
                         self.pending.push_back(Ok(StreamEvent::Delta(response.content)));
                     }
@@ -562,6 +615,168 @@ pub(crate) mod tests {
         assert!(bodies[2].get("response_format").is_none() && bodies[3].get("response_format").is_none());
         let prompt = bodies[2]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_owned();
         assert!(prompt.contains(r#""required":["a"]"#), "{prompt}");
+    }
+
+    /// The roles of every message sent, request by request.
+    fn roles(c: &Client<Scripted>) -> Vec<Vec<String>> {
+        c.transport
+            .bodies()
+            .iter()
+            .map(|b| b["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap().to_owned()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn structured_calls_never_send_two_user_messages_in_a_row() {
+        // Gemma's and Mistral's chat templates raise on [system, user, user].
+        let t = Scripted::new()
+            .reply(400, r#"{"error":{"message":"response_format json_schema is not supported"}}"#)
+            .reply(400, r#"{"error":{"message":"Invalid value for response_format"}}"#)
+            .content(r#"{"a": 1}"#)
+            .content(r#"{"a": 2}"#);
+        let c = client(t);
+        let image = crate::llm::ImageInput::from_bytes(b"\x89PNG\r\n\x1a\n").unwrap();
+        let draft = ChatRequest::new(vec![Message::system("s"), Message::user_with_image(image, "draft it")]);
+        c.structured(&draft, &schema()).unwrap();
+        // A refine's retry: the model's answer, then the reasons.
+        let retry = ChatRequest::new(vec![
+            Message::system("s"),
+            Message::user("rewrite"),
+            Message::assistant("{}"),
+            Message::user("again"),
+        ]);
+        c.structured(&retry, &schema()).unwrap();
+        let roles = roles(&c);
+        assert_eq!(roles.len(), 4);
+        for sent in &roles {
+            assert!(sent.windows(2).all(|w| w[0] != w[1]), "{sent:?}");
+        }
+        let bodies = c.transport.bodies();
+        // The instruction ends the user's own message, after the picture.
+        let parts = bodies[0]["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "image_url");
+        assert_eq!(parts[1]["text"], "draft it\n\nReply with one JSON object that follows the given schema.");
+        let last = bodies[3]["messages"][3]["content"].as_str().unwrap();
+        assert!(last.starts_with("again\n\nReply with only one JSON object") && last.contains(r#""required":["a"]"#));
+    }
+
+    #[test]
+    fn a_plain_bad_request_is_not_taken_for_a_refused_format() {
+        let big = r#"{"error":{"message":"Image exceeds the maximum size of 20MB"}}"#;
+        let t = Scripted::new().reply(400, big).reply(400, big).reply(400, big).content(r#"{"a": 1}"#);
+        let c = client(t);
+        let req = ChatRequest::new(vec![Message::user("go")]);
+        let e = c.structured(&req, &schema()).unwrap_err();
+        assert!(matches!(e, LlmError::BadRequest { status: 400, .. }), "{e}");
+        // The next call still asks for json_schema first.
+        assert_eq!(c.structured(&req, &schema()).unwrap().mode, StructuredMode::JsonSchema);
+        assert_eq!(c.transport.bodies()[3]["response_format"]["type"], "json_schema");
+
+        // A plain 400 that a looser format then gets past was about the format.
+        let t = Scripted::new().reply(400, r#"{"error":{"message":"bad request"}}"#).content(r#"{"a": 1}"#);
+        let c = client(t);
+        assert_eq!(c.structured(&req, &schema()).unwrap().mode, StructuredMode::JsonObject);
+        assert_eq!(c.structured_from.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn learns_both_parameters_a_model_turns_down() {
+        let t = Scripted::new()
+            .reply(
+                400,
+                r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}}"#,
+            )
+            .reply(
+                400,
+                r#"{"error":{"message":"Unsupported value: 'temperature' does not support 0.2 with this model."}}"#,
+            )
+            .content("ok");
+        let c = client(t);
+        let req = ChatRequest::new(vec![Message::user("hi")]).temperature(0.2).max_tokens(10);
+        assert_eq!(c.chat(&req).unwrap().content, "ok");
+        let b = c.transport.bodies();
+        assert_eq!((b[0]["max_tokens"].clone(), b[0]["temperature"].clone()), (10.into(), 0.2.into()));
+        assert_eq!((b[1]["max_completion_tokens"].clone(), b[1]["temperature"].clone()), (10.into(), 0.2.into()));
+        assert!(b[2].get("temperature").is_none() && b[2]["max_completion_tokens"] == 10);
+    }
+
+    #[test]
+    fn the_key_is_masked_in_every_quoted_message() {
+        let key = "sk-live-0123456789abcdefghij0123456789";
+        let client = |t: Scripted| {
+            Client::with_transport(Endpoint::new("http://h/v1", "m").with_api_key(Some(ApiKey::new(key))), t)
+        };
+        let hi = || ChatRequest::new(vec![Message::user("hi")]);
+        let errors: Vec<String> = [
+            // An error event, plain and as JSON; an error payload in a stream.
+            format!("event: error\ndata: invalid key {key}\n\n"),
+            format!("event: error\ndata: {{\"error\":{{\"message\":\"invalid key {key}\"}}}}\n\n"),
+            format!("data: {{\"error\":{{\"message\":\"invalid key {key}\"}}}}\n\n"),
+            format!("data: {{oops {key}\n\n"),
+        ]
+        .iter()
+        .map(|sse| {
+            let c = client(Scripted::new().reply_with(200, &[("content-type", "text/event-stream")], sse.as_str()));
+            c.chat_stream(&hi()).unwrap().find_map(Result::err).unwrap().to_string()
+        })
+        .collect();
+        assert_eq!(errors[1], "the stream failed: invalid key ***");
+        // An error in a 200 body, whole or in a stream answered as JSON.
+        let body = serde_json::json!({"error": {"message": format!("invalid key {key}")}}).to_string();
+        let mut errors = errors;
+        errors.push(client(Scripted::new().reply(200, body.clone())).chat(&hi()).unwrap_err().to_string());
+        let c = client(Scripted::new().reply_with(200, &[("Content-Type", "application/json")], body));
+        errors.push(c.chat_stream(&hi()).unwrap().find_map(Result::err).unwrap().to_string());
+        // A key that straddles the 500-character cut.
+        let long = serde_json::json!({"error": {"message": format!("{} {key}", "x".repeat(480))}}).to_string();
+        errors.push(client(Scripted::new().reply(401, long)).chat(&hi()).unwrap_err().to_string());
+        for e in &errors {
+            assert!(!e.contains(&key[..12]), "{e}");
+        }
+        assert!(errors[4].contains("invalid key ***"), "{}", errors[4]);
+    }
+
+    #[test]
+    fn streams_survive_interrupted_reads_and_any_content_type_case() {
+        struct Interrupting(Cursor<Vec<u8>>, bool);
+        impl Read for Interrupting {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 { Err(std::io::ErrorKind::Interrupted.into()) } else { self.0.read(buf) }
+            }
+        }
+        struct Once(RefCell<Option<HttpResponse>>);
+        impl Transport for Once {
+            fn send(&self, _: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                Ok(self.0.borrow_mut().take().unwrap())
+            }
+        }
+        let sse = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n".to_vec();
+        let body = Box::new(Interrupting(Cursor::new(sse), false));
+        let c = Client::with_transport(
+            Endpoint::new("http://h/v1", "m"),
+            Once(RefCell::new(Some(HttpResponse { status: 200, headers: Vec::new(), body }))),
+        );
+        assert_eq!(c.chat_stream(&ChatRequest::new(vec![Message::user("hi")])).unwrap().collect_text().unwrap(), "hi");
+
+        let body = r#"{"choices":[{"message":{"content":"whole"},"finish_reason":"stop"}]}"#;
+        let c = client(Scripted::new().reply_with(200, &[("content-type", "Application/JSON; charset=utf-8")], body));
+        let text = c.chat_stream(&ChatRequest::new(vec![Message::user("hi")])).unwrap().collect_text().unwrap();
+        assert_eq!(text, "whole");
+    }
+
+    #[test]
+    fn a_failed_model_list_names_its_own_url() {
+        struct Refused;
+        impl Transport for Refused {
+            fn send(&self, _: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::Connect("connection refused".into()))
+            }
+        }
+        let c = Client::with_transport(Endpoint::new("http://h/v1", "m"), Refused);
+        let e = c.list_models().unwrap_err();
+        assert!(matches!(&e, LlmError::Connect { url, .. } if url == "http://h/v1/models"), "{e}");
     }
 
     #[test]

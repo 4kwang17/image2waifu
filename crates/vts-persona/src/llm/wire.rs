@@ -233,16 +233,25 @@ fn content_text(value: Option<&Value>) -> Option<String> {
 
 /// Parses a non-streamed chat completion.
 pub fn parse_chat_response(body: &[u8]) -> Result<ChatResponse, LlmError> {
+    parse_chat_response_keyed(body, None)
+}
+
+/// [`parse_chat_response`], with `key` masked in what the server's words
+/// are quoted in an error.
+pub(crate) fn parse_chat_response_keyed(body: &[u8], key: Option<&ApiKey>) -> Result<ChatResponse, LlmError> {
     let value: Value = serde_json::from_slice(body)
-        .map_err(|e| LlmError::InvalidResponse(format!("not JSON ({e}): {}", snippet(body))))?;
+        .map_err(|e| LlmError::InvalidResponse(format!("not JSON ({e}): {}", snippet(body, key))))?;
     if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
-        return Err(LlmError::InvalidResponse(format!("the server returned an error: {}", message_of(error))));
+        return Err(LlmError::InvalidResponse(format!(
+            "the server returned an error: {}",
+            quote(&message_of(error), key, MESSAGE_CHARS)
+        )));
     }
     let choice = value
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|c| c.first())
-        .ok_or_else(|| LlmError::InvalidResponse(format!("no choices in the response: {}", snippet(body))))?;
+        .ok_or_else(|| LlmError::InvalidResponse(format!("no choices in the response: {}", snippet(body, key))))?;
     let message = choice.get("message");
     let content = content_text(message.and_then(|m| m.get("content"))).unwrap_or_default();
     let refusal = message.and_then(|m| m.get("refusal")).and_then(Value::as_str).filter(|r| !r.is_empty());
@@ -276,6 +285,12 @@ pub enum StreamEvent {
     Reasoning(String),
     /// The reply ended: `stop`, `length`, ...
     Finish(String),
+    /// A piece of a refusal (OpenAI's `delta.refusal`). [`StreamDecoder`]
+    /// gathers the pieces into one [`LlmError::Refusal`] at the end of a
+    /// reply that has no answer text.
+    ///
+    /// [`StreamDecoder`]: super::StreamDecoder
+    Refusal(String),
     /// `data: [DONE]`.
     Done,
 }
@@ -283,14 +298,19 @@ pub enum StreamEvent {
 /// Parses one SSE `data` payload of a streamed completion. An event may
 /// carry several things (text and a finish reason), so this returns a list.
 pub fn parse_stream_data(data: &str) -> Result<Vec<StreamEvent>, LlmError> {
+    parse_stream_data_keyed(data, None)
+}
+
+/// [`parse_stream_data`], with `key` masked in quoted server messages.
+pub(crate) fn parse_stream_data_keyed(data: &str, key: Option<&ApiKey>) -> Result<Vec<StreamEvent>, LlmError> {
     let data = data.trim();
     if data == "[DONE]" {
         return Ok(vec![StreamEvent::Done]);
     }
     let value: Value = serde_json::from_str(data)
-        .map_err(|e| LlmError::InvalidResponse(format!("bad stream event ({e}): {}", snippet(data.as_bytes()))))?;
+        .map_err(|e| LlmError::InvalidResponse(format!("bad stream event ({e}): {}", snippet(data.as_bytes(), key))))?;
     if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
-        return Err(LlmError::Stream(message_of(error)));
+        return Err(LlmError::Stream(quote(&message_of(error), key, MESSAGE_CHARS)));
     }
     let mut out = Vec::new();
     let Some(choice) = value.get("choices").and_then(Value::as_array).and_then(|c| c.first()) else {
@@ -306,6 +326,11 @@ pub fn parse_stream_data(data: &str) -> Result<Vec<StreamEvent>, LlmError> {
             && !text.is_empty()
         {
             out.push(StreamEvent::Delta(text));
+        }
+        if let Some(refusal) = delta.get("refusal").and_then(Value::as_str)
+            && !refusal.is_empty()
+        {
+            out.push(StreamEvent::Refusal(refusal.to_owned()));
         }
     }
     if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
@@ -327,6 +352,7 @@ pub struct ErrorContext<'a> {
 /// Names the cause of a failed request from its status and body. The
 /// message is the server's own, with the API key masked.
 pub fn classify_error(status: u16, body: &[u8], ctx: &ErrorContext<'_>) -> LlmError {
+    let key = ctx.api_key;
     let (message, code) = match serde_json::from_slice::<Value>(body) {
         Ok(value) => {
             let error = match &value {
@@ -334,25 +360,29 @@ pub fn classify_error(status: u16, body: &[u8], ctx: &ErrorContext<'_>) -> LlmEr
                 _ => value.get("error").unwrap_or(&value),
             };
             let code = error.get("code").and_then(|c| c.as_str().map(str::to_owned).or_else(|| Some(c.to_string())));
-            (message_of(error), code.filter(|c| c != "null"))
+            (quote(&message_of(error), key, MESSAGE_CHARS), code.filter(|c| c != "null"))
         }
-        Err(_) => (snippet(body), None),
-    };
-    let message = match ctx.api_key {
-        Some(key) => key.redact(&message),
-        None => message,
+        Err(_) => (snippet(body, key), None),
     };
     let m = message.to_lowercase();
     let code = code.unwrap_or_default().to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    // 429 and 502-504 are a busy or unreachable server whatever the words
+    // say: they are retried, never read as a missing model or no vision.
+    let transient = matches!(status, 429 | 502..=504);
 
     if status == 401 || status == 403 {
         return LlmError::Auth { status, message };
     }
-    if ctx.had_image
-        && has(&["image", "vision", "multimodal", "multi-modal", "mmproj"])
-        && has(&["support", "not ", "cannot", "can't", "unable", "invalid content", "only"])
-    {
+    // llama.cpp without its mmproj answers 500, so any status but a
+    // transient one counts; a 5xx must say outright that images are not
+    // supported (a busy server "unable to process image" is retried).
+    let no_vision = if status >= 500 {
+        has(&["mmproj", "not supported", "does not support", "doesn't support", "not a multimodal", "not multimodal"])
+    } else {
+        has(&["support", "not ", "cannot", "can't", "unable", "invalid content", "only"])
+    };
+    if ctx.had_image && !transient && has(&["image", "vision", "multimodal", "multi-modal", "mmproj"]) && no_vision {
         return LlmError::NoVision { model: ctx.model.to_owned(), message };
     }
     // Before the model check: "json_schema is not supported for this model"
@@ -361,21 +391,25 @@ pub fn classify_error(status: u16, body: &[u8], ctx: &ErrorContext<'_>) -> LlmEr
         return LlmError::ResponseFormatRejected { status, message };
     }
     let model_named = !ctx.model.is_empty() && m.contains(&ctx.model.to_lowercase());
-    if code.contains("model_not_found")
-        || (m.contains("model")
-            && has(&[
-                "not found",
-                "does not exist",
-                "doesn't exist",
-                "not exist",
-                "unknown model",
-                "invalid model",
-                "no such",
-                "not a valid model",
-                "is not available",
-                "try pulling",
-            ]))
-        || (status == 404 && model_named)
+    // Only a client error: a 503 "the model is not available right now" is
+    // a busy server, retried.
+    let client_error = (400..500).contains(&status) && status != 429;
+    if client_error
+        && (code.contains("model_not_found")
+            || (m.contains("model")
+                && has(&[
+                    "not found",
+                    "does not exist",
+                    "doesn't exist",
+                    "not exist",
+                    "unknown model",
+                    "invalid model",
+                    "no such",
+                    "not a valid model",
+                    "is not available",
+                    "try pulling",
+                ]))
+            || (status == 404 && model_named))
     {
         return LlmError::ModelNotFound { model: ctx.model.to_owned(), message, available: Vec::new() };
     }
@@ -417,17 +451,23 @@ pub(crate) fn unsupported_param(error: &LlmError) -> Option<&'static str> {
 }
 
 /// How long the server asks the client to wait (`Retry-After` in seconds,
-/// or `retry-after-ms`).
+/// or `retry-after-ms`). A value that is not a finite number (`NaN`, an
+/// HTTP date) is ignored.
 pub fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
-    if let Some(ms) = header(headers, "retry-after-ms").and_then(|v| v.trim().parse::<f64>().ok()) {
-        return Some(Duration::from_secs_f64((ms / 1000.0).clamp(0.0, 3600.0)));
-    }
-    let secs = header(headers, "retry-after")?.trim().parse::<f64>().ok()?;
+    let number = |name: &str| header(headers, name)?.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    let secs = match number("retry-after-ms") {
+        Some(ms) => ms / 1000.0,
+        None => number("retry-after")?,
+    };
     Some(Duration::from_secs_f64(secs.clamp(0.0, 3600.0)))
 }
 
-/// The human-readable message in an error object or string.
-fn message_of(error: &Value) -> String {
+/// How much of a server's message an error quotes.
+const MESSAGE_CHARS: usize = 500;
+
+/// The human-readable message in an error object or string, whole (a
+/// caller masks the key, then cuts it with [`quote`]).
+pub(crate) fn message_of(error: &Value) -> String {
     let mut message = match error {
         Value::String(s) => s.clone(),
         Value::Object(_) => error
@@ -445,15 +485,25 @@ fn message_of(error: &Value) -> String {
     };
     // OpenRouter puts the upstream provider's own words in metadata.raw.
     if let Some(raw) = error.get("metadata").and_then(|m| m.get("raw")).and_then(Value::as_str) {
-        message = format!("{message} ({})", truncate(raw, 300));
+        message = format!("{message} ({raw})");
     }
-    truncate(&message, 500)
+    message
 }
 
-fn snippet(body: &[u8]) -> String {
+/// A server's words as an error quotes them: the key masked first, then
+/// cut to `max` characters (cut first, a key across the cut would leak its
+/// start).
+pub(crate) fn quote(text: &str, key: Option<&ApiKey>, max: usize) -> String {
+    match key {
+        Some(key) => truncate(&key.redact(text), max),
+        None => truncate(text, max),
+    }
+}
+
+fn snippet(body: &[u8], key: Option<&ApiKey>) -> String {
     let text = String::from_utf8_lossy(body);
     let text = text.trim();
-    if text.is_empty() { "(empty body)".to_owned() } else { truncate(text, 300) }
+    if text.is_empty() { "(empty body)".to_owned() } else { quote(text, key, 300) }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -663,6 +713,37 @@ mod tests {
     }
 
     #[test]
+    fn busy_servers_are_retried_whatever_they_say() {
+        // A missing model or no vision only from a client error: these are retried.
+        let busy = classify(503, r#"{"error":{"message":"The model is not available right now"}}"#, true);
+        assert!(matches!(busy, LlmError::Server { status: 503, .. }), "{busy:?}");
+        let slow = classify(429, r#"{"error":{"message":"cannot process vision request right now"}}"#, true);
+        assert!(matches!(slow, LlmError::RateLimited { .. }), "{slow:?}");
+        let flaky = classify(500, r#"{"error":{"message":"unable to process image"}}"#, true);
+        assert!(matches!(flaky, LlmError::Server { status: 500, .. }), "{flaky:?}");
+        let gateway = classify(502, r#"{"error":{"message":"image input is not supported"}}"#, true);
+        assert!(matches!(gateway, LlmError::Server { status: 502, .. }), "{gateway:?}");
+    }
+
+    #[test]
+    fn the_key_is_masked_before_a_message_is_cut() {
+        let long = format!(r#"{{"error":{{"message":"{} sk-test-key"}}}}"#, "x".repeat(495));
+        let e = classify(400, &long, false);
+        assert!(!e.to_string().contains("sk-te"), "{e}");
+        let raw = format!("{} sk-test-key", "y".repeat(295));
+        let e = classify(400, &raw, false);
+        assert!(!e.to_string().contains("sk-te"), "{e}");
+    }
+
+    #[test]
+    fn streamed_refusals_are_read() {
+        assert_eq!(
+            parse_stream_data(r#"{"choices":[{"delta":{"content":null,"refusal":"I can't"}}]}"#).unwrap(),
+            [StreamEvent::Refusal("I can't".into())]
+        );
+    }
+
+    #[test]
     fn unsupported_params() {
         let e = LlmError::BadRequest {
             status: 400,
@@ -683,6 +764,11 @@ mod tests {
         assert_eq!(retry_after(&h("Retry-After", "2")), Some(Duration::from_secs(2)));
         assert_eq!(retry_after(&h("retry-after-ms", "250")), Some(Duration::from_millis(250)));
         assert_eq!(retry_after(&h("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT")), None);
+        // Not finite: ignored rather than a panic in Duration::from_secs_f64.
+        for (name, value) in [("Retry-After", "NaN"), ("retry-after-ms", "nan"), ("Retry-After", "inf")] {
+            assert_eq!(retry_after(&h(name, value)), None, "{name}: {value}");
+        }
+        assert_eq!(retry_after(&h("Retry-After", "1e9")), Some(Duration::from_secs(3600)));
         assert_eq!(retry_after(&[]), None);
     }
 }
