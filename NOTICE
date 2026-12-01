@@ -12,7 +12,10 @@ below, next to the files that contain it.
 - Qwen3-TTS (https://github.com/QwenLM/Qwen3-TTS): Apache-2.0.
 - AIRI (https://github.com/moeru-ai/airi): MIT.
 - transformers (https://github.com/huggingface/transformers): Apache-2.0
-  (its Mimi model, which the Qwen3-TTS speech tokenizer's encoder is).
+  (its Mimi model, which the Qwen3-TTS speech tokenizer's encoder is; the
+  Qwen2 tokenizer and the sampling order Qwen3-TTS generates with).
+- librosa (https://github.com/librosa/librosa): ISC (the mel filter bank
+  the Qwen3-TTS speaker encoder reads).
 
 Model weights are not included. They are downloaded separately and remain
 under their own licenses:
@@ -77,6 +80,13 @@ source in a header comment:
   decoder.rs also qwen_tts/inference/qwen3_tts_tokenizer.py)
 - crates/vts-voice/src/codec/encoder.rs
   (qwen_tts/core/tokenizer_12hz/modeling_qwen3_tts_tokenizer_v2.py)
+- crates/vts-voice/src/talker/config.rs
+  (qwen_tts/core/models/configuration_qwen3_tts.py)
+- crates/vts-voice/src/talker/decoder.rs, speaker.rs and mel.rs
+  (qwen_tts/core/models/modeling_qwen3_tts.py)
+- crates/vts-voice/src/talker/model.rs
+  (qwen_tts/core/models/modeling_qwen3_tts.py,
+  qwen_tts/inference/qwen3_tts_model.py)
 
 Code ported from transformers
 -----------------------------
@@ -92,3 +102,39 @@ header comment:
 
 - crates/vts-voice/src/codec/encoder.rs
   (src/transformers/models/mimi/modeling_mimi.py)
+- crates/vts-voice/src/talker/tokenizer.rs
+  (src/transformers/models/qwen2/tokenization_qwen2.py,
+  src/transformers/convert_slow_tokenizer.py)
+- crates/vts-voice/src/talker/sampling.rs
+  (src/transformers/generation/utils.py,
+  src/transformers/generation/logits_process.py)
+
+Code ported from librosa
+------------------------
+
+librosa, https://github.com/librosa/librosa
+Copyright (c) 2013--2026, librosa development team.
+Licensed under the ISC License; the full text is in
+third_party/licenses/librosa-LICENSE.txt.
+
+- crates/vts-voice/src/talker/mel.rs (librosa/filters.py: mel, the Slaney
+  mel scale and area normalisation)
+
+Code ported from AIRI
+---------------------
+
+AIRI, https://github.com/moeru-ai/airi
+Copyright (c) 2024-PRESENT Neko Ayaka
+Licensed under the MIT License; the full text is in
+third_party/licenses/airi-LICENSE.txt.
+
+These files contain logic ported from AIRI and name the AIRI source in a
+header comment:
+
+- crates/vts-persona/src/chat/parser.rs
+  (packages/core-agent/src/runtime/llm-marker-parser.ts,
+  packages/pipelines-audio/src/processors/tts-chunker.ts,
+  packages/pipelines-audio/src/llm-streaming-control/parsers/delay.ts)
+- crates/vts-persona/src/chat/prompt.rs
+  (packages/i18n/src/locales/en/base.yaml,
+  packages/stage-ui/src/constants/prompts/live2d-act.ts)
