@@ -98,5 +98,35 @@ fn a_base_model_speaks_in_a_stored_voice() {
             audio.duration_secs(),
             u.generation.real_time_factor()
         );
+
+        // Streamed in pieces of 4 frames: the same frames and samples.
+        for round in 0..2 {
+            let start = std::time::Instant::now();
+            let mut first: Option<f64> = None;
+            let mut pieces = 0;
+            let streamed = speaker
+                .speak_stream("오늘은 날씨가 정말 좋네요.", Language::Korean, &voice, &opts, 4, |piece| {
+                    first.get_or_insert(start.elapsed().as_secs_f64());
+                    assert!(piece.len() <= 4 * 1920);
+                    pieces += 1;
+                    true
+                })
+                .unwrap();
+            assert_eq!(streamed.generation.frames, u.generation.frames, "in context {in_context}");
+            assert_eq!(pieces, u.generation.frames.len().div_ceil(4));
+            let diff =
+                streamed.audio.samples.iter().zip(&audio.samples).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert_eq!(streamed.audio.samples.len(), audio.samples.len());
+            assert!(diff < 1e-4, "streamed audio differs by {diff}");
+            eprintln!(
+                "  streamed (round {round}): first audio after {:.2} s, max diff {diff:.1e}",
+                first.unwrap_or(0.0)
+            );
+        }
+        // Stopping after the first piece stops generation.
+        let cut =
+            speaker.speak_stream("오늘은 날씨가 정말 좋네요.", Language::Korean, &voice, &opts, 4, |_| false).unwrap();
+        assert_eq!(cut.generation.frames.len(), 4);
+        assert_eq!(cut.audio.samples.len(), 4 * 1920);
     }
 }

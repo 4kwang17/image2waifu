@@ -18,7 +18,8 @@
 //! into `--out`. `speak` adds the Base model's speaker embedding to the
 //! profile the first time and saves it. Options common to all: `--seed N`,
 //! `--greedy`, `--x-vector` (give the Base model only the speaker embedding,
-//! not the reference clip in context),
+//! not the reference clip in context), `--stream` (`speak`: decode while
+//! generating and report the time to the first audio),
 //! `--model-dir DIR` (instead of the Hugging Face cache),
 //! `--f32-weights` (widen the bf16 weights at load).
 
@@ -50,7 +51,7 @@ impl Args {
                 i += 1;
                 continue;
             };
-            if matches!(key, "greedy" | "f32-weights" | "x-vector") {
+            if matches!(key, "greedy" | "f32-weights" | "x-vector" | "stream") {
                 flags.push(key.to_owned());
                 i += 1;
             } else {
@@ -159,7 +160,19 @@ fn speak(args: &Args) -> Result<()> {
         profile.save(&profile_path)?;
         eprintln!("added the {} embedding (and the clip's frames) to {}", checkpoint.repo_id(), profile_path.display());
     }
-    let utterance = speaker.speak_with(args.get("text")?, args.language()?, &profile, &args.speak_options()?)?;
+    let (text, language, opts) = (args.get("text")?, args.language()?, args.speak_options()?);
+    let utterance = if args.flag("stream") {
+        let clock = Instant::now();
+        let mut first = None;
+        let u = speaker.speak_stream(text, language, &profile, &opts, 4, |_| {
+            first.get_or_insert(clock.elapsed().as_secs_f64());
+            true
+        })?;
+        eprintln!("streamed: first audio after {:.2} s", first.unwrap_or(0.0));
+        u
+    } else {
+        speaker.speak_with(text, language, &profile, &opts)?
+    };
     report("speak", &utterance, load);
     let wav = PathBuf::from(args.get("wav")?);
     utterance.audio.write_wav(&wav)?;

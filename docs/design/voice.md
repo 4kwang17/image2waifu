@@ -56,7 +56,8 @@ with the rest of the project:
   Base model, its speaker encoder, the codec encoder and decoder):
   `prepare(&mut profile, &clip)` adds this checkpoint's speaker embedding
   and the clip's frames; `speak(text, language, &profile) -> Audio`;
-  `speak_with(..., &SpeakOptions) -> Utterance`.
+  `speak_with(..., &SpeakOptions) -> Utterance`;
+  `speak_stream(..., &opts, chunk_frames, on_audio) -> Utterance` (below).
 - `SpeakOptions { seed, in_context, greedy, max_seconds }`: a seed makes an
   utterance reproducible; `in_context` (default on) shows the Base model
   the reference clip too; `greedy` is for parity checks only (arg-max
@@ -217,6 +218,21 @@ The `cuda` feature needs the CUDA toolkit: `cargo check -p vts-voice
 run with `dtype: BF16` (the 1.7B talker in f32 would not fit 8 GB); this
 path is untested until the toolkit is installed.
 
+### Streaming
+
+A companion should start talking before the sentence is done.
+`Speaker::speak_stream` decodes every `chunk_frames` frames (4 = 0.32 s
+is a good size) as soon as the talker has made them, through the codec's
+causal state (`codec::DecoderState`, see "Codec"), and hands the samples to
+a callback that can stop generation. The pieces join into exactly the
+samples a one-pass decode of the same frames gives (checked: within 1e-6 of
+`speak_with` with the same seed). For in-context cloning the codec state
+must first have decoded the reference clip's frames; `Speaker` keeps that
+primed state for the last voice it used, so only the first utterance in a
+voice pays for it. With the 0.6B model under load, the first audio arrives
+about 0.6 s (embedding only) to 0.9 s (in context, primed) after the call;
+priming a 6.6 s clip costs about 3 s once.
+
 ## Voice reuse: design once, then reuse
 
 1. **Design** (1.7B VoiceDesign): the user writes a description; the model
@@ -282,8 +298,6 @@ compact bf16 weights (the same values; only the summation order differs).
 
 - Resampling reference clips from other rates than 24 kHz.
 - The `cuda` path is untested (no toolkit yet); Metal likewise.
-- Streaming audio out while the talker runs: `generate_from`'s callback and
-  `CodecDecoder::stream` are the pieces; nothing joins them yet.
 - Downloading checkpoints (hf-hub, behind a feature).
 - The CustomVoice checkpoints' built-in speakers (`spk_id`) are parsed but
   not offered.

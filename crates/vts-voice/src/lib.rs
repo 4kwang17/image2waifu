@@ -330,6 +330,59 @@ impl Voice {
         samples.drain(..cut.min(samples.len()));
         Ok(Utterance { audio: Audio::new(samples, self.codec.sample_rate()), generation })
     }
+
+    /// [`render`](Self::render) streamed: every `chunk` frames are decoded
+    /// as soon as the talker has made them and handed to `on_audio`
+    /// (generation stops when it returns `false`). `primed` is the codec
+    /// state after the context frames; the samples equal a one-pass decode.
+    fn render_stream(
+        &self,
+        req: &talker::Request,
+        opts: &SpeakOptions,
+        primed: codec::DecoderState,
+        chunk: usize,
+        mut on_audio: impl FnMut(&[f32]) -> bool,
+    ) -> Result<Utterance, Error> {
+        let prompt = self.talker.prompt(req)?;
+        let gen_opts = opts.generate_options(&self.talker, req.text);
+        let mut state = primed;
+        let mut pending: Vec<u32> = Vec::new();
+        let mut samples: Vec<f32> = Vec::new();
+        let mut failure: Option<Error> = None;
+        let mut listening = true;
+        let mut flush = |pending: &mut Vec<u32>, state: &mut codec::DecoderState| -> Result<bool, Error> {
+            if pending.is_empty() {
+                return Ok(true);
+            }
+            let codes = codec::Codes::new(NUM_CODEBOOKS, std::mem::take(pending))?;
+            let wav = self.codec.decode_step(state, &codes)?;
+            samples.extend_from_slice(&wav);
+            Ok(on_audio(&wav))
+        };
+        let generation = self.talker.generate_from(&prompt, &gen_opts, |frame| {
+            pending.extend_from_slice(frame);
+            if pending.len() < chunk.max(1) * NUM_CODEBOOKS {
+                return true;
+            }
+            match flush(&mut pending, &mut state) {
+                Ok(go_on) => {
+                    listening = go_on;
+                    go_on
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    false
+                }
+            }
+        })?;
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        if listening {
+            flush(&mut pending, &mut state)?;
+        }
+        Ok(Utterance { audio: Audio::new(samples, self.codec.sample_rate()), generation })
+    }
 }
 
 /// Audio and the frames it was decoded from.
@@ -409,6 +462,9 @@ pub struct Speaker {
     voice: Voice,
     encoder: codec::CodecEncoder,
     checkpoint: Checkpoint,
+    /// The codec state after the last voice's reference frames, so a
+    /// stream in that voice starts without decoding the clip again.
+    primed: std::sync::Mutex<Option<(Vec<Frame>, codec::DecoderState)>>,
 }
 
 impl Speaker {
@@ -420,7 +476,7 @@ impl Speaker {
             return Err(Error::Unsupported(format!("{} is not a Base model", voice.talker.dir().display())));
         }
         let encoder = codec::CodecEncoder::load(voice.talker.dir().join("speech_tokenizer"), &opts.device)?;
-        Ok(Self { voice, encoder, checkpoint })
+        Ok(Self { voice, encoder, checkpoint, primed: std::sync::Mutex::new(None) })
     }
 
     pub fn talker(&self) -> &Talker {
@@ -490,6 +546,38 @@ impl Speaker {
         voice: &VoiceProfile,
         opts: &SpeakOptions,
     ) -> Result<Utterance, Error> {
+        let (req, context) = self.request(text, language, voice, opts)?;
+        self.voice.render(&req, opts, context)
+    }
+
+    /// [`speak_with`](Self::speak_with), handing the audio to `on_audio` in
+    /// pieces of `chunk_frames` frames (80 ms each) while the rest is still
+    /// being generated; it returns `false` to stop. The pieces join into
+    /// the same samples a whole decode of those frames gives; the returned
+    /// utterance holds all of them.
+    pub fn speak_stream(
+        &self,
+        text: &str,
+        language: Language,
+        voice: &VoiceProfile,
+        opts: &SpeakOptions,
+        chunk_frames: usize,
+        on_audio: impl FnMut(&[f32]) -> bool,
+    ) -> Result<Utterance, Error> {
+        let (req, context) = self.request(text, language, voice, opts)?;
+        let primed = self.primed_state(context)?;
+        self.voice.render_stream(&req, opts, primed, chunk_frames, on_audio)
+    }
+
+    /// The talker request for `text` in `voice`, and the reference frames
+    /// it continues from (empty without in-context cloning).
+    fn request<'a>(
+        &self,
+        text: &'a str,
+        language: Language,
+        voice: &'a VoiceProfile,
+        opts: &SpeakOptions,
+    ) -> Result<(talker::Request<'a>, &'a [Frame]), Error> {
         let model = self.checkpoint.repo_id();
         let embedding = voice.embedding(model).ok_or_else(|| {
             Error::Unsupported(format!("voice {:?} has no embedding for {model}; prepare it first", voice.name))
@@ -501,7 +589,25 @@ impl Speaker {
             }
             None => (talker::Conditioning::SpeakerEmbedding(embedding), &[][..]),
         };
-        let req = talker::Request { text, language, conditioning, non_streaming: false };
-        self.voice.render(&req, opts, context)
+        Ok((talker::Request { text, language, conditioning, non_streaming: false }, context))
+    }
+
+    /// The codec state after decoding `context`, cached for the last one.
+    fn primed_state(&self, context: &[Frame]) -> Result<codec::DecoderState, Error> {
+        let codec = &self.voice.codec;
+        if context.is_empty() {
+            return Ok(codec.new_state());
+        }
+        let mut cache = self.primed.lock().map_err(|_| Error::Format("speaker state poisoned".into()))?;
+        if let Some((frames, state)) = cache.as_ref()
+            && frames.as_slice() == context
+        {
+            return Ok(state.clone());
+        }
+        let mut state = codec.new_state();
+        let codes = codec::Codes::new(NUM_CODEBOOKS, context.iter().flatten().copied().collect())?;
+        codec.decode_step(&mut state, &codes)?;
+        *cache = Some((context.to_vec(), state.clone()));
+        Ok(state)
     }
 }
