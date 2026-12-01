@@ -6,9 +6,12 @@
 오픈소스 파이프라인입니다. 완성된 버튜버는 웹 브라우저와 Windows·Ubuntu·macOS
 데스크톱 동반자 앱에서 돌아갑니다.
 
-> 상태: 초기 프로토타입입니다. 레이어 분리 → 자동 리깅 → 렌더링 흐름이 실제
-> 그림에서 처음부터 끝까지 돌아갑니다. 페르소나와 음성은 아직 만들지 않았고,
-> 일반 사용자가 쓸 단계는 아닙니다.
+> 상태: 초기 프로토타입입니다. 모든 단계가 실제 그림에서 돌아갑니다. 캐릭터
+> 만들기 마법사와 명령줄 모두에서 레이어 분리(See-through, 아직은 외부 Python
+> 명령으로 실행), 자동 리깅, 성격(OpenAI 호환 비전 LLM 아무거나), 목소리(Rust로
+> 이식한 Qwen3-TTS)를 거칩니다. 리깅한 모델은 데스크톱 뷰어, 데스크톱 동반자,
+> 브라우저에서 움직입니다. 캐릭터와 대화하기(목소리와 립싱크가 붙은 채팅)는 다음
+> 단계이고, 아직 일반 사용자가 쓸 단계는 아닙니다.
 
 ## 파이프라인
 
@@ -57,19 +60,84 @@
 | `vts-engine` | 모델의 CPU 계산: 파라미터, 디포머, 물리, 대기 모션, 표정, 립싱크 입력; 네이티브와 wasm |
 | `vts-rig` | 레이어 세트로부터 자동 리깅: 메시, 아틀라스, 디포머, 모션, 물리, 표정, 접힘 검사와 보고서 |
 | `vts-render` | 네이티브와 브라우저(WebGPU, WebGL2)용 wgpu 렌더러, 오프스크린 PNG 렌더 |
-| `vts-studio` | 뷰어와 데스크톱 동반자(eframe), 웹 빌드는 아직 패키징 전 |
-| `vts` (`crates/vts-cli`) | 명령줄 도구 |
+| `vts-project` | 캐릭터 프로젝트: 캐릭터마다 폴더 하나에 단계별 결과, 검토 상태, 피드백 기록 |
+| `vts-persona` | 캐릭터 카드(한국어·일본어 말투, 목소리 설명), OpenAI 호환 LLM 클라이언트, 초안과 부분 수정, 대화용 언어 처리 |
+| `vts-voice` | candle 위의 Qwen3-TTS: 텍스트 토크나이저, 토커, 화자 인코더, 12Hz 코덱; 목소리 디자인과 재사용, 스트리밍 |
+| `vts-studio` | 캐릭터 만들기 마법사, 뷰어, 데스크톱 동반자(eframe); 브라우저용 플레이어(WebGPU, WebGL2) |
+| `vts` (`crates/vts-cli`) | 명령줄 도구: `layers`, `rig`, `render`, `persona`, `voice`, `project` |
 
-리그 파이프라인(형식, 엔진, 자동 리거, 렌더러, 뷰어)의 설계는
-[docs/design/rig.md](./docs/design/rig.md)에 있습니다. 추론 크레이트는 그
-단계를 만들 때 추가합니다.
+설계 문서: [rig](./docs/design/rig.md)(형식, 엔진, 자동 리거, 렌더러, 뷰어),
+[app](./docs/design/app.md)(프로젝트, 마법사, 웹 플레이어),
+[persona](./docs/design/persona.md), [voice](./docs/design/voice.md).
+
+## 써 보기
+
+```sh
+cargo build --release -p vts-cli -p vts-studio      # vts-studio는 Rust 1.95 필요 (eframe 0.37)
+```
+
+- **마법사**: `vts-studio --wizard`로 캐릭터 프로젝트를 만들고 그림 → 레이어 →
+  리깅 → 성격 → 목소리를 차례로 거칩니다. 단계마다 결과를 보여 주고, 승인하거나
+  조정해서 다시 하거나 피드백을 남길 수 있습니다. `vts-studio --project 폴더
+  [--step persona]`로 기존 프로젝트를 엽니다.
+- **뷰어와 동반자**: `vts-studio model.vts.json [--companion]`.
+- **브라우저**: `cd crates/vts-studio && trunk build --release --offline`으로
+  빌드한 `dist/`를 서버에 올리고 `index.html?model=<주소>`를 엽니다(도구와
+  자세한 내용은 [app.md 4](./docs/design/app.md)).
+- **명령줄**:
+
+```sh
+vts layers from-seethrough SEE_THROUGH_출력 layers/       # See-through 출력 변환
+vts rig layers/ -o mika.vts.json                          # 자동 리깅과 보고서
+vts render mika.vts.json --sheet -o sheet.png             # 검사 포즈; --motion demo -o 폴더/ 로 GIF
+export VTS_LLM_BASE_URL=http://localhost:11434/v1 VTS_LLM_MODEL=qwen2.5vl:7b   # 또는 --base-url, --model
+vts persona draft picture.png -o mika.persona.json        # 비전 LLM이 카드 초안 작성
+vts persona refine mika.persona.json --field voice.pitch --feedback "더 낮게"
+vts persona chat mika.persona.json --lang ja
+vts voice design --card mika.persona.json -o voices/mika.voice.json
+vts voice say --voice voices/mika.voice.json --lang ja --text "こんにちは！" -o hello.wav
+vts project new mika/ Mika                                # 프로젝트 폴더에서 전부
+```
+
+성격 초안에는 비전 모델이 있는 OpenAI 호환 서버가 필요합니다. 로컬의 Ollama나
+LM Studio(Qwen2.5-VL-7B 같은 7B급 모델이 초안을 잘 씁니다. 2B 모델도 되지만 고칠
+곳이 많습니다), 또는 키를 환경 변수에 넣은 클라우드 서비스를 쓰면 됩니다.
+목소리에는 Hugging Face 캐시에 Qwen3-TTS 체크포인트가 있어야 합니다
+(`hf download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`, 그리고
+`Qwen/Qwen3-TTS-12Hz-0.6B-Base` 또는 `-1.7B-Base`).
 
 ## 필요 사양
 
-- **빌드:** Rust 1.88 이상
-- **캐릭터 만들기:** 레이어 분리용 GPU (계획: CUDA로 VRAM 8GB 이상 NVIDIA,
-  Metal로 Apple Silicon)
+- **빌드:** Rust 1.88 이상, `vts-studio`는 1.95 이상(eframe 0.37). 리눅스에서는
+  목소리 재생용 ALSA 헤더(`libasound2-dev`)
+- **캐릭터 만들기:** 레이어 분리용 GPU(See-through, VRAM 8GB 이상 NVIDIA).
+  목소리는 CPU에서 거의 실시간으로 돌아갑니다. 1.7B VoiceDesign 모델은 메모리
+  약 4.5GB, 0.6B Base 모델은 2.5GB가 필요합니다. NVIDIA GPU에서는(아래처럼
+  `--features cuda`로 빌드) 실시간보다 4~5배 빠르고 GPU 메모리를 5GB 넘게 쓰지
+  않습니다.
 - **버튜버 실행:** WebGL2를 지원하는 최신 브라우저 또는 데스크톱 앱. GPU 필요 없음
+
+### NVIDIA GPU에서 목소리 돌리기
+
+선택 사항입니다. 없으면 모두 CPU에서 돌아갑니다. `vts-cli`와 `vts-studio`의
+`cuda` 기능을 켜면 목소리 모델의 GPU 커널을 빌드하는데, 빌드할 때 CUDA 툴킷이
+필요합니다.
+
+- 툴킷을 지원하는 NVIDIA 드라이버(CUDA 13.4는 R615 이상. `nvidia-smi`가
+  드라이버가 지원하는 가장 새 CUDA 버전을 보여 줍니다). RTX 50 시리즈
+  (Blackwell)는 CUDA 12.8 이상이 필요합니다.
+- CUDA 툴킷만(NVIDIA의 `cuda-toolkit-13-4` 패키지. 드라이버는 따로 설치합니다),
+  그리고 `PATH`에 `nvcc`:
+
+```sh
+export PATH=/usr/local/cuda-13.4/bin:$PATH
+export CUDA_COMPUTE_CAP=120            # 선택: 내 GPU용으로만 빌드 (120 = RTX 50)
+cargo build --release -p vts-cli -p vts-studio --features vts-cli/cuda,vts-studio/cuda
+```
+
+GPU 빌드는 GPU가 있으면 GPU를, 없으면 CPU를 씁니다. `--device cpu`(또는
+`VTS_DEVICE=cpu`)와 마법사의 "Runs on" 설정으로 고를 수 있습니다. 자세한 내용과
+측정값은 [voice.md의 GPU 절](./docs/design/voice.md#gpu)에 있습니다.
 
 ## 외부 구성 요소 라이선스
 

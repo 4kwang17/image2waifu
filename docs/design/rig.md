@@ -1404,7 +1404,9 @@ aspect-preserving view fit are ported from Iki's `player.ts` and `view.ts`.
   A CI job should set `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` explicitly,
   so a run cannot pass on skipped tests. The WebGL2-only behaviour (the
   primitive restart above, the browser's framebuffer format) cannot be
-  tested natively; the web build has not run in a browser yet (5).
+  tested natively. The web build has run in Chrome 158 on WebGL2 and
+  WebGPU, both with an `Rgba8Unorm` framebuffer (5, app.md 4.3); the
+  primitive restart is still untested there.
 - Later: per-part tint and blend modes. Soft clip edges (raised in review,
   1.8): the stencil test is binary, so feathered mask edges alias; before the
   visual check step relies on clipping, try alpha-to-coverage under 4× MSAA,

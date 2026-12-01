@@ -6,9 +6,13 @@ An open-source pipeline that turns **one 2D anime character picture** into a
 **Korean / Japanese AI VTuber** that runs in the browser and as a desktop
 companion on Windows, Ubuntu and macOS.
 
-> Status: early prototype. The layer-split → auto-rig → render path runs end
-> to end on real pictures; persona and voice are not built yet, and nothing
-> here is ready for users.
+> Status: early prototype. Every stage runs on real pictures, in the
+> creation wizard and from the command line: layer split (See-through,
+> still run as an external Python command), auto-rig, persona (any
+> OpenAI-compatible vision LLM) and voice (Qwen3-TTS ported to Rust). The
+> rigged model plays in the desktop viewer, as a desktop companion and in
+> the browser. Talking to the character (chat with voice and lip-sync) is
+> next; nothing here is ready for users yet.
 
 ## Pipeline
 
@@ -59,20 +63,87 @@ whose ideas we study and port, not runtime dependencies:
 | `vts-engine` | CPU evaluation of a model: parameters, deformers, physics, idle motion, expressions, lip-sync input; native and wasm |
 | `vts-rig` | auto-rigger from a layer set: meshes, atlas, deformers, motions, physics, expressions, fold check and report |
 | `vts-render` | wgpu renderer for native and the browser (WebGPU, WebGL2); offscreen PNG renders |
-| `vts-studio` | viewer and desktop companion (eframe); the web build is not packaged yet |
-| `vts` (`crates/vts-cli`) | command-line tool |
+| `vts-project` | character projects: one folder per character with each stage's result, its review status and feedback history |
+| `vts-persona` | character cards (Korean and Japanese speech, voice description), an OpenAI-compatible LLM client, draft and refine, the chat language core |
+| `vts-voice` | Qwen3-TTS on candle: text tokenizer, talker, speaker encoder, 12 Hz codec; voice design and reuse, streaming |
+| `vts-studio` | the creation wizard, the viewer and the desktop companion (eframe); the player in the browser (WebGPU, WebGL2) |
+| `vts` (`crates/vts-cli`) | command-line tool: `layers`, `rig`, `render`, `persona`, `voice`, `project` |
 
-The rig pipeline's design (format, engine, auto-rigger, renderer, viewer) is
-in [docs/design/rig.md](./docs/design/rig.md). Inference crates are added when
-that stage is built.
+Design documents: [rig](./docs/design/rig.md) (format, engine, auto-rigger,
+renderer, viewer), [app](./docs/design/app.md) (projects, the wizard, the
+web player), [persona](./docs/design/persona.md) and
+[voice](./docs/design/voice.md).
+
+## Try it
+
+```sh
+cargo build --release -p vts-cli -p vts-studio      # vts-studio needs Rust 1.95 (eframe 0.37)
+```
+
+- **The wizard**: `vts-studio --wizard` creates a character project and walks
+  through picture → layers → rig → persona → voice, each result shown for
+  you to approve, adjust and redo, or leave feedback on.
+  `vts-studio --project DIR [--step persona]` opens one.
+- **The viewer and companion**: `vts-studio model.vts.json [--companion]`.
+- **In the browser**: `cd crates/vts-studio && trunk build --release
+  --offline`, serve `dist/` and open `index.html?model=<url>` (tools and
+  details in [app.md 4](./docs/design/app.md)).
+- **The command line**:
+
+```sh
+vts layers from-seethrough SEE_THROUGH_OUTPUT layers/     # map See-through's output
+vts rig layers/ -o mika.vts.json                          # auto-rig, with a report
+vts render mika.vts.json --sheet -o sheet.png             # check poses; --motion demo -o dir/ for a GIF
+export VTS_LLM_BASE_URL=http://localhost:11434/v1 VTS_LLM_MODEL=qwen2.5vl:7b   # or --base-url, --model
+vts persona draft picture.png -o mika.persona.json        # a vision LLM drafts the card
+vts persona refine mika.persona.json --field voice.pitch --feedback "lower"
+vts persona chat mika.persona.json --lang ja
+vts voice design --card mika.persona.json -o voices/mika.voice.json
+vts voice say --voice voices/mika.voice.json --lang ja --text "こんにちは！" -o hello.wav
+vts project new mika/ Mika                                # or all of it in a project folder
+```
+
+Persona drafting needs an OpenAI-compatible server with a vision model:
+Ollama or LM Studio locally (a 7B-class model such as Qwen2.5-VL-7B drafts
+well; 2B models work but need more fixing), or a cloud provider with its key
+in an environment variable. Voices need the Qwen3-TTS checkpoints in the
+Hugging Face cache (`hf download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`, and
+`Qwen/Qwen3-TTS-12Hz-0.6B-Base` or `-1.7B-Base`).
 
 ## Requirements
 
-- **Building:** Rust 1.88 or later.
-- **Creating a character:** a GPU for the layer split (planned: NVIDIA with
-  8 GB VRAM or more through CUDA, Apple Silicon through Metal).
+- **Building:** Rust 1.88 or later; 1.95 for `vts-studio` (eframe 0.37).
+  On Linux, the ALSA headers (`libasound2-dev`) for playing voices.
+- **Creating a character:** a GPU for the layer split (See-through; NVIDIA
+  with 8 GB VRAM or more). Voices run on the CPU at about real time: the
+  1.7B VoiceDesign model needs about 4.5 GB of memory, the 0.6B Base model
+  2.5 GB. On an NVIDIA GPU (a build with `--features cuda`, below) they
+  run four to five times faster than real time in under 5 GB of its
+  memory.
 - **Running the VTuber:** any modern browser with WebGL2, or the desktop app.
   No GPU needed.
+
+### Voices on an NVIDIA GPU
+
+Optional: without it everything runs on the CPU. The `cuda` feature of
+`vts-cli` and `vts-studio` builds the voice models' GPU kernels, which needs
+the CUDA toolkit at build time:
+
+- an NVIDIA driver new enough for the toolkit (R615 or newer for CUDA 13.4;
+  `nvidia-smi` shows the newest CUDA version the driver supports). RTX 50
+  cards (Blackwell) need CUDA 12.8 or newer.
+- the CUDA toolkit only (NVIDIA's `cuda-toolkit-13-4` package; the driver
+  is installed on its own), with `nvcc` on `PATH`:
+
+```sh
+export PATH=/usr/local/cuda-13.4/bin:$PATH
+export CUDA_COMPUTE_CAP=120            # optional: build only for your GPU (120 = RTX 50)
+cargo build --release -p vts-cli -p vts-studio --features vts-cli/cuda,vts-studio/cuda
+```
+
+A GPU build uses the GPU when the machine has one and the CPU otherwise;
+`--device cpu` (or `VTS_DEVICE=cpu`) and the wizard's "Runs on" setting
+choose. Details and measurements: [voice.md, GPU](./docs/design/voice.md#gpu).
 
 ## Third-party licenses
 
