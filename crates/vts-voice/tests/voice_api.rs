@@ -81,6 +81,20 @@ fn a_base_model_speaks_in_a_stored_voice() {
     let expected = (clip.samples.len() as f64 / 1920.0).ceil() as usize;
     assert_eq!(frames.len(), expected, "the clip's codec frames");
 
+    // One-token replies, embedding only (no transcript to lead in with).
+    for text in ["네", "응"] {
+        let opts = SpeakOptions { seed: 1, in_context: false, max_seconds: Some(3.0), ..SpeakOptions::default() };
+        let u = speaker.speak_with(text, Language::Korean, &voice, &opts).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert!(!u.generation.frames.is_empty() && u.audio.samples.len() == u.generation.frames.len() * 1920);
+        // A limit that is not a length speaks one frame, without a panic
+        // (and an infinite one is the model's own limit, see the unit test).
+        for secs in [f64::NAN, -1.0] {
+            let opts = SpeakOptions { max_seconds: Some(secs), ..opts.clone() };
+            let u = speaker.speak_with(text, Language::Korean, &voice, &opts).unwrap();
+            assert_eq!(u.generation.frames.len(), 1, "{secs}");
+        }
+    }
+
     for in_context in [true, false] {
         // Sampled with a fixed seed, as speech is meant to be: arg-max
         // decoding of this model tends to fall into silence.

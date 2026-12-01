@@ -26,8 +26,8 @@ designed voice; once the user accepts it, that clip *is* the voice.
 | checkpoint | role | talker width | memory (CPU, compact) | real-time factor (CPU) | GPU memory, RTF (bf16) |
 |---|---|---|---|---|---|
 | `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` | voice from a description | 2048 | 4.4 GB | 1.6 | 4.6 GB, 0.26 |
-| `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | speak in a stored voice | 2048 | 4.4 GB | 1.6 | 4.7 GB, 0.26 |
-| `Qwen/Qwen3-TTS-12Hz-0.6B-Base` | the same, smaller | 1024 | 2.4 GB | 1.1 | 2.8 GB, 0.19 |
+| `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | speak in a stored voice | 2048 | 4.4 GB | 1.6 | 4.6 GB, 0.26 |
+| `Qwen/Qwen3-TTS-12Hz-0.6B-Base` | the same, smaller | 1024 | 2.4 GB | 1.1 | 2.6 GB, 0.19 |
 
 Memory is the whole process with the codec loaded; the factor is generation
 time over audio time (lower is faster) with the talker's weights in bf16
@@ -49,7 +49,8 @@ with the rest of the project:
   `codec::Codes` (frame-major, `Codes::new(16, frames.flatten())`).
 - `Language` (`Auto`, `Korean`, `Japanese`, ... with `Language::parse("ko")`).
 - `Audio { samples: Vec<f32>, sample_rate }` with `read_wav` / `write_wav`
-  (through `codec::Wav`).
+  (through `codec::Wav`) and `check_reference` (24 kHz, every sample a
+  number: what the speaker and codec encoders take).
 - `VoiceProfile` (serde, below): what the project stores per character.
 - `VoiceDesigner::load(dir, &LoadOptions)` (1.7B VoiceDesign + codec):
   `speak(description, text, language, &SpeakOptions)` and
@@ -58,9 +59,12 @@ with the rest of the project:
   `speak_with_progress` and `design_with_progress` take a callback that is
   told how many frames are made (80 ms each) and stops generation when it
   returns `false` (the wizard's progress line and Stop button);
-  `max_frames(text, &opts)` is the length limit in frames.
+  `max_frames(text, &opts)` is the length limit in frames
+  (`SpeakOptions::max_frames`, the most frames `speak` can make).
 - `Speaker::load(Checkpoint::Base0_6B | Base1_7B, dir, &LoadOptions)` (a
-  Base model, its speaker encoder, the codec encoder and decoder):
+  Base model, its speaker encoder and the codec decoder; the codec encoder,
+  0.2 GB, is loaded the first time a clip is encoded, since speaking a
+  prepared voice never needs it):
   `prepare(&mut profile, &clip)` adds this checkpoint's speaker embedding
   and the clip's frames; `speak(text, language, &profile) -> Audio`;
   `speak_with(..., &SpeakOptions) -> Utterance`;
@@ -69,7 +73,10 @@ with the rest of the project:
   utterance reproducible; `in_context` (default on) shows the Base model
   the reference clip too; `greedy` is for parity checks only (arg-max
   speech soon stalls into silence); `max_seconds` defaults to 3 s plus
-  0.5 s per character.
+  0.5 s per character. The limit becomes a frame count clamped as a float
+  (one frame at least, the model's `max_new_tokens - 1` at most): an
+  infinite or huge limit is the model's own, and one that is not a positive
+  number (0, negative, NaN) one frame; before, `inf` overflowed `usize`.
 - Lower level, `talker::Talker`: `load`, `prompt(&Request)`,
   `generate(&Request, &GenerateOptions) -> Generation` and
   `generate_from(&Prompt, &opts, on_frame)`, whose callback sees each frame
@@ -157,7 +164,9 @@ wizard.
 }
 ```
 
-Unknown fields are refused. Embeddings are per checkpoint because the two
+Unknown fields are refused. `save` refuses a profile with a NaN or
+infinite embedding value (`VoiceProfile::check`): JSON would hold `null`
+there and the file would not load again. Embeddings are per checkpoint because the two
 Base models' speaker encoders have different widths (the talker's); the
 clip can always make more, so the clip is the voice and the rest is a
 cache. A profile with only an embedding still speaks (x-vector only).
@@ -367,7 +376,11 @@ with the codec), and `DeviceChoice::device_for(bytes)` /
 `LoadOptions::choose_for(choice, dir)` only with room for that checkpoint
 (`device::load_bytes`: its weights as held, plus 0.7 GB for the codec and
 working memory; 2.5 GB for the 0.6B Base model, 4.5 GB for the 1.7B
-ones). Otherwise Auto is the CPU. Free memory is known for CUDA
+ones). Otherwise Auto is the CPU. `VoiceDesigner::load` and
+`Speaker::load` check a GPU before loading (`device::check_room`): too
+little free is an error that says how much is free and needed and to use
+`--device cpu`, and a CUDA out-of-memory error while loading says the
+same (`device::explain_out_of_memory`). Free memory is known for CUDA
 (`device::gpu_memory`), not yet for Metal.
 
 Real-time factor (generation time over audio time; one Korean sentence,
@@ -377,13 +390,14 @@ the machine otherwise idle):
 | model | CPU f32 | GPU f32 (compact) | GPU f32 (wide) | GPU bf16 | GPU memory (bf16) |
 |---|---|---|---|---|---|
 | 1.7B VoiceDesign | 1.68 | 1.22 | does not fit | 0.26 | 4.6 GB |
-| 1.7B Base | 1.83 | 1.20 | does not fit | 0.26 | 4.7 GB |
-| 0.6B Base | 1.18 | 0.70 | 0.30 | 0.19 | 2.8 GB |
+| 1.7B Base | 1.83 | 1.20 | does not fit | 0.26 | 4.6 GB |
+| 0.6B Base | 1.18 | 0.70 | 0.30 | 0.19 | 2.6 GB |
 | codec decoder (whole sentence; 1 frame at a time) | 0.36; 0.55 | 0.028; 0.056 | | | 0.5 GB |
 | codec encoder (13 s clip) | 0.11 | 0.009 | | | |
 
 GPU memory is the card's peak use during the call (`nvidia-smi`), the codec
-included. Loading takes 1 to 2 s (0.6B) and 3 to 4 s (1.7B) from the page
+included (the Base models' figures since the codec encoder loads only to
+prepare a voice: 0.15 GB less). Loading takes 1 to 2 s (0.6B) and 3 to 4 s (1.7B) from the page
 cache on either device. Streaming on the GPU in bf16 gives the first audio
 0.07 s after the call with a primed voice (0.25 s in f32, 0.9 s on the
 CPU); the first call in a voice also primes the codec with the reference
@@ -424,11 +438,19 @@ A companion should start talking before the sentence is done.
 is a good size) as soon as the talker has made them, through the codec's
 causal state (`codec::DecoderState`, see "Codec"), and hands the samples to
 a callback that can stop generation. The pieces join into exactly the
-samples a one-pass decode of the same frames gives (checked: within 1e-6 of
-`speak_with` with the same seed). For in-context cloning the codec state
+samples a one-pass causal decode of the reference frames and the new ones
+gives (`DecodeOptions { restart: None, .. }`). `speak_with` decodes as the
+reference does, restarting every 300 frames (see "Codec"), so the two
+agree (checked: within 1e-4 with the same seed, 1.4e-6 measured) while the
+clip's frames and the new ones come to at most 300 (24 s), and differ near
+and after that seam otherwise: with an 83-frame clip, a 252-frame line
+differed by up to 4257 PCM steps after frame 300 (the reviewer's
+measurement). Both are causal decodes of the same frames; the stream's has
+no seam. For in-context cloning the codec state
 must first have decoded the reference clip's frames; `Speaker` keeps that
 primed state for the last voice it used, so only the first utterance in a
-voice pays for it. With the 0.6B model under load, the first audio arrives
+voice pays for it. The clip is decoded outside the cache's lock, so a
+stream in another voice need not wait for it. With the 0.6B model under load, the first audio arrives
 about 0.6 s (embedding only) to 0.9 s (in context, primed) after the call;
 priming a 6.6 s clip costs about 3 s once. Priming runs 4 frames per pass
 like the rest of the stream: decoded in one pass, the 83 frames of a 6.6 s
@@ -583,8 +605,8 @@ compact bf16 weights (the same values; only the summation order differs).
 - Choosing a smaller precision or model by free memory: without room
   `Auto` takes the CPU, and a named GPU is a clear error, but nothing tries
   compact f32 or the 0.6B model on the GPU instead.
-- The wizard keeps its Base model loaded between takes (2.8 GB of the GPU
-  for the 0.6B model in bf16, 4.7 GB for the 1.7B), next to whatever else
+- The wizard keeps its Base model loaded between takes (2.6 GB of the GPU
+  for the 0.6B model in bf16, 4.6 GB for the 1.7B), next to whatever else
   (the persona step's local language model) wants the card, and loads
   with `LoadOptions::choose`, which weighs the smallest model's room rather
   than the chosen one's (`choose_for`): the app's side

@@ -120,7 +120,7 @@ impl Language {
 /// The tensor types callers choose devices and precisions with.
 pub use candle_core::{DType, Device};
 pub use device::{DeviceChoice, describe as describe_device, gpu_backends};
-pub use talker::{Checkpoint, GenerateOptions, LoadOptions, Talker};
+pub use talker::{Checkpoint, GenerateOptions, GenerationConfig, LoadOptions, Talker};
 
 /// Mono audio.
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +148,22 @@ impl Audio {
     /// Writes a 16-bit PCM WAV file.
     pub fn write_wav(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         codec::Wav::mono(self.sample_rate, self.samples.clone()).write(path, codec::SampleFormat::Pcm16)?;
+        Ok(())
+    }
+
+    /// That this is a clip the speaker and codec encoders take: 24 kHz
+    /// and every sample a number (a float WAV can hold NaN or infinity,
+    /// which would make a NaN embedding).
+    pub fn check_reference(&self) -> Result<(), Error> {
+        if self.sample_rate != SAMPLE_RATE {
+            return Err(Error::Audio(format!(
+                "reference clips must be {SAMPLE_RATE} Hz, not {} Hz (resampling is not built yet)",
+                self.sample_rate
+            )));
+        }
+        if let Some(i) = self.samples.iter().position(|s| !s.is_finite()) {
+            return Err(Error::Audio(format!("sample {i} of the reference clip is {}", self.samples[i])));
+        }
         Ok(())
     }
 }
@@ -231,8 +247,22 @@ impl VoiceProfile {
         Ok(p)
     }
 
+    /// The profile as JSON. A profile [`check`](Self::check) refuses
+    /// (a NaN or infinite embedding value) would come out unreadable, since
+    /// JSON has no such numbers: [`save`](Self::save) checks first.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    /// That every embedding value is a finite number, so the profile reads
+    /// back as it was written.
+    pub fn check(&self) -> Result<(), Error> {
+        for e in &self.embeddings {
+            if let Some(v) = e.values.iter().find(|v| !v.is_finite()) {
+                return Err(Error::Format(format!("voice {:?}: the {} embedding holds {v}", self.name, e.model)));
+            }
+        }
+        Ok(())
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
@@ -240,7 +270,9 @@ impl VoiceProfile {
         Self::from_json(&std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?)
     }
 
+    /// Writes the profile, after [`check`](Self::check).
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        self.check()?;
         let path = path.as_ref();
         std::fs::write(path, self.to_json() + "\n").map_err(|e| Error::io(path, e))
     }
@@ -280,7 +312,9 @@ pub struct SpeakOptions {
     /// only, since arg-max speech from these models soon stalls into silence.
     pub greedy: bool,
     /// Stop after this much audio; `None` allows 3 s plus 0.5 s per
-    /// character of text, at most the model's `max_new_tokens`.
+    /// character of text. Always at least one frame (80 ms) and at most
+    /// the model's `max_new_tokens`; a limit that is not a positive number
+    /// (0, negative, NaN) means one frame, an infinite one the model's.
     pub max_seconds: Option<f64>,
 }
 
@@ -291,10 +325,28 @@ impl Default for SpeakOptions {
 }
 
 impl SpeakOptions {
-    fn generate_options(&self, talker: &Talker, text: &str) -> GenerateOptions {
-        let g = talker.generation_config();
+    /// The most frames speaking `text` may make: `max_seconds` (or its
+    /// default) in frames, within `[1, g.max_new_tokens - 1]` (the last
+    /// token drawn is never a frame, see [`GenerateOptions::max_new_tokens`]).
+    pub fn max_frames(&self, g: &GenerationConfig, text: &str) -> usize {
         let secs = self.max_seconds.unwrap_or(3.0 + 0.5 * text.chars().count() as f64);
-        let max_new_tokens = ((secs * FRAME_RATE).ceil() as usize + 1).min(g.max_new_tokens).max(2);
+        let most = g.max_new_tokens.saturating_sub(1).max(1);
+        let frames = (secs * FRAME_RATE).ceil();
+        // Clamped as a float: casting inf or 1e300 saturates and `+ 1`
+        // would then overflow; NaN and negatives are not a length.
+        if frames.is_nan() || frames < 1.0 {
+            1
+        } else if frames >= most as f64 {
+            most
+        } else {
+            frames as usize
+        }
+    }
+
+    fn generate_options(&self, g: &GenerationConfig, text: &str) -> GenerateOptions {
+        // One codebook-0 token more than frames: the last one drawn either
+        // ends the utterance or is where it is cut.
+        let max_new_tokens = self.max_frames(g, text) + 1;
         let mut opts = if self.greedy {
             GenerateOptions::greedy(g, max_new_tokens)
         } else {
@@ -314,9 +366,13 @@ struct Voice {
 impl Voice {
     fn load(checkpoint: Checkpoint, model_dir: Option<&Path>, opts: &LoadOptions) -> Result<Self, Error> {
         let dir = talker::hub::resolve(model_dir, checkpoint)?;
-        let talker = Talker::load(&dir, opts)?;
-        let codec = codec::CodecDecoder::load(dir.join("speech_tokenizer"), &opts.device)?;
-        Ok(Self { talker, codec })
+        device::check_room(&opts.device, device::load_bytes(&dir, opts))?;
+        let load = || -> Result<Self, Error> {
+            let talker = Talker::load(&dir, opts)?;
+            let codec = codec::CodecDecoder::load(dir.join("speech_tokenizer"), &opts.device)?;
+            Ok(Self { talker, codec })
+        };
+        load().map_err(|e| device::explain_out_of_memory(e, &opts.device))
     }
 
     /// Generates and decodes. `context` frames (an in-context reference)
@@ -337,7 +393,8 @@ impl Voice {
     ) -> Result<Utterance, Error> {
         let prompt = self.talker.prompt(req)?;
         let mut made = 0;
-        let generation = self.talker.generate_from(&prompt, &opts.generate_options(&self.talker, req.text), |_| {
+        let gen_opts = opts.generate_options(self.talker.generation_config(), req.text);
+        let generation = self.talker.generate_from(&prompt, &gen_opts, |_| {
             made += 1;
             on_frame(made)
         })?;
@@ -355,7 +412,9 @@ impl Voice {
     /// [`render`](Self::render) streamed: every `chunk` frames are decoded
     /// as soon as the talker has made them and handed to `on_audio`
     /// (generation stops when it returns `false`). `primed` is the codec
-    /// state after the context frames; the samples equal a one-pass decode.
+    /// state after the context frames; the samples equal a one-pass decode
+    /// (`DecodeOptions { restart: None, .. }`), which is what `render` gives
+    /// while context and new frames together stay within 300.
     fn render_stream(
         &self,
         req: &talker::Request,
@@ -365,7 +424,7 @@ impl Voice {
         mut on_audio: impl FnMut(&[f32]) -> bool,
     ) -> Result<Utterance, Error> {
         let prompt = self.talker.prompt(req)?;
-        let gen_opts = opts.generate_options(&self.talker, req.text);
+        let gen_opts = opts.generate_options(self.talker.generation_config(), req.text);
         let mut state = primed;
         let mut pending: Vec<u32> = Vec::new();
         let mut samples: Vec<f32> = Vec::new();
@@ -465,9 +524,9 @@ impl VoiceDesigner {
     }
 
     /// The most frames [`speak`](Self::speak) makes for `text`, at the
-    /// options' length limit.
+    /// options' length limit ([`SpeakOptions::max_frames`]).
     pub fn max_frames(&self, text: &str, opts: &SpeakOptions) -> usize {
-        opts.generate_options(&self.voice.talker, text).max_new_tokens
+        opts.max_frames(self.voice.talker.generation_config(), text)
     }
 
     /// Designs a voice: speaks `sample_text` in the described voice and
@@ -517,7 +576,11 @@ impl VoiceDesigner {
 /// the codec encoder for in-context cloning).
 pub struct Speaker {
     voice: Voice,
-    encoder: codec::CodecEncoder,
+    /// The codec encoder, loaded the first time a clip is encoded
+    /// ([`prepare`](Self::prepare)): speaking a prepared voice never needs
+    /// it, and it would hold 0.2 GB (of a GPU's memory, on a GPU).
+    encoder: std::sync::OnceLock<codec::CodecEncoder>,
+    device: Device,
     checkpoint: Checkpoint,
     /// The codec state after the last voice's reference frames, so a
     /// stream in that voice starts without decoding the clip again.
@@ -532,8 +595,28 @@ impl Speaker {
         if voice.talker.kind() != talker::ModelKind::Base {
             return Err(Error::Unsupported(format!("{} is not a Base model", voice.talker.dir().display())));
         }
-        let encoder = codec::CodecEncoder::load(voice.talker.dir().join("speech_tokenizer"), &opts.device)?;
-        Ok(Self { voice, encoder, checkpoint, primed: std::sync::Mutex::new(None) })
+        if !codec::speech_tokenizer_in(&voice.talker.dir().join("speech_tokenizer")) {
+            return Err(Error::ModelNotFound(format!("{} has no speech_tokenizer", voice.talker.dir().display())));
+        }
+        Ok(Self {
+            voice,
+            encoder: std::sync::OnceLock::new(),
+            device: opts.device.clone(),
+            checkpoint,
+            primed: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// The codec encoder, loaded on first use.
+    fn encoder(&self) -> Result<&codec::CodecEncoder, Error> {
+        if let Some(encoder) = self.encoder.get() {
+            return Ok(encoder);
+        }
+        let dir = self.voice.talker.dir().join("speech_tokenizer");
+        let encoder = codec::CodecEncoder::load(dir, &self.device)
+            .map_err(|e| device::explain_out_of_memory(e.into(), &self.device))?;
+        // Two threads may both have loaded it; either copy will do.
+        Ok(self.encoder.get_or_init(|| encoder))
     }
 
     pub fn talker(&self) -> &Talker {
@@ -546,24 +629,14 @@ impl Speaker {
 
     /// The speaker embedding of a reference clip (24 kHz).
     pub fn embed(&self, reference: &Audio) -> Result<Vec<f32>, Error> {
-        if reference.sample_rate != SAMPLE_RATE {
-            return Err(Error::Audio(format!(
-                "reference clips must be {SAMPLE_RATE} Hz, not {} Hz (resampling is not built yet)",
-                reference.sample_rate
-            )));
-        }
+        reference.check_reference()?;
         self.voice.talker.speaker_embedding(&reference.samples)
     }
 
     /// The codec frames of a reference clip (24 kHz).
     pub fn encode(&self, reference: &Audio) -> Result<Vec<Frame>, Error> {
-        if reference.sample_rate != SAMPLE_RATE {
-            return Err(Error::Audio(format!(
-                "reference clips must be {SAMPLE_RATE} Hz, not {} Hz",
-                reference.sample_rate
-            )));
-        }
-        let codes = self.encoder.encode(&reference.samples)?;
+        reference.check_reference()?;
+        let codes = self.encoder()?.encode(&reference.samples)?;
         if codes.quantizers() != NUM_CODEBOOKS {
             return Err(Error::Format(format!("the codec encoder gave {} codebooks", codes.quantizers())));
         }
@@ -609,9 +682,15 @@ impl Speaker {
 
     /// [`speak_with`](Self::speak_with), handing the audio to `on_audio` in
     /// pieces of `chunk_frames` frames (80 ms each) while the rest is still
-    /// being generated; it returns `false` to stop. The pieces join into
-    /// the same samples a whole decode of those frames gives; the returned
-    /// utterance holds all of them.
+    /// being generated; it returns `false` to stop. The returned utterance
+    /// holds all the pieces.
+    ///
+    /// The pieces join into the samples of one causal pass over the
+    /// reference frames and the new ones. [`speak_with`](Self::speak_with)
+    /// decodes as the reference does, restarting every 300 frames
+    /// ([`codec::Restart::REFERENCE`]): the two agree (to rounding) while
+    /// the reference clip's frames and the new ones come to at most 300
+    /// (24 s), and differ near and after that seam otherwise.
     pub fn speak_stream(
         &self,
         text: &str,
@@ -650,21 +729,76 @@ impl Speaker {
     }
 
     /// The codec state after decoding `context`, cached for the last one.
+    /// The clip is decoded a few frames per pass ([`codec::CodecDecoder::prime`]),
+    /// so priming takes no more memory than streaming, and without holding
+    /// the cache's lock, so other streams need not wait for it.
     fn primed_state(&self, context: &[Frame]) -> Result<codec::DecoderState, Error> {
         let codec = &self.voice.codec;
         if context.is_empty() {
             return Ok(codec.new_state());
         }
-        let mut cache = self.primed.lock().map_err(|_| Error::Format("speaker state poisoned".into()))?;
-        if let Some((frames, state)) = cache.as_ref()
-            && frames.as_slice() == context
-        {
-            return Ok(state.clone());
+        let cached = |cache: &Option<(Vec<Frame>, codec::DecoderState)>| {
+            cache.as_ref().filter(|(frames, _)| frames.as_slice() == context).map(|(_, state)| state.clone())
+        };
+        if let Some(state) = cached(&self.primed.lock().unwrap_or_else(|e| e.into_inner())) {
+            return Ok(state);
         }
         let mut state = codec.new_state();
         let codes = codec::Codes::new(NUM_CODEBOOKS, context.iter().flatten().copied().collect())?;
-        codec.decode_step(&mut state, &codes)?;
-        *cache = Some((context.to_vec(), state.clone()));
+        codec.prime(&mut state, &codes)?;
+        *self.primed.lock().unwrap_or_else(|e| e.into_inner()) = Some((context.to_vec(), state.clone()));
         Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_length_limit_is_a_frame_count_whatever_the_seconds() {
+        let g = GenerationConfig { max_new_tokens: 8192, ..GenerationConfig::default() };
+        let frames =
+            |secs: Option<f64>| SpeakOptions { max_seconds: secs, ..SpeakOptions::default() }.max_frames(&g, "abc");
+        // 3 s plus 0.5 s per character, in 80 ms frames, rounded up.
+        assert_eq!(frames(None), 57);
+        assert_eq!(frames(Some(1.0)), 13);
+        assert_eq!(frames(Some(0.08)), 1);
+        // No overflow, no panic: the model's limit, or one frame.
+        for huge in [f64::INFINITY, 1e300, 1e30] {
+            assert_eq!(frames(Some(huge)), 8191, "{huge}");
+        }
+        for nothing in [f64::NAN, -1.0, 0.0, f64::NEG_INFINITY] {
+            assert_eq!(frames(Some(nothing)), 1, "{nothing}");
+        }
+        // The generation options draw one token more than the frames kept.
+        let opts = SpeakOptions { max_seconds: Some(1.0), ..SpeakOptions::default() };
+        assert_eq!(opts.generate_options(&g, "abc").max_new_tokens, 14);
+        let greedy = SpeakOptions { greedy: true, max_seconds: Some(f64::INFINITY), ..SpeakOptions::default() };
+        assert_eq!(greedy.generate_options(&g, "abc").max_new_tokens, 8192);
+    }
+
+    #[test]
+    fn a_profile_that_would_not_read_back_is_not_saved() {
+        let mut p = VoiceProfile::new("nan");
+        p.set_embedding("Qwen/Qwen3-TTS-12Hz-0.6B-Base", vec![0.5, f32::NAN]);
+        assert!(p.check().unwrap_err().to_string().contains("NaN"));
+        let path = std::env::temp_dir().join(format!("vts-voice-nan-{}.voice.json", std::process::id()));
+        assert!(p.save(&path).is_err() && !path.exists());
+        // What it would have written does not load.
+        assert!(VoiceProfile::from_json(&p.to_json()).is_err());
+        p.set_embedding("Qwen/Qwen3-TTS-12Hz-0.6B-Base", vec![0.5, 1.0]);
+        p.save(&path).unwrap();
+        assert_eq!(VoiceProfile::load(&path).unwrap(), p);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn reference_clips_are_24_khz_numbers() {
+        assert!(Audio::new(vec![0.0; 10], SAMPLE_RATE).check_reference().is_ok());
+        assert!(Audio::new(vec![0.0; 10], 16_000).check_reference().unwrap_err().to_string().contains("16000 Hz"));
+        let error = Audio::new(vec![0.0, f32::NAN, 0.0], SAMPLE_RATE).check_reference().unwrap_err().to_string();
+        assert!(error.contains("sample 1"), "{error}");
+        assert!(Audio::new(vec![f32::INFINITY], SAMPLE_RATE).check_reference().is_err());
     }
 }
