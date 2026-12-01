@@ -314,7 +314,9 @@ test suite plays nothing unless `VTS_TEST_AUDIO=1`.
 picture|layers|rig|persona|voice|finish]` opens a project at a step
 (default: its first stage not approved). With `--screenshot`, frames
 while the wizard has a job running (loading the step's result) do not
-count, so the capture shows the result rather than a spinner.
+count, so the capture shows the result rather than a spinner; after 600 s
+of that, they stop counting as progress for the watchdog, so a load that
+never ends fails the run.
 
 ### 3.6 Tests
 

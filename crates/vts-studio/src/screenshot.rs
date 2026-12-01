@@ -23,6 +23,11 @@ use vts_render::wgpu;
 /// going as long as frames keep coming.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long the app may stay busy (the wizard loading a step's result)
+/// with its frames still counting as progress. A load that never ends then
+/// stalls the run like a window that never shows.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Whether egui-wgpu can capture a framebuffer of `format`: it reads back
 /// only these two and on any other logs an error and never answers.
 pub fn capturable(format: wgpu::TextureFormat) -> bool {
@@ -46,6 +51,8 @@ pub struct Screenshot {
     receiver: Receiver<Arc<egui::ColorImage>>,
     outcome: Outcome,
     watchdog: Arc<Watchdog>,
+    /// Since when the app has been busy, frame after frame.
+    busy_since: Option<Instant>,
 }
 
 /// The run's progress, which the watchdog thread checks.
@@ -56,11 +63,18 @@ struct Watchdog {
     last: AtomicU64,
     /// Whether the capture was requested (so only its arrival is progress).
     requested: AtomicBool,
+    /// Whether the app was busy for longer than [`BUSY_TIMEOUT`].
+    stuck: AtomicBool,
 }
 
 impl Watchdog {
     fn new() -> Self {
-        Self { start: Instant::now(), last: AtomicU64::new(0), requested: AtomicBool::new(false) }
+        Self {
+            start: Instant::now(),
+            last: AtomicU64::new(0),
+            requested: AtomicBool::new(false),
+            stuck: AtomicBool::new(false),
+        }
     }
 
     fn now_ms(&self) -> u64 {
@@ -82,6 +96,8 @@ impl Watchdog {
         let seconds = TIMEOUT.as_secs();
         Some(if self.requested.load(Ordering::Relaxed) {
             format!("the window capture did not arrive {seconds} s after it was requested")
+        } else if self.stuck.load(Ordering::Relaxed) {
+            format!("the app's background work did not finish in {} s", BUSY_TIMEOUT.as_secs() + seconds)
         } else {
             format!("no new frame for {seconds} s; is the window visible?")
         })
@@ -95,7 +111,18 @@ impl Screenshot {
     pub fn new(path: PathBuf, frames: u32, toggle_at: Option<u32>, outcome: Outcome) -> Self {
         let (sender, receiver) = mpsc::channel();
         let watchdog = Arc::new(Watchdog::new());
-        Self { path, frames: frames.max(1), toggle_at, seen: 0, requested: false, sender, receiver, outcome, watchdog }
+        Self {
+            path,
+            frames: frames.max(1),
+            toggle_at,
+            seen: 0,
+            requested: false,
+            sender,
+            receiver,
+            outcome,
+            watchdog,
+            busy_since: None,
+        }
     }
 
     /// Starts a thread that ends the process (status 2) when the run goes
@@ -122,13 +149,21 @@ impl Screenshot {
 
     /// Call once per frame, after the UI is laid out. Frames while the app
     /// is `busy` (background work the picture should show, such as the
-    /// wizard loading a step's result) do not count towards the capture.
+    /// wizard loading a step's result) do not count towards the capture,
+    /// and are progress only for [`BUSY_TIMEOUT`].
     pub fn on_frame(&mut self, ctx: &egui::Context, busy: bool) {
         ctx.request_repaint();
-        if !busy {
+        let progress = if busy {
+            let since = *self.busy_since.get_or_insert_with(Instant::now);
+            let within = since.elapsed() <= BUSY_TIMEOUT;
+            self.watchdog.stuck.store(!within, Ordering::Relaxed);
+            within
+        } else {
+            self.busy_since = None;
             self.seen = self.seen.saturating_add(1);
-        }
-        if !self.requested {
+            true
+        };
+        if !self.requested && progress {
             self.watchdog.beat(self.watchdog.now_ms());
         }
         if !self.requested && self.seen >= self.frames {
@@ -213,6 +248,32 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         frame(&mut shot);
         assert_eq!(shot.watchdog.last.load(Ordering::Relaxed), at_request, "waiting for the capture is not progress");
+    }
+
+    /// Background work that never ends (a hung load) stops beating the
+    /// watchdog once it has run for [`BUSY_TIMEOUT`].
+    #[test]
+    fn busy_frames_are_progress_only_for_a_while() {
+        let ctx = egui::Context::default();
+        let path = std::env::temp_dir().join("vts-studio-unused-busy.png");
+        let mut shot = Screenshot::new(path, 3, None, Outcome::default());
+        let frame = |shot: &mut Screenshot| {
+            ctx.run_ui(egui::RawInput::default(), |ui| shot.on_frame(ui.ctx(), true)).textures_delta.clear();
+        };
+        frame(&mut shot);
+        shot.watchdog.last.store(0, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(5));
+        frame(&mut shot);
+        assert!(shot.watchdog.last.load(Ordering::Relaxed) > 0, "a busy frame beats at first");
+        assert_eq!(shot.seen, 0, "busy frames do not count");
+        // Busy for longer than the limit.
+        shot.busy_since = Instant::now().checked_sub(BUSY_TIMEOUT + Duration::from_secs(1));
+        shot.watchdog.last.store(0, Ordering::Relaxed);
+        frame(&mut shot);
+        assert_eq!(shot.watchdog.last.load(Ordering::Relaxed), 0, "no longer progress");
+        let limit = TIMEOUT.as_millis() as u64;
+        let why = shot.watchdog.stalled(limit + 1).unwrap();
+        assert!(why.contains("background work did not finish"), "{why}");
     }
 
     #[test]
