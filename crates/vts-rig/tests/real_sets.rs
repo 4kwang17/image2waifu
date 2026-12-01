@@ -32,7 +32,9 @@ const CORNERS: [&str; 9] = [
     param::MOUTH_OPEN,
 ];
 
-fn check(name: &str, expected_warning: &str) {
+/// Rigs the set and checks it; `expected` are the starts of the warnings it
+/// must give, and it may give no others.
+fn check(name: &str, expected: &[&str]) {
     let Some(set) = layers(name) else { return };
     let Rigged { model, report } = vts_rig::rig(&set, &Options::default()).expect("the set rigs");
     eprintln!("{name}:\n{report}");
@@ -40,9 +42,16 @@ fn check(name: &str, expected_warning: &str) {
     assert_eq!(Model::from_json(&model.to_json().unwrap()).unwrap(), model);
     assert!(report.folds.is_empty(), "unexpected folds: {:?}", report.folds);
     assert!(report.fold_poses > 500);
+    for start in expected {
+        assert!(
+            report.warnings.iter().any(|w| w.starts_with(start)),
+            "expected a warning starting {start:?}: {:?}",
+            report.warnings
+        );
+    }
     assert!(
-        report.warnings.iter().any(|w| w.starts_with(expected_warning)),
-        "expected a warning starting {expected_warning:?}: {:?}",
+        report.warnings.iter().all(|w| expected.iter().any(|start| w.starts_with(start))),
+        "unexpected warnings (layer sets made by an older `vts layers from-seethrough`? regenerate them): {:?}",
         report.warnings
     );
     for id in [param::ANGLE_X, param::EYE_BALL_X, param::BROW_L_Y, param::HAIR_FRONT, param::HAIR_BACK] {
@@ -92,12 +101,14 @@ fn check(name: &str, expected_warning: &str) {
 
 #[test]
 fn the_sample_set_rigs_cleanly() {
-    // Its hair_front holds a hallucinated grey headwear blob.
-    check("sample-layers", "hair_front: a separate island");
+    // The mapper drops the grey headwear strip See-through hallucinated
+    // beside the hair, so nothing is left to warn about.
+    check("sample-layers", &[]);
 }
 
 #[test]
 fn the_silver_set_rigs_cleanly() {
-    // Its nose layer is a skin-coloured disc, not a nose mark.
-    check("silver-layers", "nose: its box is");
+    // The mapper turned See-through's skin disc back into the picture's soft
+    // nose shading, which still spans 0.16 hh at alpha 128.
+    check("silver-layers", &["nose: its box is"]);
 }

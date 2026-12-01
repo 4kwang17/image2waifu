@@ -511,6 +511,38 @@ eye_L/R iris_L/R lash_lower_L/R lash_L/R brow_L/R hair_front`; its face box
 (alpha ≥ 8) is x 305..773, y 327..760 and `eye_L` is x 603..707, y 535..597.
 Missing optional roles simply drop their motions.
 
+The See-through mapper (`vts layers from-seethrough`, `vts_layers::seethrough`)
+checks the decomposition against the source picture, `src_img.png`, before
+it crops, because a decomposition model paints every layer anew and can add
+paint the picture never showed; `mapping.json` lists what it did (`dropped`,
+`cleaned`):
+
+- **Accessory islands the picture lacks** are dropped. Each 8-connected
+  island of `headwear` and `earwear` (merged on top of the bangs and the
+  face, so visible at rest wherever they lie) is kept only if at least 25 %
+  of its opaque pixels have a picture colour within RGB distance 40 at or
+  next to them. The sample's grey "headwear" strip beside the hair, over
+  the white background, matches 11 % and is dropped; silver's real flowers
+  match 93 %. Dropping, not just flagging, is right here: such an island is
+  either hallucinated or belongs behind the part it was merged over, and
+  either way it would be drawn wrongly.
+- **The nose and the mouth** get their alpha re-derived from the picture:
+  where the face lies opaque underneath and nothing drawn above the features
+  (hair, glasses, eyes, the other feature) covers the spot, a pixel of
+  feature colour `N` over face colour `F` keeps the opacity `a` that best
+  explains the picture's colour `S`, `S ≈ a·N + (1 − a)·F`, at most its own
+  (and none where `N` is within RGB distance 4 of `F`, ramping in over the
+  next 12). The layer is first aligned to the picture by the shift within
+  ±3 px that best reproduces it, and a pixel may be explained by the picture
+  one pixel away when that colour lies near the line from `F` through `N`.
+  See-through drew silver's soft nose shading as an opaque skin disc with a
+  dark rim; this keeps 64 % of it, the shading, highlight and nostril the
+  picture shows. A feature under 8 source px across (the sample's: the face
+  is 115 px wide there) is left alone, since the layers sit a few pixels off
+  the picture; so is one the picture explains none of (it may be covered).
+  A plain difference key against the face was tried first and kept exactly
+  the wrong part, the dark rim.
+
 ### 3.2 Measurements
 
 `box(role, a)`: the tight box of pixels with alpha ≥ `a`. Crop boxes use
@@ -837,14 +869,18 @@ left empty is dropped. `L/R` means both sides.
   wrong, so the "check motion" step looks at them; cleaning pixels is not the
   rigger's job: a layer with no pixel of alpha ≥ 128 (landmarks fall back to
   the faint box); a nose box over `0.12·hh` (silver's split left a 36 px skin
-  disc that slides over the face on a turn); eyes whose centres differ by
-  over `0.15·hh`; a mouth wider than half the face; an iris wider than 1.1×
-  its eye white; a brow below its eye; an eye, iris, brow, nose or mouth
-  centred outside the face's crop; a chin closer than 20 % of the face's
+  disc that slid over the face on a turn; the See-through mapper now turns
+  it back into the picture's soft nose shading, which still spans
+  `0.16·hh` at alpha 128, so the warning stays for that set); eyes whose
+  centres differ by over `0.15·hh`; a mouth wider than half the face; an
+  iris wider than 1.1× its eye white; a brow below its eye; an eye, iris,
+  brow, nose or mouth centred outside the face's crop; a chin closer than 20 % of the face's
   height to the eye row; and, in `hair_front`, `hair_back`, `body` and
   `face`, a separate opaque island of at least 1 % of the layer whose mean
   luma differs from the main island's by 100 or more (the sample's grey
-  headwear blob in `hair_front`).
+  headwear blob in `hair_front`, which the See-through mapper now drops
+  because the source picture does not show it). Layer sets from other
+  sources get no such cleanup, so the warnings stay.
 - Key no mask part's opacity (1.8): parts that something clips to (the eye
   whites, the face) keep their base opacity.
 - Tests: synthetic layer sets (rectangles, as in `vts-layers`'s See-through
@@ -854,9 +890,10 @@ left empty is dropped. `L/R` means both sides.
   a planted fold is found); the real sets when present (`sample-layers`,
   `silver-layers`): rig them, validate, evaluate every corner of the head,
   body, eye and mouth parameters crossed with every other parameter at its
-  min, default and max (1536 poses), assert finite output, no unexpected
-  folds and the expected warning, and run a puppet through every expression
-  with lip-sync.
+  min, default and max (1536 poses), assert finite output, no folds and
+  exactly the expected warnings (none for the sample, the nose box for
+  silver, from layer sets the current mapper made), and run a puppet through
+  every expression with lip-sync.
 - `crates/vts-rig/examples/rig_dir.rs` rigs a layer directory like
   `vts rig` without the CLI; `examples/sheet.rs` tiles renders into a contact
   sheet for eyeballing.

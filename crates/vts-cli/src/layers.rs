@@ -40,6 +40,12 @@ pub fn run(cmd: LayersCommand) -> Result<()> {
             if !report.skipped.is_empty() {
                 println!("skipped: {}", report.skipped.join(", "));
             }
+            for line in &report.dropped {
+                println!("dropped: {line}");
+            }
+            for line in &report.cleaned {
+                println!("cleaned: {line}");
+            }
         }
         LayersCommand::Check { dir } => {
             let set = LayerSet::load_dir(&dir)?;

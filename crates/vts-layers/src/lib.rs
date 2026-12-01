@@ -8,6 +8,7 @@
 //! [`seethrough`] maps the per-tag output of a See-through style decomposition
 //! onto a layer set.
 
+mod clean;
 mod ops;
 mod role;
 pub mod seethrough;

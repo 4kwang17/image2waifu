@@ -7,7 +7,10 @@
 //!
 //! This module merges and splits those tags into roles, splits paired parts
 //! into the character's left and right, and crops a front-facing bust, the
-//! framing the auto-rigger is built for.
+//! framing the auto-rigger is built for. Against the source picture
+//! (`src_img.png`, which See-through writes beside the tags) it also drops
+//! accessory islands the picture does not show and re-derives the alpha of
+//! the nose and the mouth (see [`crate::clean`]); `mapping.json` lists both.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,6 +18,7 @@ use std::path::Path;
 use image::RgbaImage;
 use serde::Serialize;
 
+use crate::clean::{self, Matte};
 use crate::ops::{self, Rect};
 use crate::{LayerSet, LayersError, Role, Side};
 
@@ -23,6 +27,14 @@ pub const DEFAULT_WIDTH: u32 = 1100;
 
 /// See-through zeroes alpha below this as decomposition noise; so do we.
 const NOISE_ALPHA: u8 = 15;
+
+/// Accessory tags merged on top of another part's tag; islands of them the
+/// source picture does not show are dropped.
+const ACCESSORY_TAGS: [&str; 2] = ["headwear", "earwear"];
+
+/// Tags drawn above the face's features: where they cover a feature, the
+/// picture shows them, not the feature, so it is not cleaned there.
+const ABOVE_FEATURES: [&str; 7] = ["front hair", "headwear", "eyewear", "eyebrow", "eyelash", "eyewhite", "irides"];
 
 /// Tags merged into the single `body` role, back to front.
 const BODY_TAGS: [&str; 10] =
@@ -49,6 +61,12 @@ pub struct Report {
     pub merged: BTreeMap<String, Vec<String>>,
     /// Tags that were absent or could not be mapped yet.
     pub skipped: Vec<String>,
+    /// Islands removed because the source picture does not show them
+    /// (hallucinated accessories), with where they were on the canvas.
+    pub dropped: Vec<String>,
+    /// Features whose alpha was re-derived from the source picture, or why
+    /// one was left as it was.
+    pub cleaned: Vec<String>,
     /// Bust crop in source pixels: `[x0, y0, x1, y1]`.
     pub crop: [i64; 4],
     /// Output canvas `[width, height]`.
@@ -68,15 +86,45 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
     let eye_box = ops::alpha_bbox(&eyewhite, 64);
     let centre_x = eye_box.map_or(face_box.center_x(), |b| b.center_x());
 
+    let crop = bust_box(face_box, eye_box);
+    let width = opts.width.max(1);
+    let scale = f64::from(width) / crop.width() as f64;
+    let height = ((crop.height() as f64 * scale).round() as u32).max(1);
+    // Source pixels to canvas pixels, for the notes.
+    let to_canvas =
+        |x: i64, y: i64| (((x - crop.x0) as f64 * scale).round() as i64, ((y - crop.y0) as f64 * scale).round() as i64);
+
     let mut merged = BTreeMap::new();
     let mut skipped = Vec::new();
+    let mut dropped = Vec::new();
+    let mut cleaned = Vec::new();
     let mut roles: BTreeMap<Role, RgbaImage> = BTreeMap::new();
+    let source = tags.source()?;
+    if source.is_none() {
+        cleaned.push("nothing checked: no usable src_img.png to compare the layers with".to_owned());
+    }
 
     let mut merge = |role: Role, names: &[&str], tags: &Tags, roles: &mut BTreeMap<Role, RgbaImage>| {
         let mut out: Option<RgbaImage> = None;
         let mut used = Vec::new();
         for name in names {
-            if let Some(img) = tags.load(name)? {
+            if let Some(mut img) = tags.load(name)? {
+                if let Some(src) = source.as_ref().filter(|_| ACCESSORY_TAGS.contains(name)) {
+                    for island in clean::unseen_islands(&img, src) {
+                        island.erase(&mut img);
+                        let (x0, y0, x1, y1) = island.bbox;
+                        let ((cx0, cy0), (cx1, cy1)) = (to_canvas(x0, y0), to_canvas(x1, y1));
+                        dropped.push(format!(
+                            "{name}: an island at x {cx0}..{cx1}, y {cy0}..{cy1} (canvas px; {} source px), of \
+                             which only {:.0} % appears in the source picture",
+                            island.pixels,
+                            island.seen * 100.0
+                        ));
+                    }
+                    if ops::is_empty(&img) {
+                        continue;
+                    }
+                }
                 match out.as_mut() {
                     Some(base) => ops::over(base, &img),
                     None => out = Some(img),
@@ -124,9 +172,34 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         None => skipped.push("eyelash".to_owned()),
     }
 
-    for (tag, role) in [("nose", Role::Nose), ("mouth", Role::Mouth)] {
+    for (tag, role, other) in [("nose", Role::Nose, "mouth"), ("mouth", Role::Mouth, "nose")] {
         match tags.load(tag)? {
-            Some(img) => {
+            Some(mut img) => {
+                if let Some(src) = &source {
+                    let guard = tags.coverage(ABOVE_FEATURES.iter().copied().chain([other]))?;
+                    match clean::matte_feature(&mut img, &face, src, &guard) {
+                        Matte::Cleaned { kept, shift } => {
+                            let aligned = if shift == (0, 0) {
+                                String::new()
+                            } else {
+                                format!(", aligned to it by ({}, {}) source px", shift.0, shift.1)
+                            };
+                            cleaned.push(format!(
+                                "{tag}: alpha re-derived from the source picture, {:.0} % of it kept{aligned}",
+                                kept * 100.0
+                            ));
+                        }
+                        Matte::TooSmall { side } => cleaned.push(format!(
+                            "{tag}: left as is: {side} source px across, too small to compare with the picture"
+                        )),
+                        Matte::Unseen { kept } => cleaned.push(format!(
+                            "{tag}: left as is: the source picture explains only {:.0} % of it and none of its \
+                             opaque pixels (covered there, or the layer is off)",
+                            kept * 100.0
+                        )),
+                        Matte::Empty => {}
+                    }
+                }
                 roles.insert(role, img);
             }
             None => skipped.push(tag.to_owned()),
@@ -139,11 +212,6 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
 
     // A half can come out empty, e.g. a brow hidden under the bangs.
     roles.retain(|_, img| !ops::is_empty(img));
-
-    let crop = bust_box(face_box, eye_box);
-    let width = opts.width.max(1);
-    let scale = f64::from(width) / crop.width() as f64;
-    let height = ((crop.height() as f64 * scale).round() as u32).max(1);
 
     let mut set = LayerSet::new(width, height);
     for (role, img) in &roles {
@@ -159,6 +227,8 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         centre_x,
         merged,
         skipped,
+        dropped,
+        cleaned,
         crop: [crop.x0, crop.y0, crop.x1, crop.y1],
         canvas: [width, height],
         roles: set.iter().map(|(r, _)| r.to_string()).collect(),
@@ -192,6 +262,34 @@ impl Tags<'_> {
         }
         ops::clear_faint(&mut img, NOISE_ALPHA);
         Ok((!ops::is_empty(&img)).then_some(img))
+    }
+
+    /// The source picture, `src_img.png`, as See-through saved it; `None`
+    /// when it is absent or not the tags' size.
+    fn source(&self) -> Result<Option<RgbaImage>, LayersError> {
+        let path = self.dir.join("src_img.png");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let img = image::open(&path).map_err(|e| LayersError::image(&path, e))?.into_rgba8();
+        Ok(self.size.is_none_or(|size| img.dimensions() == size).then_some(img))
+    }
+
+    /// The highest alpha of `tags` at every pixel, row by row (empty when
+    /// none of them exists).
+    fn coverage<'t>(&self, tags: impl IntoIterator<Item = &'t str>) -> Result<Vec<u8>, LayersError> {
+        let mut out: Vec<u8> = Vec::new();
+        for tag in tags {
+            if let Some(img) = self.load(tag)? {
+                if out.is_empty() {
+                    out = vec![0; img.pixels().len()];
+                }
+                for (o, p) in out.iter_mut().zip(img.pixels()) {
+                    *o = (*o).max(p[3]);
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -305,5 +403,44 @@ mod tests {
         let err = map_dir(&dir, Options::default()).unwrap_err();
         fs::remove_dir_all(&dir).unwrap();
         assert!(err.to_string().contains("no face layer"), "{err}");
+    }
+
+    #[test]
+    fn cleans_the_layers_against_the_source_picture() {
+        let dir = std::env::temp_dir().join(format!("vts-seethrough-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_tags(&dir);
+        // The picture: skin on white, a small nose mark and a red ribbon.
+        let mut src = blob(&[(0, 0, W, H)], [255, 255, 255]);
+        ops::over(&mut src, &blob(&[(150, 100, 250, 220)], [250, 220, 200]));
+        ops::over(&mut src, &blob(&[(199, 176, 201, 184)], [140, 70, 60]));
+        ops::over(&mut src, &blob(&[(190, 195, 210, 200)], [200, 80, 80]));
+        ops::over(&mut src, &blob(&[(160, 84, 180, 94)], [200, 40, 40]));
+        src.save(dir.join("src_img.png")).unwrap();
+        // See-through's nose: the mark inside an opaque, darker skin disc.
+        let mut nose = blob(&[(192, 172, 208, 188)], [232, 196, 180]);
+        ops::over(&mut nose, &blob(&[(199, 176, 201, 184)], [140, 70, 60]));
+        nose.save(dir.join("nose.png")).unwrap();
+        // Headwear: the real ribbon and a grey strip the picture lacks.
+        let mut wear = blob(&[(160, 84, 180, 94)], [205, 45, 40]);
+        ops::over(&mut wear, &blob(&[(300, 40, 312, 90)], [150, 150, 150]));
+        wear.save(dir.join("headwear.png")).unwrap();
+
+        let (set, report) = map_dir(&dir, Options { width: 300 }).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(report.dropped.len(), 1, "{:?}", report.dropped);
+        assert!(report.dropped[0].starts_with("headwear: an island"), "{:?}", report.dropped);
+        assert!(report.cleaned.iter().any(|c| c.starts_with("nose: alpha re-derived")), "{:?}", report.cleaned);
+        // The strip is gone from the bangs, the ribbon stays.
+        // (The crop is 300 source px wide, so canvas px = source px - (50, 10).)
+        let bangs = set.get(Role::HairFront).unwrap();
+        let box_ = ops::alpha_bbox(bangs, 128).unwrap();
+        assert!(box_.x1 <= 210, "the strip stayed: {box_:?}");
+        let ribbon = bangs.get_pixel(120, 79);
+        assert!(ribbon[0] > 150 && ribbon[1] < 100, "the ribbon went: {ribbon:?}");
+        // Only the mark is left of the nose: much narrower than the 16 px disc.
+        let nose = ops::alpha_bbox(set.get(Role::Nose).unwrap(), 128).unwrap();
+        assert!(nose.width() < 8, "{nose:?}");
     }
 }
