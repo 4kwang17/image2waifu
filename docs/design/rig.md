@@ -799,8 +799,8 @@ the centre, and the fold check (3.9) finds no fold in any part of either
 real set.
 
 **Roll.** `head` carries a rotation morph on `AngleZ`, stops `[-30, 0, 30]`,
-angles `−R, 0, R` with `R = 12.8°` with a body (`upper_body` adds the other
-`1.2°`) and `R = 14°` without. Hair hangs instead of swinging like a board:
+angles `−R, 0, R` with `R = 12.5°` with a body (`upper_body` adds the other
+`1.5°`, 3.7) and `R = 14°` without. Hair hangs instead of swinging like a board:
 part morphs on `AngleZ` (stops `[-30, 0, 30]`) rotate each vertex by
 `−(v/30)·14°·g(y)`, a share `g` of the head's world roll (as Iki's
 `tiltHang` takes `ROLL_DEG`), which the head's roll then turns back:
@@ -1057,10 +1057,12 @@ widening. At control point `p` it moves `body_warp` by `w(y)` of it:
 - A body cut by the canvas's left or right edge (any of `body`, `arm_*`
   reaching it) is held there *(was deferred: silver's hand and lantern moved
   in from its right edge by 20 px at `BodyAngleX ±10` and 49 px with every
-  angle at its extreme)*: `dx` is scaled by `1 − side(x)`, `side` rising
-  from 0 at `FRAME_SIDE_BAND` hh in to 1 one grid cell in from the edge (a
-  vertex on the edge then blends two held control points). Moving along
-  the edge shows no gap and is kept. Silver's cut side now stays within
+  angle at its extreme)*: a key's `dx` that moves a point in from that
+  edge is scaled by `1 − side(x)`, `side` rising from 0 at
+  `FRAME_SIDE_BAND` hh in to 1 one grid cell in from the edge (a vertex on
+  the edge then blends two held control points). Moving along the edge or
+  out past it shows no gap and is kept: held both ways, a lean toward the
+  edge squeezed the cells beside it to 0.11 of their area. Silver's cut side now stays within
   2.4 px at every corner of the head, body, eye and mouth parameters.
 
 `upper_body`, which carries the head, takes at each key the motion of the

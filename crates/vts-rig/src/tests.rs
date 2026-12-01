@@ -786,9 +786,10 @@ fn a_body_cut_by_a_side_of_the_frame_stays_on_it() {
         vec![(param::BODY_ANGLE_X, 10.0), (param::BODY_ANGLE_Z, 10.0), (param::BREATH, 1.0)],
     ] {
         let moved = pose(&rig, &values);
+        // Never in from the edge (out past it shows no gap and is free).
         for &i in &edge {
             let (r, q) = (part_points(&rig, &rest, "body")[i], part_points(&rig, &moved, "body")[i]);
-            assert!((q[0] - r[0]).abs() < 0.02, "{values:?}: {r:?} -> {q:?}");
+            assert!(q[0] - r[0] > -0.02, "{values:?}: {r:?} -> {q:?}");
         }
     }
 }

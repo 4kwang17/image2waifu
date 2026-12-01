@@ -6,7 +6,7 @@
 //! takes the whole field; `upper_body`, which carries the head, takes the
 //! motion of the neck (the axis on the shoulders' row), so the head rides
 //! the body's top. A body cut by a side of the frame is held there: its
-//! motion across fades out toward that side. The neck's top also follows
+//! motion in from that side fades out toward it. The neck's top also follows
 //! a share of the chin's turn and nod.
 //!
 //! `body_warp`'s lattice lies on a grid through the axis and the canvas
@@ -84,14 +84,17 @@ impl<'a> Torso<'a> {
         1.0 - smoothstep(self.m.shoulder_y, self.end, y)
     }
 
-    /// How much of the motion across a point keeps near a cut side of the
-    /// frame: none from one grid cell in from the edge (so a vertex on the
-    /// edge, between two control points, blends two held ones), all from
-    /// `FRAME_SIDE_BAND` hh in.
-    fn free(&self, x: f32) -> f32 {
+    /// How much of a motion `dx` across a point at `x` keeps near a cut side
+    /// of the frame: of a motion in from that side, none from one grid cell
+    /// in from the edge (so a vertex on the edge, between two control
+    /// points, blends two held ones), all from `FRAME_SIDE_BAND` hh in. A
+    /// motion out past the edge shows no gap and is kept (held both ways, a
+    /// lean toward the edge squeezed the cells beside it to 0.11 of their
+    /// area on silver).
+    fn free(&self, x: f32, dx: f32) -> f32 {
         let (band, pad) = (FRAME_SIDE_BAND * self.m.hh, self.grid.cell);
-        let left = if self.cut[0] { smoothstep(band, pad, x) } else { 0.0 };
-        let right = if self.cut[1] { smoothstep(self.m.width - band, self.m.width - pad, x) } else { 0.0 };
+        let left = if self.cut[0] && dx > 0.0 { smoothstep(band, pad, x) } else { 0.0 };
+        let right = if self.cut[1] && dx < 0.0 { smoothstep(self.m.width - band, self.m.width - pad, x) } else { 0.0 };
         1.0 - left.max(right)
     }
 
@@ -121,7 +124,7 @@ impl<'a> Torso<'a> {
         let roll = rotation_offset(p, body_pivot(self.m), b.roll * w);
         let dx = w * (b.offset[0] * hh + b.widen * (p[0] - self.m.axis_x) + self.twist(p[0], b.twist)) + roll[0];
         let dy = w * b.offset[1] * hh + roll[1];
-        [dx * self.free(p[0]), dy]
+        [dx * self.free(p[0], dx), dy]
     }
 
     /// The neck's follow of the head's turn and nod at `AngleX = 30·a`,
@@ -132,9 +135,10 @@ impl<'a> Torso<'a> {
         if m.chin_y >= m.shoulder_y || (a == 0.0 && b == 0.0) {
             return [0.0, 0.0];
         }
-        let share = NECK_FOLLOW * smoothstep(m.shoulder_y, m.chin_y, p[1]) * self.free(p[0]);
+        let share = NECK_FOLLOW * smoothstep(m.shoulder_y, m.chin_y, p[1]);
         let chin = self.turn.offset(Family::Face, [m.axis_x, m.chin_y], a, b);
-        [share * chin[0], share * chin[1]]
+        let dx = share * chin[0];
+        [dx * self.free(p[0], dx), share * chin[1]]
     }
 
     /// Where `body_warp` moves `p` at a pose (`value` of each parameter;
