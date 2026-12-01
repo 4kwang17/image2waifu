@@ -4,10 +4,13 @@
 //!
 //! The output opens on the first play, not at start, so the wizard runs on
 //! machines without sound; a missing device is an error message, never a
-//! crash.
+//! crash. When the output fails later (unplugged, the sound server
+//! restarted, the machine resumed from sleep), the next play opens it
+//! again instead of feeding a dead one.
 
 use std::num::NonZero;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use eframe::egui;
@@ -52,6 +55,9 @@ pub fn peaks(samples: &[f32], n: usize) -> Vec<f32> {
 #[derive(Default)]
 pub struct Player {
     sink: Option<rodio::MixerDeviceSink>,
+    /// Set by the output's error callback: the stream behind `sink` has
+    /// failed and nothing it plays will finish.
+    failed: Arc<AtomicBool>,
     playing: Option<(u64, rodio::Player)>,
 }
 
@@ -60,9 +66,13 @@ impl Player {
     /// the clip for [`position`](Self::position).
     pub fn play(&mut self, id: u64, clip: &Clip) -> anyhow::Result<()> {
         self.stop();
+        if self.output_failed() {
+            // Open a new output: the failed one plays nothing.
+            self.sink = None;
+            self.failed = Arc::new(AtomicBool::new(false));
+        }
         if self.sink.is_none() {
-            let mut sink = rodio::DeviceSinkBuilder::open_default_sink()
-                .map_err(|e| anyhow::anyhow!("cannot open the audio output: {e}"))?;
+            let mut sink = open_output(&self.failed)?;
             sink.log_on_drop(false);
             self.sink = Some(sink);
         }
@@ -81,17 +91,54 @@ impl Player {
         }
     }
 
-    /// How far clip `id` has played, while it plays.
+    /// How far clip `id` has played, while it plays (never on a failed
+    /// output, whose clips would otherwise seem to play forever).
     pub fn position(&self, id: u64) -> Option<Duration> {
         match &self.playing {
-            Some((playing, player)) if *playing == id && !player.empty() => Some(player.get_pos()),
+            Some((playing, player)) if *playing == id && !player.empty() && !self.output_failed() => {
+                Some(player.get_pos())
+            }
             _ => None,
         }
     }
 
     /// Whether anything is playing.
     pub fn busy(&self) -> bool {
-        self.playing.as_ref().is_some_and(|(_, p)| !p.empty())
+        !self.output_failed() && self.playing.as_ref().is_some_and(|(_, p)| !p.empty())
+    }
+
+    fn output_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+}
+
+/// The default output (or, failing it, another), telling `failed` when its
+/// stream breaks.
+fn open_output(failed: &Arc<AtomicBool>) -> anyhow::Result<rodio::MixerDeviceSink> {
+    let flag = failed.clone();
+    let on_error = move |e: rodio::CpalError| {
+        eprintln!("audio output: {e}");
+        flag.store(true, Ordering::Relaxed);
+    };
+    let default = rodio::DeviceSinkBuilder::from_default_device()
+        .and_then(|b| b.with_error_callback(on_error.clone()).open_sink_or_fallback());
+    match default {
+        Ok(sink) => Ok(sink),
+        // As rodio's own `open_default_sink`: then any other real output.
+        Err(first) => {
+            let devices = rodio::cpal::traits::HostTrait::output_devices(&rodio::cpal::default_host())
+                .map_err(|e| anyhow::anyhow!("cannot open the audio output: {first} ({e})"))?;
+            devices
+                .filter(|d| {
+                    rodio::DeviceTrait::description(d).is_ok_and(|desc| desc.driver().is_some_and(|dr| dr != "null"))
+                })
+                .find_map(|d| {
+                    rodio::DeviceSinkBuilder::from_device(d)
+                        .and_then(|b| b.with_error_callback(on_error.clone()).open_sink_or_fallback())
+                        .ok()
+                })
+                .ok_or_else(|| anyhow::anyhow!("cannot open the audio output: {first}"))
+        }
     }
 }
 
@@ -141,6 +188,24 @@ mod tests {
         assert!(peaks(&[], 5).is_empty());
         let clip = Clip::new(vec![0.0; 24_000], 24_000);
         assert_eq!(clip.duration(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_failed_output_plays_nothing_and_is_replaced() {
+        // A player whose output never pulls samples (as when the device is
+        // gone): the clip never empties.
+        let (stuck, _queue) = rodio::Player::new();
+        let rate = NonZero::new(24_000).unwrap();
+        stuck.append(rodio::buffer::SamplesBuffer::new(NonZero::<u16>::MIN, rate, vec![0.0f32; 2400]));
+        let mut player = Player { sink: None, failed: Arc::new(AtomicBool::new(false)), playing: Some((3, stuck)) };
+        assert!(player.position(3).is_some() && player.busy(), "playing, as far as it knows");
+        // The output's error callback fires: nothing plays any more, so the
+        // button can play again instead of showing Stop for ever.
+        player.failed.store(true, Ordering::Relaxed);
+        assert_eq!(player.position(3), None);
+        assert!(!player.busy());
+        player.stop();
+        assert!(player.playing.is_none());
     }
 
     /// With `VTS_TEST_AUDIO=1`: plays a short, quiet tone on the default

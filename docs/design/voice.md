@@ -342,9 +342,17 @@ at a real-time factor of about 2.1 (0.6B) and 6.5 (1.7B).
 `vts-studio`) builds candle's CUDA kernels; `metal` does the same for Apple
 GPUs (untested). Both are off by default, so a build without the CUDA
 toolkit keeps working. At run time `DeviceChoice::Auto` takes the GPU when
-the build has one and the machine too, else the CPU; `vts voice
---device cpu` (or `VTS_DEVICE=cpu`) and the wizard's "Runs on" choice force
-one.
+the build has one, the machine too, and it has room (see "Room on the
+card" below), else the CPU; `vts voice --device cpu` (or `VTS_DEVICE=cpu`)
+and the wizard's "Runs on" choice force one. The wizard asks which GPU
+Auto would take once, on a thread of its own (`wizard/voice.rs`: starting
+a GPU runtime takes a moment the window must not wait for), and says
+"looking for a GPU…" until it knows; "Reused by" and "Runs on" are fixed
+while a job runs, "Design the voice" waits for a voice description, and
+the clip's line says when no Base model is prepared yet. Its audio
+output (`wizard/audio.rs`) is opened again on the next play after the
+stream reports an error (a device unplugged, the sound server restarted),
+instead of feeding a dead output whose clips never end.
 
 Setup on the development laptop (Ubuntu 26.04, RTX 5070 Laptop, Blackwell
 `sm_120`): NVIDIA driver R615 or newer (615.71.09; `nvidia-smi` shows the

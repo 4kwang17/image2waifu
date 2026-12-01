@@ -4,6 +4,9 @@
 //! Base model saying anything in Korean or Japanese (`docs/design/app.md`
 //! 3.2).
 
+use std::sync::{Once, OnceLock};
+use std::time::Duration;
+
 use eframe::egui;
 use vts_project::{Stage, Status};
 use vts_voice::{Checkpoint, DeviceChoice};
@@ -15,14 +18,24 @@ use super::{Intent, Open, Step, common};
 /// The clip ids the player knows: the voice's clip, then each take.
 pub const REFERENCE: u64 = 0;
 
-/// The GPU [`DeviceChoice::Auto`] runs on, in a few words; `None` when
-/// that is the CPU (no GPU in this build or on this machine).
-fn auto_gpu() -> Option<String> {
+/// The GPU [`DeviceChoice::Auto`] runs on, in a few words, or `None`
+/// when that is the CPU (no GPU in this build or on this machine, or too
+/// little of its memory free). Asking starts a GPU runtime, which takes a
+/// moment, so it is asked once on a thread of its own: `None` until the
+/// answer is in.
+fn auto_gpu() -> Option<Option<String>> {
+    static ANSWER: OnceLock<Option<String>> = OnceLock::new();
+    static ASKED: Once = Once::new();
     if vts_voice::gpu_backends().is_empty() {
-        return None;
+        return Some(None);
     }
-    let device = DeviceChoice::Auto.device().ok()?;
-    (!device.is_cpu()).then(|| vts_voice::describe_device(&device))
+    ASKED.call_once(|| {
+        std::thread::spawn(|| {
+            let device = DeviceChoice::Auto.device().ok();
+            let _ = ANSWER.set(device.filter(|d| !d.is_cpu()).map(|d| vts_voice::describe_device(&d)));
+        });
+    });
+    ANSWER.get().cloned()
 }
 
 /// What the user can say the voice in.
@@ -58,12 +71,21 @@ impl Open {
         }
         let idle = self.job.is_none() && can_run.is_ok();
         self.ensure_voice_drafts();
-        let gpu = self.voice.gpu.get_or_insert_with(auto_gpu).clone();
+        if self.voice.gpu.is_none() {
+            self.voice.gpu = auto_gpu();
+            if self.voice.gpu.is_none() {
+                // Look again shortly for the answer.
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+        }
+        let checking = self.voice.gpu.is_none();
+        let gpu = self.voice.gpu.clone().flatten();
+        let description = self.voice_description();
 
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong("Design");
-            match self.voice_description() {
+            match &description {
                 Some(description) => {
                     ui.label(egui::RichText::new(format!("“{description}”")).italics());
                 }
@@ -90,6 +112,9 @@ impl Open {
                     .desired_width(f32::INFINITY)
                     .hint_text("what the voice says in its clip"),
             );
+            // While a job runs its model and device are fixed: changing them
+            // would only show settings it does not use.
+            let free = self.job.is_none();
             egui::Grid::new("voice-design").num_columns(2).show(ui, |ui| {
                 ui.label("Language");
                 ui.horizontal(|ui| {
@@ -106,40 +131,49 @@ impl Open {
                 });
                 ui.end_row();
                 ui.label("Reused by");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut drafts.base, Checkpoint::Base0_6B, "0.6B")
-                        .on_hover_text("About real time on a CPU, 2.4 GB");
-                    ui.radio_value(&mut drafts.base, Checkpoint::Base1_7B, "1.7B")
-                        .on_hover_text("Closer to the voice, 4.4 GB, slower");
+                ui.add_enabled_ui(free, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut drafts.base, Checkpoint::Base0_6B, "0.6B")
+                            .on_hover_text("About real time on a CPU, 2.4 GB");
+                        ui.radio_value(&mut drafts.base, Checkpoint::Base1_7B, "1.7B")
+                            .on_hover_text("Closer to the voice, 4.4 GB, slower");
+                    });
                 });
                 ui.end_row();
                 ui.label("Runs on");
-                ui.horizontal(|ui| {
-                    let mut device = drafts.device;
-                    let auto = match &gpu {
-                        Some(name) => format!("auto ({name})"),
-                        None => "auto (the CPU)".to_owned(),
-                    };
-                    ui.radio_value(&mut device, DeviceChoice::Auto, auto)
-                        .on_hover_text("A GPU when this build has CUDA or Metal and the machine has one");
-                    ui.radio_value(&mut device, DeviceChoice::Cpu, "CPU");
-                    if let Some(gpu_choice) = DeviceChoice::parse("gpu").filter(|_| gpu.is_some()) {
-                        ui.radio_value(&mut device, gpu_choice, "GPU");
-                    }
-                    if device != drafts.device {
-                        intents.push(Intent::SetVoiceDevice(device));
-                    }
+                ui.add_enabled_ui(free, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut device = drafts.device;
+                        let auto = match (&gpu, checking) {
+                            (Some(name), _) => format!("auto ({name})"),
+                            (None, true) => "auto (looking for a GPU…)".to_owned(),
+                            (None, false) => "auto (the CPU)".to_owned(),
+                        };
+                        ui.radio_value(&mut device, DeviceChoice::Auto, auto)
+                            .on_hover_text("A GPU when this build has CUDA or Metal and the machine has one");
+                        ui.radio_value(&mut device, DeviceChoice::Cpu, "CPU");
+                        if let Some(gpu_choice) = DeviceChoice::parse("gpu").filter(|_| gpu.is_some()) {
+                            ui.radio_value(&mut device, gpu_choice, "GPU");
+                        }
+                        if device != drafts.device {
+                            intents.push(Intent::SetVoiceDevice(device));
+                        }
+                    })
                 });
                 ui.end_row();
             });
             let designed = self.project().record(Stage::Voice).output.is_some();
             let label = if designed { "Design again" } else { "Design the voice" };
-            let ready = !self.drafts.voice.sample.trim().is_empty();
+            // Designing needs both what the voice says and how it sounds.
+            let ready = description.is_some() && !self.drafts.voice.sample.trim().is_empty();
             if ui.add_enabled(idle && ready, egui::Button::new(egui::RichText::new(label).strong())).clicked() {
                 intents.push(Intent::DesignVoice);
             }
             let on_gpu = gpu.is_some() && self.drafts.voice.device != DeviceChoice::Cpu;
-            ui.weak(if on_gpu {
+            let on_cpu = self.drafts.voice.device == DeviceChoice::Cpu || !checking;
+            ui.weak(if !on_gpu && !on_cpu {
+                "Runs Qwen3-TTS 1.7B VoiceDesign on the GPU it finds, or the CPU (looking for a GPU…)."
+            } else if on_gpu {
                 "Runs Qwen3-TTS 1.7B VoiceDesign on the GPU in bf16 (about 4.6 GB of its memory): loading and a \
                  sample take seconds."
             } else {
@@ -189,8 +223,7 @@ impl Open {
                     }
                 }
                 ui.label(format!("“{}”", data.text));
-                let seed = data.seed.map(|s| format!(", seed {s}")).unwrap_or_default();
-                ui.weak(format!("{}{seed}; ready for {}", data.language, data.prepared.join(", ")));
+                ui.weak(clip_details(&data.language, data.seed, &data.prepared));
             });
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -277,5 +310,29 @@ impl Open {
             self.voice_text = Some((fingerprint, text.trim().to_owned()));
         }
         self.voice_text.as_ref().map(|(_, text)| text.clone()).filter(|t| !t.is_empty())
+    }
+}
+
+/// The line under the voice's clip: its language, seed and the Base models
+/// it is ready for.
+fn clip_details(language: &str, seed: Option<u64>, prepared: &[String]) -> String {
+    let seed = seed.map(|s| format!(", seed {s}")).unwrap_or_default();
+    if prepared.is_empty() {
+        format!("{language}{seed}; not prepared for a Base model yet (each take prepares it first)")
+    } else {
+        format!("{language}{seed}; ready for {}", prepared.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clip_line_says_when_nothing_is_prepared() {
+        let ready = clip_details("korean", Some(7), &["Qwen/Qwen3-TTS-12Hz-0.6B-Base".to_owned()]);
+        assert_eq!(ready, "korean, seed 7; ready for Qwen/Qwen3-TTS-12Hz-0.6B-Base");
+        let bare = clip_details("japanese", None, &[]);
+        assert!(!bare.contains("ready for") && bare.contains("not prepared"), "{bare}");
     }
 }
