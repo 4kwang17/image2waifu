@@ -12,3 +12,496 @@
 
 pub mod codec;
 pub mod talker;
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Codebooks per frame.
+pub const NUM_CODEBOOKS: usize = 16;
+/// Output sample rate of the codec, and the rate reference clips must have.
+pub const SAMPLE_RATE: u32 = 24_000;
+/// Codec frames per second.
+pub const FRAME_RATE: f64 = 12.5;
+
+/// One codec frame: a token for each codebook.
+pub type Frame = [u32; NUM_CODEBOOKS];
+
+/// Errors from the voice pipeline.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// A file could not be read or written.
+    #[error("{}: {source}", path.display())]
+    Io { path: PathBuf, source: std::io::Error },
+    /// A model or data file is malformed.
+    #[error("bad file: {0}")]
+    Format(String),
+    /// The model files are not where they were looked for.
+    #[error("model not found: {0}")]
+    ModelNotFound(String),
+    /// The request asks for something this model or port cannot do.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    /// Audio of the wrong kind (too short, wrong sample rate).
+    #[error("audio: {0}")]
+    Audio(String),
+    /// A tensor operation failed.
+    #[error(transparent)]
+    Candle(#[from] candle_core::Error),
+    /// The codec failed.
+    #[error(transparent)]
+    Codec(#[from] codec::Error),
+}
+
+impl Error {
+    pub(crate) fn io(path: impl AsRef<Path>, source: std::io::Error) -> Self {
+        Self::Io { path: path.as_ref().to_owned(), source }
+    }
+}
+
+/// A language the talker is told to speak in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    /// Let the model tell from the text.
+    Auto,
+    Korean,
+    Japanese,
+    English,
+    Chinese,
+    German,
+    French,
+    Spanish,
+    Italian,
+    Portuguese,
+    Russian,
+}
+
+impl Language {
+    /// The key of `codec_language_id` in the model config (`None` for
+    /// [`Language::Auto`]).
+    pub fn codec_name(self) -> Option<&'static str> {
+        Some(match self {
+            Language::Auto => return None,
+            Language::Korean => "korean",
+            Language::Japanese => "japanese",
+            Language::English => "english",
+            Language::Chinese => "chinese",
+            Language::German => "german",
+            Language::French => "french",
+            Language::Spanish => "spanish",
+            Language::Italian => "italian",
+            Language::Portuguese => "portuguese",
+            Language::Russian => "russian",
+        })
+    }
+
+    /// From an ISO 639-1 code (`"ko"`, `"ja"`, ...) or an English name.
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim().to_ascii_lowercase();
+        Some(match s.as_str() {
+            "auto" => Language::Auto,
+            "ko" | "kor" | "korean" => Language::Korean,
+            "ja" | "jpn" | "japanese" => Language::Japanese,
+            "en" | "eng" | "english" => Language::English,
+            "zh" | "chi" | "chinese" => Language::Chinese,
+            "de" | "german" => Language::German,
+            "fr" | "french" => Language::French,
+            "es" | "spanish" => Language::Spanish,
+            "it" | "italian" => Language::Italian,
+            "pt" | "portuguese" => Language::Portuguese,
+            "ru" | "russian" => Language::Russian,
+            _ => return None,
+        })
+    }
+}
+
+pub use talker::{Checkpoint, GenerateOptions, LoadOptions, Talker};
+
+/// Mono audio.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Audio {
+    /// Samples in `[-1, 1]`.
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+}
+
+impl Audio {
+    pub fn new(samples: Vec<f32>, sample_rate: u32) -> Self {
+        Self { samples, sample_rate }
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.samples.len() as f64 / f64::from(self.sample_rate.max(1))
+    }
+
+    /// Reads a WAV file, averaging its channels.
+    pub fn read_wav(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let wav = codec::Wav::read(path)?;
+        Ok(Self { samples: wav.to_mono(), sample_rate: wav.sample_rate })
+    }
+
+    /// Writes a 16-bit PCM WAV file.
+    pub fn write_wav(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        codec::Wav::mono(self.sample_rate, self.samples.clone()).write(path, codec::SampleFormat::Pcm16)?;
+        Ok(())
+    }
+}
+
+/// A character's voice as the project stores it: how it was designed, the
+/// clip that defines it, and the speaker embeddings the Base models read.
+///
+/// "Design once, then reuse": [`VoiceDesigner::design`] speaks a sample
+/// sentence in a described voice; that clip becomes the reference, and
+/// [`Speaker::embed`] turns it into the embedding a Base model speaks any
+/// text with ([`Speaker::speak`]). Embeddings are per checkpoint (the 0.6B
+/// and 1.7B Base models have different widths), so a profile holds one for
+/// each model it has been prepared for; the clip can always make more.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceProfile {
+    /// Always `"vts-voice"`.
+    pub format: String,
+    /// Schema version, [`VoiceProfile::VERSION`].
+    pub version: u32,
+    pub name: String,
+    /// The VoiceDesign instruction the voice was made from.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The clip that defines the voice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<ReferenceClip>,
+    /// Speaker embeddings, one per Base checkpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embeddings: Vec<SpeakerEmbedding>,
+}
+
+/// A recording of the voice and what it says.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceClip {
+    /// A 24 kHz WAV file, relative to the profile file's directory.
+    pub audio: String,
+    /// Its transcript (needed for in-context cloning, see `docs/design/voice.md`).
+    pub text: String,
+    pub language: Language,
+    /// The seed it was generated with, if it was generated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    /// The clip as codec frames (what the codec encoder makes of it; the
+    /// same for every 12 Hz model), for in-context cloning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<Frame>,
+}
+
+/// The speaker encoder's output for one Base checkpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeakerEmbedding {
+    /// The checkpoint's repository id, e.g. `Qwen/Qwen3-TTS-12Hz-0.6B-Base`.
+    pub model: String,
+    pub values: Vec<f32>,
+}
+
+impl VoiceProfile {
+    pub const FORMAT: &'static str = "vts-voice";
+    pub const VERSION: u32 = 1;
+
+    /// An empty profile.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            format: Self::FORMAT.into(),
+            version: Self::VERSION,
+            name: name.into(),
+            description: String::new(),
+            reference: None,
+            embeddings: Vec::new(),
+        }
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, Error> {
+        let p: Self = serde_json::from_str(text).map_err(|e| Error::Format(format!("voice profile: {e}")))?;
+        if p.format != Self::FORMAT || p.version != Self::VERSION {
+            return Err(Error::Format(format!("voice profile: {} version {} is not supported", p.format, p.version)));
+        }
+        Ok(p)
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref();
+        Self::from_json(&std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?)
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        let path = path.as_ref();
+        std::fs::write(path, self.to_json() + "\n").map_err(|e| Error::io(path, e))
+    }
+
+    /// The embedding for a checkpoint (`model` is its repository id).
+    pub fn embedding(&self, model: &str) -> Option<&[f32]> {
+        self.embeddings.iter().find(|e| e.model == model).map(|e| e.values.as_slice())
+    }
+
+    /// Adds or replaces the embedding for `model`.
+    pub fn set_embedding(&mut self, model: &str, values: Vec<f32>) {
+        self.embeddings.retain(|e| e.model != model);
+        self.embeddings.push(SpeakerEmbedding { model: model.into(), values });
+    }
+
+    /// Reads the reference clip; `dir` is the profile file's directory.
+    pub fn reference_audio(&self, dir: &Path) -> Result<Audio, Error> {
+        let clip = self
+            .reference
+            .as_ref()
+            .ok_or_else(|| Error::Unsupported(format!("voice {:?} has no reference clip", self.name)))?;
+        Audio::read_wav(dir.join(&clip.audio))
+    }
+}
+
+/// How an utterance is sampled.
+#[derive(Debug, Clone)]
+pub struct SpeakOptions {
+    /// Seeds the sampler: the same seed, text and voice give the same audio.
+    pub seed: u64,
+    /// With a Base model, also show it the reference clip and its
+    /// transcript (in-context cloning) when the voice has them, rather than
+    /// only the speaker embedding (on by default: closer to the voice and
+    /// fewer stray pauses, for a longer prompt; see `docs/design/voice.md`).
+    pub in_context: bool,
+    /// Arg-max decoding instead of the model's sampling: for parity checks
+    /// only, since arg-max speech from these models soon stalls into silence.
+    pub greedy: bool,
+    /// Stop after this much audio; `None` allows 3 s plus 0.5 s per
+    /// character of text, at most the model's `max_new_tokens`.
+    pub max_seconds: Option<f64>,
+}
+
+impl Default for SpeakOptions {
+    fn default() -> Self {
+        Self { seed: 0, in_context: true, greedy: false, max_seconds: None }
+    }
+}
+
+impl SpeakOptions {
+    fn generate_options(&self, talker: &Talker, text: &str) -> GenerateOptions {
+        let g = talker.generation_config();
+        let secs = self.max_seconds.unwrap_or(3.0 + 0.5 * text.chars().count() as f64);
+        let max_new_tokens = ((secs * FRAME_RATE).ceil() as usize + 1).min(g.max_new_tokens).max(2);
+        let mut opts = if self.greedy {
+            GenerateOptions::greedy(g, max_new_tokens)
+        } else {
+            GenerateOptions::from_config(g, self.seed)
+        };
+        opts.max_new_tokens = max_new_tokens;
+        opts
+    }
+}
+
+/// A talker and the codec decoder that turns its frames into audio.
+struct Voice {
+    talker: Talker,
+    codec: codec::CodecDecoder,
+}
+
+impl Voice {
+    fn load(checkpoint: Checkpoint, model_dir: Option<&Path>, opts: &LoadOptions) -> Result<Self, Error> {
+        let dir = talker::hub::resolve(model_dir, checkpoint)?;
+        let talker = Talker::load(&dir, opts)?;
+        let codec = codec::CodecDecoder::load(dir.join("speech_tokenizer"), &opts.device)?;
+        Ok(Self { talker, codec })
+    }
+
+    /// Generates and decodes. `context` frames (an in-context reference)
+    /// are decoded in front of the new ones, as the reference does, and
+    /// their audio dropped.
+    fn render(&self, req: &talker::Request, opts: &SpeakOptions, context: &[Frame]) -> Result<Utterance, Error> {
+        let generation = self.talker.generate(req, &opts.generate_options(&self.talker, req.text))?;
+        if generation.frames.is_empty() {
+            return Ok(Utterance { audio: Audio::new(Vec::new(), SAMPLE_RATE), generation });
+        }
+        let all: Vec<u32> = context.iter().chain(&generation.frames).flatten().copied().collect();
+        let codes = codec::Codes::new(NUM_CODEBOOKS, all)?;
+        let mut samples = self.codec.decode(&codes)?;
+        let cut = (context.len() * samples.len()) / codes.frames().max(1);
+        samples.drain(..cut.min(samples.len()));
+        Ok(Utterance { audio: Audio::new(samples, self.codec.sample_rate()), generation })
+    }
+}
+
+/// Audio and the frames it was decoded from.
+#[derive(Debug, Clone)]
+pub struct Utterance {
+    pub audio: Audio,
+    pub generation: talker::Generation,
+}
+
+/// Makes voices from descriptions (the 1.7B VoiceDesign model).
+pub struct VoiceDesigner {
+    voice: Voice,
+}
+
+impl VoiceDesigner {
+    /// Loads the VoiceDesign model from `model_dir`, or from the Hugging Face
+    /// cache.
+    pub fn load(model_dir: Option<&Path>, opts: &LoadOptions) -> Result<Self, Error> {
+        let voice = Voice::load(Checkpoint::VoiceDesign1_7B, model_dir, opts)?;
+        if voice.talker.kind() != talker::ModelKind::VoiceDesign {
+            return Err(Error::Unsupported(format!("{} is not a VoiceDesign model", voice.talker.dir().display())));
+        }
+        Ok(Self { voice })
+    }
+
+    pub fn talker(&self) -> &Talker {
+        &self.voice.talker
+    }
+
+    /// Speaks `text` in the voice `description` describes.
+    pub fn speak(
+        &self,
+        description: &str,
+        text: &str,
+        language: Language,
+        opts: &SpeakOptions,
+    ) -> Result<Utterance, Error> {
+        let req = talker::Request {
+            text,
+            language,
+            conditioning: talker::Conditioning::Description(description),
+            non_streaming: true,
+        };
+        self.voice.render(&req, opts, &[])
+    }
+
+    /// Designs a voice: speaks `sample_text` in the described voice and
+    /// returns a profile whose reference clip is that sample (saved as
+    /// `audio_file`, relative to the profile; write it with
+    /// [`Audio::write_wav`]).
+    pub fn design(
+        &self,
+        name: &str,
+        description: &str,
+        sample_text: &str,
+        language: Language,
+        audio_file: &str,
+        opts: &SpeakOptions,
+    ) -> Result<(VoiceProfile, Utterance), Error> {
+        let utterance = self.speak(description, sample_text, language, opts)?;
+        let mut profile = VoiceProfile::new(name);
+        profile.description = description.into();
+        profile.reference = Some(ReferenceClip {
+            audio: audio_file.into(),
+            text: sample_text.into(),
+            language,
+            seed: (!opts.greedy).then_some(opts.seed),
+            frames: Vec::new(),
+        });
+        Ok((profile, utterance))
+    }
+}
+
+/// Speaks in a stored voice (a Base model with its speaker encoder, and
+/// the codec encoder for in-context cloning).
+pub struct Speaker {
+    voice: Voice,
+    encoder: codec::CodecEncoder,
+    checkpoint: Checkpoint,
+}
+
+impl Speaker {
+    /// Loads a Base checkpoint from `model_dir`, or from the Hugging Face
+    /// cache.
+    pub fn load(checkpoint: Checkpoint, model_dir: Option<&Path>, opts: &LoadOptions) -> Result<Self, Error> {
+        let voice = Voice::load(checkpoint, model_dir, opts)?;
+        if voice.talker.kind() != talker::ModelKind::Base {
+            return Err(Error::Unsupported(format!("{} is not a Base model", voice.talker.dir().display())));
+        }
+        let encoder = codec::CodecEncoder::load(voice.talker.dir().join("speech_tokenizer"), &opts.device)?;
+        Ok(Self { voice, encoder, checkpoint })
+    }
+
+    pub fn talker(&self) -> &Talker {
+        &self.voice.talker
+    }
+
+    pub fn checkpoint(&self) -> Checkpoint {
+        self.checkpoint
+    }
+
+    /// The speaker embedding of a reference clip (24 kHz).
+    pub fn embed(&self, reference: &Audio) -> Result<Vec<f32>, Error> {
+        if reference.sample_rate != SAMPLE_RATE {
+            return Err(Error::Audio(format!(
+                "reference clips must be {SAMPLE_RATE} Hz, not {} Hz (resampling is not built yet)",
+                reference.sample_rate
+            )));
+        }
+        self.voice.talker.speaker_embedding(&reference.samples)
+    }
+
+    /// The codec frames of a reference clip (24 kHz).
+    pub fn encode(&self, reference: &Audio) -> Result<Vec<Frame>, Error> {
+        if reference.sample_rate != SAMPLE_RATE {
+            return Err(Error::Audio(format!(
+                "reference clips must be {SAMPLE_RATE} Hz, not {} Hz",
+                reference.sample_rate
+            )));
+        }
+        let codes = self.encoder.encode(&reference.samples)?;
+        if codes.quantizers() != NUM_CODEBOOKS {
+            return Err(Error::Format(format!("the codec encoder gave {} codebooks", codes.quantizers())));
+        }
+        Ok((0..codes.frames())
+            .map(|i| {
+                let mut f = [0u32; NUM_CODEBOOKS];
+                f.copy_from_slice(codes.frame(i));
+                f
+            })
+            .collect())
+    }
+
+    /// Gives `voice` this model's speaker embedding of `reference` (its
+    /// reference clip) and, if missing, the clip's codec frames.
+    pub fn prepare(&self, voice: &mut VoiceProfile, reference: &Audio) -> Result<(), Error> {
+        let values = self.embed(reference)?;
+        voice.set_embedding(self.checkpoint.repo_id(), values);
+        if let Some(clip) = voice.reference.as_mut()
+            && clip.frames.is_empty()
+        {
+            clip.frames = self.encode(reference)?;
+        }
+        Ok(())
+    }
+
+    /// Speaks `text` in `voice`, which must have been [prepared](Self::prepare)
+    /// for this model.
+    pub fn speak(&self, text: &str, language: Language, voice: &VoiceProfile) -> Result<Audio, Error> {
+        Ok(self.speak_with(text, language, voice, &SpeakOptions::default())?.audio)
+    }
+
+    /// [`speak`](Self::speak) with sampling options, returning the frames too.
+    pub fn speak_with(
+        &self,
+        text: &str,
+        language: Language,
+        voice: &VoiceProfile,
+        opts: &SpeakOptions,
+    ) -> Result<Utterance, Error> {
+        let model = self.checkpoint.repo_id();
+        let embedding = voice.embedding(model).ok_or_else(|| {
+            Error::Unsupported(format!("voice {:?} has no embedding for {model}; prepare it first", voice.name))
+        })?;
+        let clip = voice.reference.as_ref().filter(|c| opts.in_context && !c.frames.is_empty() && !c.text.is_empty());
+        let (conditioning, context) = match clip {
+            Some(c) => {
+                (talker::Conditioning::Reference { embedding, text: &c.text, frames: &c.frames }, c.frames.as_slice())
+            }
+            None => (talker::Conditioning::SpeakerEmbedding(embedding), &[][..]),
+        };
+        let req = talker::Request { text, language, conditioning, non_streaming: false };
+        self.voice.render(&req, opts, context)
+    }
+}
