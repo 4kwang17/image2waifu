@@ -33,7 +33,8 @@ time over audio time (lower is faster) with the talker's weights in bf16
 (see "Precision" below), measured on the development laptop (Core Ultra 7
 255HX, 20 threads, with four other agents building). The checkpoints are
 read from the Hugging Face cache (`$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
-`~/.cache/huggingface/hub`; `talker::hub`) or an explicit directory; nothing
+`$XDG_CACHE_HOME/huggingface/hub`, else `~/.cache/huggingface/hub`;
+`talker::hub`) or an explicit directory; nothing
 is downloaded yet (a download behind a feature can come later).
 
 ## Public API

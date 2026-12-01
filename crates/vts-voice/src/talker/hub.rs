@@ -4,7 +4,8 @@
 //! `<cache>/models--<org>--<name>/refs/main` names a commit and
 //! `<cache>/models--<org>--<name>/snapshots/<commit>/` holds its files. The
 //! cache is `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
-//! `~/.cache/huggingface/hub`. Nothing is downloaded here.
+//! `$XDG_CACHE_HOME/huggingface/hub`, else `~/.cache/huggingface/hub`, as
+//! `huggingface_hub` resolves it. Nothing is downloaded here.
 
 use std::path::{Path, PathBuf};
 
@@ -52,6 +53,9 @@ pub fn cache_dir() -> Option<PathBuf> {
     }
     if let Some(home) = env("HF_HOME") {
         return Some(home.join("hub"));
+    }
+    if let Some(cache) = env("XDG_CACHE_HOME") {
+        return Some(cache.join("huggingface").join("hub"));
     }
     let home = env("HOME").or_else(|| env("USERPROFILE"))?;
     Some(home.join(".cache").join("huggingface").join("hub"))
