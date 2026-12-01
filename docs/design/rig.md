@@ -1057,7 +1057,8 @@ likewise for the brow parameters.
   Silver: a long left-of-axis lock (x 330–490, to y 1102) and short strands
   right of it (x 670–760); the sample: a lock each side (x 340–470 and
   640–770). A run centred exactly on the axis is `L`'s. A lock swings from
-  `root = eye_y − 0.1·hh` (above, it is the bangs' mass) to its lowest
+  `root = eye_y − 0.1·hh` (above, it is the bangs' mass, though held: the
+  lock's columns take neither sway there, 6) to its lowest
   paint; its membership is 1 over its columns, easing to 0 (smoothstep)
   over a band outside them, at least `0.35·hh` wide and, down the lock,
   `1.5·(0.22·t^1.4 + 0.12·u^1.4 + 0.12·t_b^1.4)·hh / 0.75` (`t`, `u`, `t_b`
@@ -1720,7 +1721,28 @@ roles, eyewear, a binary container format.
 
 Frame cuts beyond hair and the body (3.5, 3.7): a hold for parts cut by the
 canvas top (tall hair, an ahoge or a hat; looking down moves the plate
-about 0.15 hh). A body channel in the idle (2.7): the body follows the
+about 0.15 hh). Split locks on bangs cut by the frame: such bangs keep one
+sway (3.6), since the pin answers one sway; a pin per lock chain would
+let a long front lock reaching the bottom swing on its own.
+
+Hair motion (3.5, 3.6), found in review: locks split from the bangs do
+not hang under a roll (bangs do not), so a shoulder-length front lock
+rolls with the head while the back hair behind it gives back 35 % of the
+roll; a hang on the lock would need its band to cover the hang's tens of
+pixels at the tip too. Above its root a lock's columns take neither the
+bangs' sway nor their own, so the bangs beside them stretch across the
+band there (by up to a third at full sway on silver); hanging the lock from the
+bangs (its root moving as theirs, its own sway on top) would remove that,
+but changes how the locks answer the bangs' spring. A separate side-lock
+layer likewise starts swinging at zero at its root, where the bangs over
+it already sway (it lies under them, so they slide over it).
+
+Lattice resolution (3.4): every grid is coarsened to twice the canvas's
+larger side over 160 cells, so a small head on a big canvas (a full-body
+picture) gets a turn lattice a few cells across, and its pseudo-3D turn
+flattens toward a shear; grids sized by the warp's own members would keep
+it (the body's side hold, which the same rule turned over, now keeps at
+least three cells, 3.7). A body channel in the idle (2.7): the body follows the
 head's drift through the rig (3.7), but a sway of its own needs a field in
 `IdleChannels`, which hosts construct and match exhaustively (the viewer
 does), so adding one is a breaking change for them; left for the viewer's

@@ -278,7 +278,7 @@ pub const LOCK_DROP: f32 = 0.35;
 pub const LOCK_GAP: f32 = 0.03;
 pub const LOCK_MIN_WIDTH: f32 = 0.08;
 /// Own: a lock swings from this far above the eye row, hh (above it, it is
-/// the bangs' mass) ...
+/// the bangs' mass, but its columns are held: rig.md 6) ...
 pub const LOCK_ROOT: f32 = 0.1;
 /// ... and its sway reaches at least this far past its columns, hh, easing
 /// out, so a lock swinging into the bangs' columns does not fold the
