@@ -72,7 +72,10 @@ pub(crate) fn warnings(layers: &Layers<'_>, m: &Measure) -> Vec<String> {
     }
     let face = layers.get(Role::Face).map(|l| l.crop);
     for (role, layer) in layers.iter() {
-        let centred = matches!(role, Role::Eye(_) | Role::Iris(_) | Role::Mouth | Role::Nose | Role::Brow(_));
+        // Glasses too: centred off the face (pushed up onto the hair, say)
+        // they would not ride at the nose's bridge as the rig has them.
+        let centred =
+            matches!(role, Role::Eye(_) | Role::Iris(_) | Role::Mouth | Role::Nose | Role::Brow(_) | Role::Eyewear);
         if let Some(face) = face
             && centred
             && !face.contains([layer.lbox.cx(), layer.lbox.cy()], 0.0)

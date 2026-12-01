@@ -53,6 +53,9 @@ pub enum Role {
     Lash(Side),
     /// An eyebrow.
     Brow(Side),
+    /// Glasses: drawn over the eyes and the brows and under the hair, they
+    /// ride the head's turn in front of the eyes and ignore blinks.
+    Eyewear,
     /// A lock of hair hanging beside the face, rooted under the bangs.
     HairSide(Side),
     /// Bangs and the hair over the forehead.
@@ -92,6 +95,7 @@ impl Role {
             Role::LashLower(_) => "lash_lower",
             Role::Lash(_) => "lash",
             Role::Brow(_) => "brow",
+            Role::Eyewear => "eyewear",
             Role::HairSide(_) => "hair_side",
             Role::HairFront => "hair_front",
         }
@@ -132,6 +136,7 @@ impl FromStr for Role {
             ("nose", None) => Role::Nose,
             ("mouth", None) => Role::Mouth,
             ("hair_front", None) => Role::HairFront,
+            ("eyewear", None) => Role::Eyewear,
             ("arm", Some(s)) => Role::Arm(s),
             ("blush", Some(s)) => Role::Blush(s),
             ("eye", Some(s)) => Role::Eye(s),
@@ -165,6 +170,7 @@ mod tests {
             Role::LashLower(Side::Left),
             Role::Lash(Side::Right),
             Role::Brow(Side::Left),
+            Role::Eyewear,
             Role::HairSide(Side::Right),
             Role::HairFront,
         ];
@@ -184,6 +190,7 @@ mod tests {
     fn rejects_unknown_and_unpaired_names() {
         assert!("eye".parse::<Role>().is_err());
         assert!("face_L".parse::<Role>().is_err());
+        assert!("eyewear_L".parse::<Role>().is_err());
         assert!("preview".parse::<Role>().is_err());
     }
 
@@ -193,5 +200,8 @@ mod tests {
         assert!(Role::Eye(Side::Left) < Role::Iris(Side::Left));
         assert!(Role::Iris(Side::Right) < Role::Lash(Side::Left));
         assert!(Role::Brow(Side::Right) < Role::HairFront);
+        // Glasses over the eyes and the brows, under every hair layer.
+        assert!(Role::Brow(Side::Right) < Role::Eyewear && Role::Lash(Side::Left) < Role::Eyewear);
+        assert!(Role::Eyewear < Role::HairSide(Side::Left) && Role::Eyewear < Role::HairFront);
     }
 }

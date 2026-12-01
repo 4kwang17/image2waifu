@@ -14,12 +14,12 @@ use crate::mesh::{self, GridMesh};
 use crate::motions;
 use crate::pin::{Own, Pin};
 use crate::profile::{
-    BODY_CELLS, CROP_ALPHA, Cells, FACE_CELLS, FEATURE_CELLS, FRAME_SIDE_BAND, HAIR_BACK_CELLS, HAIR_BACK_HANG,
-    HAIR_FRONT_CELLS, HAIR_SIDE_CELLS, HAIR_SIDE_HANG, HAIR_SIDE_L, HAIR_SIDE_L2, HAIR_SIDE_R, HAIR_SIDE_R2,
-    MOUTH_INNER_MIX, MOUTH_INNER_ROWS, MOUTH_INNER_TINT, MOUTH_OPEN_HEIGHT, MOUTH_OPEN_MAX, MOUTH_OPEN_MIN,
-    MOUTH_REF_W, MOUTH_SMALL_WIDEN, MOUTH_TONGUE, MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX, MOUTH_TONGUE_RADII,
-    MOUTH_TOP_BAND, MOUTH_TOP_SHADE, MOUTH_UPPER_SHARE, MOUTH_WIDEN, OPAQUE_ALPHA, PIN_RAMP, ROLL_DEG, SIDE_HANG_BAND,
-    SWAY_BANGS, SWAY_LOCK, SWAY_LOCK_TIP,
+    BODY_CELLS, CROP_ALPHA, Cells, EYEWEAR_CELLS, FACE_CELLS, FEATURE_CELLS, FRAME_SIDE_BAND, HAIR_BACK_CELLS,
+    HAIR_BACK_HANG, HAIR_FRONT_CELLS, HAIR_SIDE_CELLS, HAIR_SIDE_HANG, HAIR_SIDE_L, HAIR_SIDE_L2, HAIR_SIDE_R,
+    HAIR_SIDE_R2, MOUTH_INNER_MIX, MOUTH_INNER_ROWS, MOUTH_INNER_TINT, MOUTH_OPEN_HEIGHT, MOUTH_OPEN_MAX,
+    MOUTH_OPEN_MIN, MOUTH_REF_W, MOUTH_SMALL_WIDEN, MOUTH_TONGUE, MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX,
+    MOUTH_TONGUE_RADII, MOUTH_TOP_BAND, MOUTH_TOP_SHADE, MOUTH_UPPER_SHARE, MOUTH_WIDEN, OPAQUE_ALPHA, PIN_RAMP,
+    ROLL_DEG, SIDE_HANG_BAND, SWAY_BANGS, SWAY_LOCK, SWAY_LOCK_TIP,
 };
 use crate::raster::{self, Coverage, luma};
 use crate::turn::{Family, Turn};
@@ -33,13 +33,14 @@ pub(crate) enum WarpId {
     BrowTurn(Side),
     NoseTurn,
     MouthTurn,
+    EyewearTurn,
     HairFrontTurn,
     HairBackTurn,
 }
 
 impl WarpId {
     /// The head's warps, in the tree's order.
-    pub const TURNS: [WarpId; 9] = [
+    pub const TURNS: [WarpId; 10] = [
         WarpId::FaceTurn,
         WarpId::EyeTurn(Side::Left),
         WarpId::EyeTurn(Side::Right),
@@ -47,6 +48,7 @@ impl WarpId {
         WarpId::BrowTurn(Side::Right),
         WarpId::NoseTurn,
         WarpId::MouthTurn,
+        WarpId::EyewearTurn,
         WarpId::HairFrontTurn,
         WarpId::HairBackTurn,
     ];
@@ -61,6 +63,7 @@ impl WarpId {
             WarpId::BrowTurn(Side::Right) => "brow_R_turn",
             WarpId::NoseTurn => "nose_turn",
             WarpId::MouthTurn => "mouth_turn",
+            WarpId::EyewearTurn => "eyewear_turn",
             WarpId::HairFrontTurn => "hair_front_turn",
             WarpId::HairBackTurn => "hair_back_turn",
         }
@@ -75,6 +78,7 @@ impl WarpId {
             WarpId::BrowTurn(s) => Family::Brow(s),
             WarpId::NoseTurn => Family::Nose,
             WarpId::MouthTurn => Family::Mouth,
+            WarpId::EyewearTurn => Family::Eyewear,
             WarpId::HairFrontTurn => Family::HairFront,
             WarpId::HairBackTurn => Family::HairBack,
         })
@@ -116,6 +120,7 @@ fn cells(role: Role) -> Cells {
         Role::HairSide(_) => HAIR_SIDE_CELLS,
         Role::HairBack => HAIR_BACK_CELLS,
         Role::Body | Role::Arm(_) => BODY_CELLS,
+        Role::Eyewear => EYEWEAR_CELLS,
         _ => FEATURE_CELLS,
     }
 }
@@ -128,6 +133,7 @@ fn warp_of(role: Role, layers: &Layers<'_>) -> WarpId {
         Role::Brow(s) => WarpId::BrowTurn(s),
         Role::Nose => WarpId::NoseTurn,
         Role::Mouth => WarpId::MouthTurn,
+        Role::Eyewear => WarpId::EyewearTurn,
         Role::HairFront => WarpId::HairFrontTurn,
         Role::HairSide(_) if layers.has(Role::HairFront) => WarpId::HairFrontTurn,
         Role::HairSide(_) => WarpId::FaceTurn,
@@ -297,7 +303,11 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
                 part.morphs.push(h);
             }
         }
-        Role::Body | Role::Arm(_) | Role::Face | Role::Nose => {}
+        // Glasses have no motion of their own: they ride their turn warp at
+        // the nose's bridge, ignore blinks and the eye smile, clip to
+        // nothing and mask nothing, so the eye whites still clip the irises
+        // alone.
+        Role::Body | Role::Arm(_) | Role::Face | Role::Nose | Role::Eyewear => {}
     }
 }
 

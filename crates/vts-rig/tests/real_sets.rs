@@ -5,8 +5,9 @@
 use std::path::PathBuf;
 
 use vts_engine::{Frame, ParamStore, Puppet, Rig};
-use vts_layers::LayerSet;
-use vts_model::{Model, param};
+use vts_layers::{LayerSet, Role};
+use vts_model::{Deformer, Model, WarpDeformer, param};
+use vts_rig::profile::{EYE_LIFT, EYEWEAR_LIFT, NOD_PITCH_DEG, NOSE_LIFT_TOP, TURN_YAW_DEG};
 use vts_rig::{Options, Rigged};
 
 fn layers(name: &str) -> Option<LayerSet> {
@@ -147,11 +148,103 @@ impl Edges {
     }
 }
 
+fn warp<'m>(model: &'m Model, id: &str) -> &'m WarpDeformer {
+    match model.deformer(id) {
+        Some(Deformer::Warp(w)) => w,
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+/// The glasses of a real set (rig.md 3.5, 3.6): on their own turn warp at
+/// the nose's bridge, without motions or masks of their own, unmoved by the
+/// eyes' motions, and changing nothing else in the rig.
+fn check_glasses(set: &LayerSet, model: &Model, head_depth: f32) {
+    let glasses = model.part("eyewear").expect("the glasses are rigged");
+    assert_eq!(glasses.parent.as_deref(), Some("eyewear_turn"));
+    assert!(glasses.morphs.is_empty() && glasses.clip.is_empty());
+    assert!(model.parts.iter().all(|p| !p.clip.iter().any(|c| c == "eyewear")));
+    assert_eq!(model.part("iris_L").unwrap().clip, ["eye_L"]);
+    assert_eq!(model.part("iris_R").unwrap().clip, ["eye_R"]);
+    let at = |id: &str| model.parts.iter().position(|p| p.id == id).unwrap();
+    assert!(at("brow_L") < at("eyewear") && at("brow_R") < at("eyewear") && at("eyewear") < at("hair_front"));
+
+    // The glasses' lattice and the left eye's lie on one grid; where they
+    // share a control point, each key moves the glasses' further by the
+    // depth between the nose's bridge and the eye, turned by the key's
+    // pitch and yaw (offsets are rounded to 1/100 px).
+    assert_eq!(EYEWEAR_LIFT, NOSE_LIFT_TOP, "the glasses rest on the nose's bridge");
+    let (g, e) = (warp(model, "eyewear_turn"), warp(model, "eye_L_turn"));
+    let points = |w: &WarpDeformer| -> Vec<[f32; 2]> {
+        (0..=w.rows).flat_map(|r| (0..=w.cols).map(move |c| (c, r))).map(|(c, r)| w.rest_point(c, r)).collect()
+    };
+    let (gp, ep) = (points(g), points(e));
+    let depth = (EYEWEAR_LIFT - EYE_LIFT) * head_depth;
+    let mut shared = 0;
+    for (i, p) in gp.iter().enumerate() {
+        let Some(j) = ep.iter().position(|q| (q[0] - p[0]).abs() < 0.01 && (q[1] - p[1]).abs() < 0.01) else {
+            continue;
+        };
+        shared += 1;
+        for (k, (gk, ek)) in g.morphs[0].keys.iter().zip(&e.morphs[0].keys).enumerate() {
+            let (a, b) = ((k % 3) as f32 - 1.0, (k / 3) as f32 - 1.0);
+            let (yaw, pitch) = ((a * TURN_YAW_DEG).to_radians(), (b * NOD_PITCH_DEG).to_radians());
+            let want = [depth * pitch.cos() * yaw.sin(), -depth * pitch.sin()];
+            let (go, eo) =
+                (gk.offsets.get(i).copied().unwrap_or_default(), ek.offsets.get(j).copied().unwrap_or_default());
+            let lead = [go[0] - eo[0], go[1] - eo[1]];
+            assert!(
+                (lead[0] - want[0]).abs() < 0.02 && (lead[1] - want[1]).abs() < 0.02,
+                "key {k} at {p:?}: the glasses lead the eye by {lead:?}, want {want:?}"
+            );
+        }
+    }
+    assert!(shared > 20, "{shared} shared control points");
+
+    // The eyes' own motions leave the glasses where they are.
+    let rig = Rig::new(model.clone()).unwrap();
+    let k = rig.part_index("eyewear").unwrap();
+    let rest = rig.evaluate(&rig.params()).part(k).positions.to_vec();
+    let mut params = rig.params();
+    for (id, v) in [
+        (param::EYE_L_OPEN, 0.0),
+        (param::EYE_R_OPEN, 0.0),
+        ("ParamEyeLSmile", 1.0),
+        ("ParamEyeRSmile", 1.0),
+        (param::EYE_BALL_X, -1.0),
+        (param::BROW_L_Y, 1.0),
+        (param::MOUTH_OPEN, 1.0),
+    ] {
+        assert!(params.set_id(id, v), "{id}");
+    }
+    assert_eq!(rig.evaluate(&params).part(k).positions, rest.as_slice());
+
+    // Rigged without them, every other part is the same.
+    let mut bare = LayerSet::new(set.width(), set.height());
+    for (role, img) in set.iter().filter(|(r, _)| *r != Role::Eyewear) {
+        bare.insert(role, img.clone()).unwrap();
+    }
+    let without = vts_rig::rig(&bare, &Options { check_folds: false, ..Options::default() }).unwrap().model;
+    let others: Vec<_> = model.parts.iter().filter(|p| p.id != "eyewear").collect();
+    assert_eq!(others.len(), without.parts.len());
+    for (a, b) in others.iter().zip(&without.parts) {
+        assert_eq!((&a.id, &a.mesh.positions, &a.morphs, &a.clip), (&b.id, &b.mesh.positions, &b.morphs, &b.clip));
+    }
+    let deformers: Vec<_> = model.deformers.iter().filter(|d| d.id() != "eyewear_turn").collect();
+    assert_eq!(deformers, without.deformers.iter().collect::<Vec<_>>());
+}
+
 /// Rigs the set and checks it; `expected` are the starts of the warnings it
-/// must give, and it may give no others.
-fn check(name: &str, expected: &[&str]) {
+/// must give, and it may give no others. `glasses`: whether the set wears
+/// glasses (the picture shows them), which are then checked too.
+fn check(name: &str, expected: &[&str], glasses: bool) {
     let Some(set) = layers(name) else { return };
     let Rigged { model, report } = vts_rig::rig(&set, &Options::default()).expect("the set rigs");
+    if glasses {
+        check_glasses(&set, &model, report.measurements["head_depth"]);
+    } else {
+        assert!(model.part("eyewear").is_none() && model.deformer("eyewear_turn").is_none());
+        assert!(report.dropped.iter().any(|d| d == "eyewear: absent"), "{:?}", report.dropped);
+    }
     eprintln!("{name}:\n{report}");
     model.validate().expect("a valid model");
     assert_eq!(Model::from_json(&model.to_json().unwrap()).unwrap(), model);
@@ -317,13 +410,15 @@ fn check(name: &str, expected: &[&str]) {
 #[test]
 fn the_sample_set_rigs_cleanly() {
     // The mapper drops the grey headwear strip See-through hallucinated
-    // beside the hair, so nothing is left to warn about.
-    check("sample-layers", &[]);
+    // beside the hair, so nothing is left to warn about; it keeps the round
+    // glasses the picture shows.
+    check("sample-layers", &[], true);
 }
 
 #[test]
 fn the_silver_set_rigs_cleanly() {
     // The mapper turned See-through's skin disc back into the picture's soft
-    // nose shading, which still spans 0.16 hh at alpha 128.
-    check("silver-layers", &["nose: its box is"]);
+    // nose shading, which still spans 0.16 hh at alpha 128. She wears no
+    // glasses, and the mapper gives her none.
+    check("silver-layers", &["nose: its box is"], false);
 }

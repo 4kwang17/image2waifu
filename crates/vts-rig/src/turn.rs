@@ -2,8 +2,9 @@
 //!
 //! The head is an ellipsoid fitted to the face (`Measure::head`). Every
 //! control point of a turn warp is lifted onto its family's surface (the
-//! face; a feature a little in front of it, the nose most; the bangs on a
-//! shell in front of the face), rotated by the key's yaw and pitch about the head's
+//! face; a feature a little in front of it, the nose most; glasses at the
+//! nose's bridge; the bangs on a shell in front of the face), rotated by
+//! the key's yaw and pitch about the head's
 //! centre and projected back orthographically. The far half of the face
 //! narrows and the near half widens, the far eye compresses, the outline
 //! moves with the surface under it, and a nod foreshortens the forehead and
@@ -30,9 +31,9 @@ use crate::geom::{Grid, bracket, smoothstep};
 use crate::measure::{Head, Measure};
 use crate::motions::axis;
 use crate::profile::{
-    BROW_GRID, BROW_LIFT, EYE_GRID, EYE_LIFT, FACE_GRID, HAIR_BACK_DEPTH, HAIR_BACK_GRID, HAIR_FRONT_GRID, HAIR_SHELL,
-    HEAD_STOPS, MAX_HEAD_CELLS, MOUTH_GRID, MOUTH_LIFT, NOD_PITCH_DEG, NOSE_GRID, NOSE_LIFT_TIP, NOSE_LIFT_TOP,
-    NOSE_RAMP, SURFACE_EDGE, SURFACE_SPHERE, TURN_YAW_DEG,
+    BROW_GRID, BROW_LIFT, EYE_GRID, EYE_LIFT, EYEWEAR_GRID, EYEWEAR_LIFT, FACE_GRID, HAIR_BACK_DEPTH, HAIR_BACK_GRID,
+    HAIR_FRONT_GRID, HAIR_SHELL, HEAD_STOPS, MAX_HEAD_CELLS, MOUTH_GRID, MOUTH_LIFT, NOD_PITCH_DEG, NOSE_GRID,
+    NOSE_LIFT_TIP, NOSE_LIFT_TOP, NOSE_RAMP, SURFACE_EDGE, SURFACE_SPHERE, TURN_YAW_DEG,
 };
 
 /// Which surface a turn warp's points lie on.
@@ -43,6 +44,8 @@ pub(crate) enum Family {
     Brow(vts_layers::Side),
     Nose,
     Mouth,
+    /// Glasses: the face's surface lifted to the nose's bridge.
+    Eyewear,
     HairFront,
     HairBack,
 }
@@ -151,6 +154,7 @@ impl Turn {
             Family::Eye(_) => EYE_LIFT,
             Family::Brow(_) => BROW_LIFT,
             Family::Mouth => MOUTH_LIFT,
+            Family::Eyewear => EYEWEAR_LIFT,
             // Rising over the nose's box, or at least `NOSE_RAMP` of the
             // head's depth up from its tip: across a small nose (a dot, a
             // dash) the whole rise fell within one lattice cell, which a turn
@@ -199,6 +203,7 @@ impl Turn {
             Family::Brow(_) => BROW_GRID,
             Family::Nose => NOSE_GRID,
             Family::Mouth => MOUTH_GRID,
+            Family::Eyewear => EYEWEAR_GRID,
             Family::HairFront => HAIR_FRONT_GRID,
             Family::HairBack => HAIR_BACK_GRID,
         };
@@ -267,12 +272,13 @@ mod tests {
         }
     }
 
-    const FAMILIES: [Family; 7] = [
+    const FAMILIES: [Family; 8] = [
         Family::Face,
         Family::Eye(Side::Left),
         Family::Brow(Side::Right),
         Family::Nose,
         Family::Mouth,
+        Family::Eyewear,
         Family::HairFront,
         Family::HairBack,
     ];
@@ -393,6 +399,39 @@ mod tests {
         let up = |fam| t.offset(fam, p, 0.0, 1.0)[1];
         assert!(up(Family::Nose) < up(Family::Face) && up(Family::Face) < 0.0);
         assert!(t.offset(Family::HairBack, p, 0.0, 1.0)[1] > 0.0);
+    }
+
+    #[test]
+    fn glasses_ride_the_surface_at_the_nose_bridges_depth() {
+        // Above the nose's rise (its top at y 420 less the ramp) glasses
+        // move exactly as the nose's bridge would there, at every key and
+        // between keys; they lead the eyes and the brows (in front of them)
+        // and trail the nose's tip.
+        let t = turn();
+        for (a, b) in KEYS.into_iter().chain([(0.5, 0.0), (-0.25, 0.75)]) {
+            for p in [[500.0, 380.0], [440.0, 370.0], [575.0, 395.0], [380.0, 360.0]] {
+                let (g, n) = (t.offset(Family::Eyewear, p, a, b), t.offset(Family::Nose, p, a, b));
+                assert!((g[0] - n[0]).abs() < 1e-4 && (g[1] - n[1]).abs() < 1e-4, "({a}, {b}) {p:?}: {g:?} {n:?}");
+            }
+        }
+        // On a pure turn the lead over a feature at the same point is the
+        // depth between them times the yaw's sine; on a nod, the pitch's.
+        let p = [460.0, 375.0];
+        let depth = |share: f32| share * 80.0;
+        let dx = |fam| t.offset(fam, p, 1.0, 0.0)[0];
+        let yaw = TURN_YAW_DEG.to_radians().sin();
+        assert!(
+            (dx(Family::Eyewear) - dx(Family::Eye(Side::Left)) - depth(EYEWEAR_LIFT - EYE_LIFT) * yaw).abs() < 1e-3
+        );
+        assert!(dx(Family::Eyewear) > dx(Family::Brow(Side::Left)) && dx(Family::Brow(Side::Left)) > dx(Family::Face));
+        assert!(dx(Family::Nose) <= dx(Family::Eyewear) + 1e-4, "above the nose, its bridge");
+        let tip = [500.0, 440.0];
+        assert!(t.offset(Family::Nose, tip, 1.0, 0.0)[0] > t.offset(Family::Eyewear, tip, 1.0, 0.0)[0]);
+        let dy = |fam| t.offset(fam, p, 0.0, 1.0)[1];
+        let pitch = NOD_PITCH_DEG.to_radians().sin();
+        assert!(
+            (dy(Family::Eyewear) - dy(Family::Eye(Side::Left)) + depth(EYEWEAR_LIFT - EYE_LIFT) * pitch).abs() < 1e-3
+        );
     }
 
     #[test]

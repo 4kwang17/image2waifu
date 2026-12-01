@@ -19,7 +19,7 @@ use crate::profile::{
 use crate::raster::{alpha_box, luma};
 
 /// Every optional role, in paint order: absent ones are listed in the report.
-pub(crate) const OPTIONAL_ROLES: [Role; 18] = [
+pub(crate) const OPTIONAL_ROLES: [Role; 19] = [
     Role::HairBack,
     Role::Body,
     Role::Arm(Side::Left),
@@ -35,6 +35,7 @@ pub(crate) const OPTIONAL_ROLES: [Role; 18] = [
     Role::Lash(Side::Right),
     Role::Brow(Side::Left),
     Role::Brow(Side::Right),
+    Role::Eyewear,
     Role::HairSide(Side::Left),
     Role::HairSide(Side::Right),
     Role::HairFront,

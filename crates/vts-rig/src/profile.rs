@@ -65,6 +65,10 @@ pub const HAIR_FRONT_CELLS: Cells = cells(8.0, 3, 40);
 pub const HAIR_SIDE_CELLS: Cells = cells(10.0, 3, 24);
 pub const HAIR_BACK_CELLS: Cells = cells(3.5, 3, 18);
 pub const BODY_CELLS: Cells = cells(4.0, 2, 16);
+/// Own: glasses, cut as finely as their lattice (`EYEWEAR_GRID`), since one
+/// frame spans both eyes and the turn's field curves across it; cells
+/// without paint drop out, so a thin frame keeps only those along it.
+pub const EYEWEAR_CELLS: Cells = cells(16.0, 2, 48);
 /// Own: the mouth's mesh has at least this many columns, so its parting
 /// line and the opening's curve are smooth even on a small mouth.
 pub const MOUTH_MIN_COLS: u16 = 8;
@@ -130,6 +134,10 @@ pub const NOSE_LIFT_TIP: f32 = 0.25;
 /// share of the head's depth up from the tip (a nod then keeps a cell over
 /// a small nose at 0.55 of its height).
 pub const NOSE_RAMP: f32 = 0.15;
+/// Own: glasses rest on the nose's bridge, so they ride the head's surface
+/// at the bridge's lift, the nose's at its top: in front of the eyes and
+/// the brows, behind the nose's tip.
+pub const EYEWEAR_LIFT: f32 = NOSE_LIFT_TOP;
 /// Own: the bangs lie on a shell this much deeper than the face's surface
 /// (the same ellipse), so they ride in front of the forehead and lead it,
 /// while locks beside the cheeks, where the surface has turned away, move
@@ -146,6 +154,7 @@ pub const EYE_GRID: f32 = 16.0;
 pub const BROW_GRID: f32 = 12.0;
 pub const NOSE_GRID: f32 = 16.0;
 pub const MOUTH_GRID: f32 = 16.0;
+pub const EYEWEAR_GRID: f32 = 16.0;
 pub const HAIR_FRONT_GRID: f32 = 8.0;
 pub const HAIR_BACK_GRID: f32 = 3.0;
 /// No turn lattice is cut finer than twice the canvas's larger side over

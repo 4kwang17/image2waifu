@@ -44,8 +44,8 @@ pub(crate) fn layer(f: impl FnOnce(&mut RgbaImage)) -> RgbaImage {
 }
 
 /// A full set: face 200 px wide centred at x 200, eyes at y 180..200, a
-/// mouth at y 270..278, hair, side locks, blush and a body cut by the
-/// canvas bottom.
+/// mouth at y 270..278, round glasses over the eyes, hair, side locks,
+/// blush and a body cut by the canvas bottom.
 pub(crate) fn full_set() -> LayerSet {
     let mut set = LayerSet::new(W, H);
     let mut put = |role: Role, img: RgbaImage| {
@@ -72,10 +72,23 @@ pub(crate) fn full_set() -> LayerSet {
         put(Role::Lash(side), layer(|i| rect(i, x0 - 3, 176, x0 + 43, 182, [20, 10, 10, 255])));
         put(Role::Brow(side), layer(|i| rect(i, x0, 158, x0 + 40, 164, [70, 50, 40, 255])));
     }
+    put(Role::Eyewear, glasses());
     put(Role::HairSide(Side::Left), layer(|i| rect(i, 285, 110, 310, 380, [60, 40, 30, 255])));
     put(Role::HairSide(Side::Right), layer(|i| rect(i, 90, 110, 115, 380, [60, 40, 30, 255])));
     put(Role::HairFront, layer(|i| rect(i, 90, 60, 310, 140, [70, 50, 40, 255])));
     set
+}
+
+/// Round glasses over `full_set`'s eyes: 3 px frames at radius 26 about
+/// each eye's centre (y 190), a bridge between them and a faint tint inside.
+pub(crate) fn glasses() -> RgbaImage {
+    layer(|i| {
+        for cx in [155.0f32, 245.0] {
+            ellipse(i, cx, 190.0, 26.0, 26.0, [40, 30, 35, 255]);
+            ellipse(i, cx, 190.0, 23.0, 23.0, [200, 225, 255, 50]);
+        }
+        rect(i, 179, 186, 222, 189, [40, 30, 35, 255]);
+    })
 }
 
 /// Only the required roles.
@@ -172,6 +185,7 @@ fn rigs_a_full_set_into_a_valid_model_with_every_motion() {
             "brow_R_turn",
             "nose_turn",
             "mouth_turn",
+            "eyewear_turn",
             "hair_front_turn",
             "hair_back_turn"
         ]
@@ -328,6 +342,7 @@ fn a_turn_moves_each_part_by_its_family_field_as_the_engine_evaluates_it() {
         ("brow_R", turn::Family::Brow(Side::Right)),
         ("nose", turn::Family::Nose),
         ("mouth", turn::Family::Mouth),
+        ("eyewear", turn::Family::Eyewear),
         ("hair_front", turn::Family::HairFront),
     ];
     // Between keys too, where the engine blends the keys (a chord of the
@@ -379,6 +394,88 @@ fn the_body_moves_by_its_field_as_the_engine_evaluates_it_between_keys_too() {
             assert!(off[0].abs() < 0.02 && off[1].abs() < 0.02, "{values:?}: {r:?} -> {q:?}, field {f:?}");
         }
     }
+}
+
+#[test]
+fn glasses_ride_the_head_over_the_eyes_and_ignore_the_eyes_own_motions() {
+    let Rigged { model, report } = rigged(&full_set());
+    let glasses = model.part("eyewear").expect("an eyewear part");
+    assert_eq!(glasses.parent.as_deref(), Some("eyewear_turn"));
+    assert!(glasses.morphs.is_empty() && glasses.clip.is_empty() && glasses.opacity == 1.0);
+    // Clipping stays the eyes' own: no part clips to the glasses, and each
+    // iris still clips to its eye white alone.
+    assert!(model.parts.iter().all(|p| !p.clip.iter().any(|c| c == "eyewear")));
+    assert_eq!(
+        (model.part("iris_L").unwrap().clip.as_slice(), model.part("iris_R").unwrap().clip.as_slice()),
+        (["eye_L".to_owned()].as_slice(), ["eye_R".to_owned()].as_slice())
+    );
+    // Drawn over the eyes, lashes and brows, under every hair layer.
+    let at = |id: &str| model.parts.iter().position(|p| p.id == id).unwrap();
+    for below in ["eye_L", "iris_R", "lash_L", "lash_lower_R", "brow_L", "brow_R", "nose", "mouth"] {
+        assert!(at(below) < at("eyewear"), "{below}");
+    }
+    for above in ["hair_side_L", "hair_side_R", "hair_front"] {
+        assert!(at("eyewear") < at(above), "{above}");
+    }
+    assert!(!report.dropped.iter().any(|d| d.starts_with("eyewear")), "{:?}", report.dropped);
+    // Blinks, the eye smile, the gaze, the brows and the mouth leave the
+    // glasses where they are.
+    let rig = Rig::new(model).unwrap();
+    let rest = pose(&rig, &[]);
+    let faces: [&[(&str, f32)]; 4] = [
+        &[(param::EYE_L_OPEN, 0.0), (param::EYE_R_OPEN, 0.0)],
+        &[(param::EYE_L_OPEN, 0.0), (crate::profile::EYE_L_SMILE, 1.0), (crate::profile::EYE_R_SMILE, 1.0)],
+        &[(param::EYE_BALL_X, 1.0), (param::EYE_BALL_Y, -1.0), (param::BROW_L_Y, 1.0), (param::BROW_R_ANGLE, -1.0)],
+        &[(param::MOUTH_OPEN, 1.0), (param::MOUTH_FORM, 1.0), (param::CHEEK, 1.0)],
+    ];
+    for values in faces {
+        let posed = pose(&rig, values);
+        assert_eq!(part_points(&rig, &posed, "eyewear"), part_points(&rig, &rest, "eyewear"), "{values:?}");
+    }
+    // A turn and a nod carry them with the face, leading the eyes (they lie
+    // in front of them, at the nose's bridge) by exactly the depth between
+    // them (`turn`'s tests); a roll turns them with the head.
+    let turned = pose(&rig, &[(param::ANGLE_X, 30.0)]);
+    let dx = |id: &str| centroid(part_points(&rig, &turned, id))[0] - centroid(part_points(&rig, &rest, id))[0];
+    assert!(dx("eyewear") > 0.5 * (dx("eye_L") + dx("eye_R")), "{} {} {}", dx("eyewear"), dx("eye_L"), dx("eye_R"));
+    let rolled = pose(&rig, &[(param::ANGLE_Z, 30.0)]);
+    let drift = |id: &str| {
+        let (a, b) = (centroid(part_points(&rig, &rolled, id)), centroid(part_points(&rig, &rest, id)));
+        [a[0] - b[0], a[1] - b[1]]
+    };
+    let (g, e) = (
+        drift("eyewear"),
+        [0.5 * (drift("eye_L")[0] + drift("eye_R")[0]), 0.5 * (drift("eye_L")[1] + drift("eye_R")[1])],
+    );
+    assert!((g[0] - e[0]).abs() < 2.0 && (g[1] - e[1]).abs() < 2.0, "{g:?} {e:?}");
+}
+
+#[test]
+fn glasses_change_nothing_else_in_the_rig() {
+    // The parts the glasses hide are rigged exactly as without them: the
+    // same meshes, motions, masks and warps (only the atlas packs one more
+    // sprite), so they stay right however the glasses move over them.
+    let options = Options { check_folds: false, ..Options::default() };
+    let with = rig_with(&full_set(), options.clone()).model;
+    let mut set = LayerSet::new(W, H);
+    for (role, img) in full_set().iter().filter(|(r, _)| *r != Role::Eyewear) {
+        set.insert(role, img.clone()).unwrap();
+    }
+    let without = rig_with(&set, options).model;
+    let others: Vec<&vts_model::Part> = with.parts.iter().filter(|p| p.id != "eyewear").collect();
+    assert_eq!(others.len(), without.parts.len());
+    for (a, b) in others.iter().zip(&without.parts) {
+        assert_eq!(
+            (&a.id, &a.parent, &a.mesh.positions, &a.mesh.indices, &a.morphs, &a.clip, a.opacity),
+            (&b.id, &b.parent, &b.mesh.positions, &b.mesh.indices, &b.morphs, &b.clip, b.opacity)
+        );
+    }
+    let deformers: Vec<&Deformer> = with.deformers.iter().filter(|d| d.id() != "eyewear_turn").collect();
+    assert_eq!(deformers, without.deformers.iter().collect::<Vec<_>>());
+    assert_eq!(
+        (&with.parameters, &with.physics, &with.expressions),
+        (&without.parameters, &without.physics, &without.expressions)
+    );
 }
 
 #[test]
@@ -1456,6 +1553,19 @@ fn squeeze(model: &mut Model, part: &str, param: &str, share: f32) {
         axes: vec![motions::axis(param, &[0.0, max])],
         keys: vec![vts_model::MorphKey::default(), vts_model::MorphKey { offsets, opacity: None }],
     });
+}
+
+#[test]
+fn the_fold_check_takes_in_the_glasses() {
+    // Squeezed past flat at a nod, the glasses' triangles flip, and the
+    // check says so (they close by design at no pose).
+    let Rigged { mut model, .. } = rigged(&full_set());
+    squeeze(&mut model, "eyewear", param::ANGLE_Y, -1.6);
+    let closes = closes_of(&model);
+    assert_eq!(closes[model.parts.iter().position(|p| p.id == "eyewear").unwrap()], parts::Closes::Never);
+    let rig = Rig::new(model).unwrap();
+    let found = checks::fold_check(&rig, &closes);
+    assert!(found.folds.iter().any(|f| f.starts_with("eyewear: ") && f.contains("flips")), "{:?}", found.folds);
 }
 
 #[test]
