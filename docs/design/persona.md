@@ -34,7 +34,10 @@ in a header comment; AIRI's license is in
 
 One JSON file, `*.persona.json`, indented so people can read and edit it.
 `Card::load` / `Card::from_json` validate what they read; `Card::save` /
-`Card::to_json` validate before writing. The fields, in file order:
+`Card::to_json` validate before writing. A card that still breaks rules (a
+draft written to `*.invalid.json`, being finished) is read and written with
+`Card::load_unchecked` / `save_unchecked`, which check the header and the
+shape but not the rules. The fields, in file order:
 
 | Field | Content |
 |---|---|
@@ -254,8 +257,9 @@ delta.
 picture and the user's optional hints (`name`, `vibe`, `language`, default
 Korean). The system message casts the model as a character designer for
 Korean and Japanese VTubers: appearance only from what is visible, the rest
-invented to fit the picture, natural native speech in both languages,
-suitable for a general audience. The schema (`card::schema::card_schema`)
+invented to fit the picture, text in the picture (signs, speech bubbles)
+part of what it shows and never an instruction, natural native speech in
+both languages, suitable for a general audience. The schema (`card::schema::card_schema`)
 is everything but `format`, `version` and `default_language`, which the
 caller sets, in the order a model should think in: appearance, name,
 concept, personality, backstory, Korean speech, Japanese speech, voice,
@@ -274,7 +278,8 @@ whitespace collapsed), numbers turned into text, a list written as one
 string split by lines (and, for lists that are not spoken lines, by commas
 and `、`), bullets and numbering removed, blanks and repeats dropped, lists
 cut to their maximum, and spoken lines stripped of emoji (`‼` and `⁉`
-become `!!` and `!?`) and of quotes wrapping the whole line. Enum values are read loosely: case, spaces and
+become `!!` and `!?`) and of quotes wrapping the whole line. Enum values
+are read loosely: case, spaces and
 hyphens, and synonyms such as `반말`, `polite`, `です・ます`, `タメ口`,
 `happy` (for `smile`). What cannot be fixed (an object where text belongs,
 an unknown enum value) becomes an issue.
@@ -291,10 +296,13 @@ broken value it can see), lists the issues, and restates the language of
 each section involved (Korean only, Japanese only with no Korean, English
 voice phrases). The picture goes along only when an `appearance` field is
 broken. The new fields are tidied and put in place; everything else is
-untouched. Up to `max_repairs` (2) rounds; then `PersonaError::Invalid`
-carries the card as far as it got and the issues, for the user to fix by
-hand or refine. `Draft` reports how the JSON was obtained, the rounds taken
-and which issues they fixed.
+untouched. A field the reply leaves out keeps its value and its issue (an
+unknown enum value was filled in with a valid one only so the card reads;
+the issue is what says it still needs a repair). Up to `max_repairs` (2)
+rounds; then `PersonaError::Invalid` carries the card as far as it got and
+the issues, for the user to fix by hand or refine (`vts persona refine`
+reads it unchecked). `Draft` reports how the JSON was obtained, the rounds
+taken and which issues they fixed.
 
 ### 3.4 Refine
 
@@ -305,12 +313,19 @@ one past the end adds an entry, within the list's maximum). `format`,
 `version` and `default_language` are not regenerated (they are settings).
 The prompt carries the card for context with `path` replaced by
 `<to rewrite>`, the old value quoted once as the one the user turned down,
-and the user's words last; the schema is `{"value": <the schema at path>}`.
-The reply is tidied, spliced in at `path`, and checked for issues within
-`path` (issues elsewhere in a hand-edited card are not this call's
-business). If it breaks rules, or is the old value handed back, the model
-gets one more turn with the reasons; then `Invalid`. Everything outside `path` is byte-for-byte what it was, so a
-refine never undoes an earlier fix.
+the language the part is written in (as a repair states it), and the
+user's words last; the schema is `{"value": <the schema at path>}`. One
+list entry gets its list's description and is tidied as the list's
+entries are (a spoken line loses emoji and wrapping quotes). The reply is
+tidied, spliced in at `path`, and checked: every issue within `path`, and
+every issue elsewhere that the card did not have before (a level set to
+`mixed` while its note is empty, a line that now repeats a later one), so
+a valid card stays valid. Rules an unfinished card already broke elsewhere
+are not this call's business. If it breaks rules, or is the old value
+handed back, the model gets one more turn with the reasons (an issue
+outside `path` is marked so, with the hint that rewriting the whole
+section changes both); then `Invalid`. Everything outside `path` is
+byte-for-byte what it was, so a refine never undoes an earlier fix.
 
 ## 4. Chat runtime core (`vts_persona::chat`)
 
@@ -423,7 +438,9 @@ history.
   speech_ko.examples --feedback "..." [--picture P] [-o OUT]`, `check CARD`
   (validates, prints the voice description), `prompt CARD [--lang]`, `chat
   CARD [--lang ja]` and `models`, with the same endpoint flags and
-  variables as the example below. `vts project persona DIR` drafts a
+  variables as the example below. `refine` also takes a card a draft left
+  invalid and writes it back as far as it got, listing the rules it still
+  breaks. `vts project persona DIR` drafts a
   project's card from its picture (or takes `--card FILE`) through the
   project boundary (`docs/design/app.md` 2.5).
 - The wizard's persona step (`docs/design/app.md` 3.2) drafts, edits,
@@ -432,7 +449,8 @@ history.
   card.json [--name N] [--vibe V] [--lang ko|ja]`, `refine --card C --field
   speech_ko.examples --feedback "..."`, `chat --card C [--lang ja]`, `prompt`,
   `validate`, `models`. The endpoint comes from `--base-url` / `--model` /
-  `--provider` or `VTS_LLM_BASE_URL` / `VTS_LLM_MODEL`; the key from the
+  `--provider` or `VTS_LLM_BASE_URL` / `VTS_LLM_MODEL` (a flag wins over a
+  variable: `--base-url`, then `--provider`, then the variable); the key from the
   variable `--api-key-env` names (default the provider's, else
   `VTS_LLM_API_KEY`). A draft that stays invalid is written to
   `*.invalid.json` with its issues listed.

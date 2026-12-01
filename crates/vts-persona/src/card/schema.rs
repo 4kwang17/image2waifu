@@ -483,6 +483,21 @@ impl FieldPath {
         self.segments.starts_with(&other.segments)
     }
 
+    /// The list index the path ends in (`speech_ko.examples[2]` → 2).
+    pub fn index(&self) -> Option<usize> {
+        match self.segments.last() {
+            Some(Segment::Index(i)) => Some(*i),
+            _ => None,
+        }
+    }
+
+    /// The path without its last segment (`speech_ko.examples[2]` →
+    /// `speech_ko.examples`); `None` for a section.
+    pub fn parent(&self) -> Option<FieldPath> {
+        let (_, parent) = self.segments.split_last()?;
+        (!parent.is_empty()).then(|| FieldPath { segments: parent.to_vec() })
+    }
+
     /// The top-level section the path is in, e.g. `speech_ko`.
     pub fn section(&self) -> &str {
         match self.segments.first() {
@@ -637,6 +652,9 @@ mod tests {
         assert_eq!(pruned["properties"]["voice"]["required"].as_array().unwrap().len(), 7);
         assert!(schema.prune(&["nothing".parse().unwrap()]).is_none());
         let p: FieldPath = "speech_ko.examples[2]".parse().unwrap();
+        assert_eq!((p.index(), p.parent().unwrap().to_string()), (Some(2), "speech_ko.examples".to_owned()));
+        assert_eq!(p.parent().unwrap().index(), None);
+        assert!("voice".parse::<FieldPath>().unwrap().parent().is_none());
         assert_eq!(p.keys(2).to_string(), "speech_ko.examples");
         assert_eq!(p.keys(1).to_string(), "speech_ko");
         assert!(p.is_within(&p.keys(1)) && !p.keys(1).is_within(&p));

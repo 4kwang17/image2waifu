@@ -144,7 +144,8 @@ fn main() -> Result<()> {
         }
         Command::Refine { card, field, feedback, image, out } => {
             let client = client(&args)?;
-            let current = Card::load(card)?;
+            // Unchecked: a draft left in *.invalid.json is refined a part at a time.
+            let current = Card::load_unchecked(card)?;
             let image = match image {
                 Some(path) => Some(prepare_image(&std::fs::read(path)?, vts_persona::DEFAULT_MAX_SIDE)?),
                 None => None,
@@ -152,10 +153,18 @@ fn main() -> Result<()> {
             let request = Refine { path: field.parse()?, feedback: feedback.clone(), image };
             let refined = vts_persona::refine(&client, &current, &request, &DraftOptions::default())?;
             let target = out.as_deref().unwrap_or(card);
-            refined.card.save(target)?;
+            let left = refined.card.issues();
+            if left.is_empty() {
+                refined.card.save(target)?;
+            } else {
+                refined.card.save_unchecked(target)?;
+            }
             println!("{field} before: {}", serde_json::to_string_pretty(&refined.before)?);
             println!("{field} after:  {}", serde_json::to_string_pretty(&refined.after)?);
             eprintln!("wrote {}", target.display());
+            for issue in &left {
+                eprintln!("  still broken: {issue}");
+            }
         }
         Command::Chat { card, lang } => {
             let client = client(&args)?;
@@ -189,11 +198,12 @@ fn client(args: &Args) -> Result<Client<UreqTransport>> {
         Some(id) => Some(Provider::from_id(id).with_context(|| format!("unknown provider {id:?}"))?),
         None => None,
     };
+    // Flags first: --provider beats a VTS_LLM_BASE_URL left in the environment.
     let base_url = args
         .base_url
         .clone()
-        .or_else(|| std::env::var("VTS_LLM_BASE_URL").ok())
         .or_else(|| provider.map(|p| p.default_base_url().to_owned()))
+        .or_else(|| std::env::var("VTS_LLM_BASE_URL").ok().filter(|v| !v.is_empty()))
         .context("set --base-url, --provider or VTS_LLM_BASE_URL")?;
     let model = args.model.clone().or_else(|| std::env::var("VTS_LLM_MODEL").ok()).unwrap_or_default();
     if model.is_empty() && !matches!(args.command, Command::Models) {

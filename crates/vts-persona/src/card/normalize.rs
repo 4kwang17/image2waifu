@@ -21,6 +21,18 @@ pub(crate) fn normalize(value: &mut Value, schema: &Schema, path: &str) -> Vec<I
     issues
 }
 
+/// Tidies one entry of a list (a refined `speech_ko.examples[2]`) as the
+/// whole list would tidy it: text, one line, no bullet, and for a spoken
+/// line no emoji or wrapping quotes.
+pub(crate) fn normalize_item(value: &mut Value, spoken: bool, path: &str) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    walk(value, &Schema::Text { description: String::new(), multiline: false }, path, &mut issues);
+    if let Value::String(text) = value {
+        *text = clean_item(text, spoken);
+    }
+    issues
+}
+
 fn join(path: &str, key: &str) -> String {
     if path.is_empty() { key.to_owned() } else { format!("{path}.{key}") }
 }
@@ -284,6 +296,18 @@ mod tests {
         assert_eq!(v["speech_ko"]["level"], "banmal");
         assert_eq!(v["speech_ko"]["examples"], json!([]));
         assert_eq!(v["name"]["ko"], "");
+    }
+
+    #[test]
+    fn one_entry_is_tidied_like_its_list() {
+        let mut v = json!("「やったね♪」");
+        assert_eq!(normalize_item(&mut v, true, "speech_ja.examples[0]"), vec![]);
+        assert_eq!(v, "やったね");
+        let mut v = json!("- 「등불」");
+        normalize_item(&mut v, false, "appearance.accessories[0]");
+        assert_eq!(v, "「등불」");
+        let mut v = json!({"x": 1});
+        assert_eq!(normalize_item(&mut v, true, "p[0]")[0].message, "expected text");
     }
 
     #[test]

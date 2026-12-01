@@ -48,6 +48,37 @@ impl Card {
         Ok(card)
     }
 
+    /// Parses a card that may break the card's rules (a draft that stayed
+    /// invalid, to finish by hand or refine): the format, the version and
+    /// the shape are checked, the rules are not ([`Card::issues`] lists
+    /// them).
+    pub fn from_slice_unchecked(bytes: &[u8]) -> Result<Self, CardError> {
+        let card =
+            parse(&mut serde_json::Deserializer::from_slice(bytes)).map_err(|e| header_error(bytes).unwrap_or(e))?;
+        if let Some(e) = ValidationError::from_issues(
+            card.issues().into_iter().filter(|i| i.path == "format" || i.path == "version").collect(),
+        ) {
+            return Err(e.into());
+        }
+        Ok(card)
+    }
+
+    /// Reads a card file without checking the card's rules
+    /// ([`Card::from_slice_unchecked`]).
+    pub fn load_unchecked(path: &Path) -> Result<Self, CardError> {
+        let bytes = fs::read(path).map_err(|source| CardError::Io { path: path.to_owned(), source })?;
+        Self::from_slice_unchecked(&bytes)
+    }
+
+    /// Writes the card to `path` as indented JSON whether or not it keeps
+    /// the card's rules (an unfinished card being fixed). [`Card::save`]
+    /// is the one for finished cards.
+    pub fn save_unchecked(&self, path: &Path) -> Result<(), CardError> {
+        let mut json = serde_json::to_string_pretty(self).map_err(CardError::Serialize)?;
+        json.push('\n');
+        fs::write(path, json).map_err(|source| CardError::Io { path: path.to_owned(), source })
+    }
+
     /// Validates the card and writes it as indented JSON (cards are meant to
     /// be read and edited by people).
     pub fn to_json(&self) -> Result<String, CardError> {
@@ -150,6 +181,27 @@ mod tests {
         assert_eq!(err, r#"format: expected "vts-persona", found "vts-model""#);
         let err = Card::from_json(r#"{"name": "x"}"#).unwrap_err().to_string();
         assert!(err.starts_with("format: missing"), "{err}");
+    }
+
+    #[test]
+    fn unfinished_cards_read_and_write_unchecked() {
+        let dir = std::env::temp_dir().join(format!("vts-persona-io-unchecked-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("card.invalid.json");
+        let mut card = sample();
+        card.name.ko = "Lumi".into();
+        assert!(card.save(&path).is_err());
+        card.save_unchecked(&path).unwrap();
+        assert!(Card::load(&path).is_err());
+        let back = Card::load_unchecked(&path).unwrap();
+        assert_eq!(back, card);
+        assert_eq!(back.issues()[0].path, "name.ko");
+        // The header still counts.
+        let mut value = serde_json::to_value(&card).unwrap();
+        value["version"] = 2.into();
+        let err = Card::from_slice_unchecked(value.to_string().as_bytes()).unwrap_err().to_string();
+        assert!(err.starts_with("version: unsupported version 2"), "{err}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

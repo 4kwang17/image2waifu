@@ -63,7 +63,8 @@ enum PersonaCommand {
         max_side: u32,
     },
     /// Regenerate one section, field or list line of a card from feedback;
-    /// everything else stays as it is.
+    /// everything else stays as it is. A card a draft left invalid
+    /// (`*.invalid.json`) can be refined too, one broken part at a time.
     Refine {
         card: PathBuf,
         /// What to regenerate, e.g. voice, voice.pitch, speech_ko.examples
@@ -112,15 +113,22 @@ pub fn run(args: PersonaArgs) -> Result<()> {
         }
         PersonaCommand::Refine { card, field, feedback, picture, out } => {
             let client = client(endpoint, true)?;
-            let current = Card::load(&card)?;
+            // Unchecked: an unfinished card is refined a part at a time.
+            let current = Card::load_unchecked(&card)?;
             let image = picture.map(|p| read_picture(&p, vts_persona::DEFAULT_MAX_SIDE)).transpose()?;
             let request = Refine { path: field.parse()?, feedback, image };
             let refined = vts_persona::refine(&client, &current, &request, &DraftOptions::default())?;
             let target = out.as_deref().unwrap_or(&card);
-            refined.card.save(target)?;
+            let left = save_refined(&refined.card, target)?;
             println!("{field} before: {}", serde_json::to_string_pretty(&refined.before)?);
             println!("{field} after:  {}", serde_json::to_string_pretty(&refined.after)?);
             eprintln!("wrote {}", target.display());
+            if !left.is_empty() {
+                eprintln!("the card still breaks {} rule(s) elsewhere; fix them by hand or refine them:", left.len());
+                for issue in &left {
+                    eprintln!("  {issue}");
+                }
+            }
         }
         PersonaCommand::Check { card } => {
             let card = Card::load(&card)?;
@@ -197,18 +205,29 @@ pub fn draft_card(
     }
 }
 
-/// A client for the endpoint the flags or `VTS_LLM_*` name. `needs_model`:
-/// the command sends chat requests (listing models needs none).
+/// Writes a refined card: checked when it keeps every rule, else as it is
+/// (an unfinished card that still breaks rules outside the refined part).
+/// Returns the rules it still breaks.
+pub fn save_refined(card: &Card, target: &Path) -> Result<Vec<vts_persona::Issue>> {
+    let issues = card.issues();
+    if issues.is_empty() {
+        card.save(target)?;
+    } else {
+        card.save_unchecked(target)?;
+    }
+    Ok(issues)
+}
+
+/// A client for the endpoint the flags or `VTS_LLM_*` name, in that order
+/// of precedence: `--base-url`, `--provider`, then `VTS_LLM_BASE_URL`.
+/// `needs_model`: the command sends chat requests (listing models needs
+/// none).
 pub fn client(args: &EndpointArgs, needs_model: bool) -> Result<Client<UreqTransport>> {
     let provider = match &args.provider {
         Some(id) => Some(Provider::from_id(id).with_context(|| format!("unknown provider {id:?}"))?),
         None => None,
     };
-    let base_url = args
-        .base_url
-        .clone()
-        .or_else(|| std::env::var("VTS_LLM_BASE_URL").ok().filter(|v| !v.is_empty()))
-        .or_else(|| provider.map(|p| p.default_base_url().to_owned()))
+    let base_url = base_url(args, provider, std::env::var("VTS_LLM_BASE_URL").ok())
         .context("name the LLM server: --base-url, --provider or VTS_LLM_BASE_URL")?;
     let model = args.model.clone().or_else(|| std::env::var("VTS_LLM_MODEL").ok()).unwrap_or_default();
     if model.is_empty() && needs_model {
@@ -228,6 +247,15 @@ pub fn client(args: &EndpointArgs, needs_model: bool) -> Result<Client<UreqTrans
     let timeouts =
         Timeouts { request: Duration::from_secs(1200), stream_idle: Duration::from_secs(300), ..Timeouts::default() };
     Ok(Client::with_transport(endpoint, UreqTransport::new(timeouts)))
+}
+
+/// The server's base URL. A flag beats a variable: `--provider` must not be
+/// overridden by a `VTS_LLM_BASE_URL` left in the environment.
+fn base_url(args: &EndpointArgs, provider: Option<Provider>, variable: Option<String>) -> Option<String> {
+    args.base_url
+        .clone()
+        .or_else(|| provider.map(|p| p.default_base_url().to_owned()))
+        .or_else(|| variable.filter(|v| !v.is_empty()))
 }
 
 fn chat(client: &Client<UreqTransport>, card: &Card, lang: Option<&str>) -> Result<()> {
@@ -326,6 +354,34 @@ mod tests {
             ..no_model.clone()
         };
         assert!(client_error(&missing_key).contains("VTS_CLI_TEST_SURELY_UNSET_KEY is not set"));
+    }
+
+    #[test]
+    fn flags_beat_the_base_url_variable() {
+        let from_env = Some("http://elsewhere:9/v1".to_owned());
+        let ollama = Some(Provider::Ollama);
+        let none = EndpointArgs::default();
+        assert_eq!(base_url(&none, ollama, from_env.clone()).as_deref(), Some("http://localhost:11434/v1"));
+        let flag = EndpointArgs { base_url: Some("http://here:1/v1".into()), ..Default::default() };
+        assert_eq!(base_url(&flag, ollama, from_env.clone()).as_deref(), Some("http://here:1/v1"));
+        assert_eq!(base_url(&none, None, from_env).as_deref(), Some("http://elsewhere:9/v1"));
+        assert_eq!(base_url(&none, None, Some(String::new())), None);
+    }
+
+    #[test]
+    fn refined_cards_are_written_whether_or_not_they_are_finished() {
+        let dir = std::env::temp_dir().join(format!("vts-cli-persona-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let card = Card::from_json(include_str!("../../vts-persona/tests/data/card_ko.json")).unwrap();
+        let path = dir.join("card.persona.json");
+        assert!(save_refined(&card, &path).unwrap().is_empty());
+        assert_eq!(Card::load(&path).unwrap(), card);
+        let mut unfinished = card.clone();
+        unfinished.name.ko = "Lumi".into();
+        let left = save_refined(&unfinished, &path).unwrap();
+        assert_eq!(left[0].path, "name.ko");
+        assert_eq!(Card::load_unchecked(&path).unwrap(), unfinished);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn client_error(args: &EndpointArgs) -> String {
