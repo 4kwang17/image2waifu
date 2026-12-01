@@ -1,3 +1,17 @@
+// Ported from Qwen3-TTS (Apache-2.0):
+// qwen_tts/core/models/modeling_qwen3_tts.py (mel_spectrogram,
+// dynamic_range_compression_torch).
+// Copyright 2026 The Qwen team, Alibaba Group and the HuggingFace Inc. team.
+//
+// hz_to_mel, mel_to_hz and mel_filters are ported from librosa
+// (librosa/core/convert.py: hz_to_mel, mel_to_hz; librosa/filters.py: mel):
+// Copyright (c) 2013--2026, librosa development team.
+// Permission to use, copy, modify, and/or distribute this software for any
+// purpose with or without fee is hereby granted, provided that the above
+// copyright notice and this permission notice appear in all copies.
+// The full ISC license, with its warranty disclaimer, is in
+// third_party/licenses/librosa-LICENSE.txt.
+
 //! The log-mel spectrogram the speaker encoder reads.
 //!
 //! Ported from `mel_spectrogram` and `dynamic_range_compression_torch` in
@@ -22,6 +36,12 @@ impl MelConfig {
     /// 24 kHz, 1024-point FFT, hop 256, 128 bands from 0 to 12 kHz.
     pub const SPEAKER: MelConfig =
         MelConfig { sample_rate: 24000, n_fft: 1024, hop: 256, win: 1024, n_mels: 128, fmin: 0.0, fmax: 12000.0 };
+}
+
+/// The fewest samples that give `frames` frames (at least one).
+pub fn min_samples(cfg: &MelConfig, frames: usize) -> usize {
+    let pad = (cfg.n_fft - cfg.hop) / 2;
+    (cfg.n_fft + cfg.hop * frames.max(1).saturating_sub(1)).saturating_sub(2 * pad)
 }
 
 /// `log(max(mel, 1e-5))`, `frames × n_mels` row-major, for mono samples in
@@ -61,11 +81,15 @@ pub fn log_mel(samples: &[f32], cfg: &MelConfig) -> (Vec<f32>, usize) {
     (out, frames)
 }
 
-/// `torch.nn.functional.pad(mode="reflect")` on both ends.
+/// `torch.nn.functional.pad(mode="reflect")` on both ends. torch needs
+/// `pad < x.len()`; past that the reflection folds back and forth, and a
+/// single sample (which has nothing to reflect) is repeated.
 fn reflect_pad(x: &[f32], pad: usize) -> Vec<f32> {
     let n = x.len();
-    if n == 0 {
-        return vec![0.0; 2 * pad];
+    match n {
+        0 => return vec![0.0; 2 * pad],
+        1 => return vec![x[0]; 1 + 2 * pad],
+        _ => {}
     }
     let at = |i: isize| -> f32 {
         // Reflect without repeating the edge sample; fold until inside.
@@ -193,6 +217,17 @@ mod tests {
     #[test]
     fn reflect_pad_mirrors_without_the_edge() {
         assert_eq!(reflect_pad(&[1.0, 2.0, 3.0, 4.0], 2), vec![3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 2.0]);
+        // Too short to mirror: no index past the end.
+        assert_eq!(reflect_pad(&[0.5], 2), vec![0.5; 5]);
+        assert_eq!(reflect_pad(&[1.0, 2.0], 3), vec![2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0]);
+        let cfg = MelConfig::SPEAKER;
+        assert_eq!(log_mel(&[0.25], &cfg).1, 0);
+        // min_samples is exact: one fewer sample gives one frame fewer.
+        for frames in [1, 2, 5] {
+            let n = min_samples(&cfg, frames);
+            assert_eq!(log_mel(&vec![0.1; n], &cfg).1, frames);
+            assert_eq!(log_mel(&vec![0.1; n - 1], &cfg).1, frames - 1);
+        }
     }
 
     #[test]

@@ -1,3 +1,9 @@
+// Ported from Qwen3-TTS (Apache-2.0):
+// qwen_tts/core/models/modeling_qwen3_tts.py and
+// qwen_tts/inference/qwen3_tts_model.py.
+// Copyright 2026 The Qwen team, Alibaba Group and the HuggingFace Inc. team.
+// Copyright 2026 The Alibaba Qwen team.
+
 //! The Qwen3-TTS 12 Hz talker: text (with a voice description or a speaker
 //! embedding) to codec frames of 16 tokens.
 //!
@@ -74,6 +80,22 @@ pub struct GenerateOptions {
 }
 
 impl GenerateOptions {
+    /// Settings generation can use: a positive, finite temperature and
+    /// penalty, `top_p` in (0, 1] (see [`GenerationConfig::validate`]).
+    pub fn validate(&self) -> Result<(), Error> {
+        let bad = |m: String| Err(Error::Unsupported(format!("generation options: {m}")));
+        if let Err(m) = self.talker.validate() {
+            return bad(m);
+        }
+        if let Err(m) = self.predictor.validate() {
+            return bad(format!("code predictor {m}"));
+        }
+        if !(self.repetition_penalty.is_finite() && self.repetition_penalty > 0.0) {
+            return bad(format!("repetition_penalty {} must be a positive number", self.repetition_penalty));
+        }
+        Ok(())
+    }
+
     /// The sampling of `generation_config.json`.
     pub fn from_config(g: &GenerationConfig, seed: u64) -> Self {
         Self {
@@ -171,11 +193,22 @@ impl LoadOptions {
     }
 
     /// On the device `choice` picks ([`DeviceChoice::Auto`]: a GPU when
-    /// this build has one and the machine too, else the CPU).
+    /// this build has one, the machine too, and it has room for the
+    /// smallest model, else the CPU).
     ///
     /// [`DeviceChoice::Auto`]: crate::DeviceChoice::Auto
     pub fn choose(choice: crate::DeviceChoice) -> Result<Self, Error> {
         Ok(Self::on(choice.device()?))
+    }
+
+    /// [`choose`](Self::choose) for the checkpoint in `model_dir`: `Auto`
+    /// takes the GPU only when it has room for that model
+    /// ([`crate::device::load_bytes`]).
+    ///
+    /// [`DeviceChoice::Auto`]: crate::DeviceChoice::Auto
+    pub fn choose_for(choice: crate::DeviceChoice, model_dir: &Path) -> Result<Self, Error> {
+        let on_gpu = Self { device: Device::Cpu, dtype: DType::BF16, compact_weights: true };
+        Ok(Self::on(choice.device_for(crate::device::load_bytes(model_dir, &on_gpu))?))
     }
 }
 
@@ -237,35 +270,31 @@ impl CodePredictor {
         Ok(out)
     }
 
-    /// Codebooks 1–15 for one frame, and the sum of their embeddings (in
-    /// the talker's width, to add to codebook 0's).
+    /// Codebooks 1–15 for one frame, and their embeddings (in the talker's
+    /// width, to add to codebook 0's).
     fn predict(
         &self,
         talker_hidden: &Tensor,
         code0_embed: &Tensor,
         sampling: &Sampling,
         rng: &mut Rng,
-    ) -> Result<([u32; NUM_CODEBOOKS - 1], Tensor), Error> {
+    ) -> Result<([u32; NUM_CODEBOOKS - 1], Vec<Tensor>), Error> {
         let mut cache = KvCache::new();
         let x = self.project(&Tensor::cat(&[talker_hidden, code0_embed], 1)?)?;
         let mut h = self.decoder.forward(&x, &mut cache)?.i((.., 1..2, ..))?;
         let mut codes = [0u32; NUM_CODEBOOKS - 1];
-        let mut sum: Option<Tensor> = None;
+        let mut embeds = Vec::with_capacity(NUM_CODEBOOKS - 1);
         for (g, slot) in codes.iter_mut().enumerate() {
             let mut logits: Vec<f32> = self.heads[g].forward(&h)?.flatten_all()?.to_dtype(DType::F32)?.to_vec1()?;
             let code = sampling::choose(&mut logits, sampling, rng);
             *slot = code;
             let e = embed_rows(&self.embeddings[g], &[code])?.to_dtype(self.dtype)?;
-            sum = Some(match sum {
-                None => e.clone(),
-                Some(s) => (s + &e)?,
-            });
             if g + 1 < NUM_CODEBOOKS - 1 {
                 h = self.decoder.forward(&self.project(&e)?, &mut cache)?;
             }
+            embeds.push(e);
         }
-        let sum = sum.ok_or_else(|| Error::Format("no code groups".into()))?;
-        Ok((codes, sum))
+        Ok((codes, embeds))
     }
 }
 
@@ -273,6 +302,26 @@ impl CodePredictor {
 fn embed_rows(table: &Tensor, ids: &[u32]) -> candle_core::Result<Tensor> {
     let idx = Tensor::new(ids, table.device())?;
     table.index_select(&idx, 0)?.unsqueeze(0)
+}
+
+/// The sum of same-shaped embeddings as one reduction, the way the
+/// reference's `torch.cat(embeds, dim=1).sum(1)` makes a frame's input:
+/// accumulated in f32 and rounded to `dtype` once. (A running sum in bf16
+/// rounds at each of the 15 additions: 3.3 times the reference's error.)
+/// In f32 it is the plain running sum.
+fn sum_embeddings(parts: &[Tensor], dtype: DType) -> candle_core::Result<Tensor> {
+    let mut sum: Option<Tensor> = None;
+    for part in parts {
+        let part = part.to_dtype(DType::F32)?;
+        sum = Some(match sum {
+            None => part,
+            Some(s) => (s + part)?,
+        });
+    }
+    match sum {
+        Some(sum) => sum.to_dtype(dtype),
+        None => candle_core::bail!("no embeddings to sum"),
+    }
 }
 
 /// A loaded talker: weights, tokenizer and the model's own settings.
@@ -299,6 +348,7 @@ impl Talker {
     /// Loads a model directory (a Hugging Face snapshot of one of the
     /// Qwen3-TTS 12 Hz checkpoints).
     pub fn load(dir: &Path, opts: &LoadOptions) -> Result<Self, Error> {
+        crate::device::check_dtype(opts.dtype)?;
         let config = ModelConfig::from_file(&dir.join("config.json"))?;
         let kind = config.kind()?;
         let generation = GenerationConfig::from_file_or_default(&dir.join("generation_config.json"))?;
@@ -376,37 +426,51 @@ impl Talker {
         &self.decoder
     }
 
-    /// `text_projection(text_embedding(ids))`: `(1, n, hidden)`.
+    /// `text_projection(text_embedding(ids))`: `(1, n, hidden)`, for at
+    /// least one id (the prompt never asks for none: zero-length tensors
+    /// are refused by some GPU kernels).
     pub fn text_embed(&self, ids: &[u32]) -> Result<Tensor, Error> {
+        check_ids("text", ids, self.config.talker_config.text_vocab_size)?;
         let x = embed_rows(&self.text_embedding, ids)?.to_dtype(self.dtype)?;
         let x = candle_nn::ops::silu(&self.text_fc1.forward(&x)?)?;
         Ok(self.text_fc2.forward(&x)?)
     }
 
-    /// `codec_embedding(ids)`: `(1, n, hidden)`.
+    /// `codec_embedding(ids)`: `(1, n, hidden)`, for at least one id.
     pub fn codec_embed(&self, ids: &[u32]) -> Result<Tensor, Error> {
+        check_ids("codec", ids, self.config.talker_config.decoder.vocab_size)?;
         Ok(embed_rows(&self.codec_embedding, ids)?.to_dtype(self.dtype)?)
     }
 
     /// The talker input of whole frames: each frame's 16 token embeddings
-    /// summed, `(1, frames, hidden)`.
+    /// summed ([`sum_embeddings`]), `(1, frames, hidden)`. Every code must
+    /// be in its codebook (a reference clip's frames come from a profile
+    /// file; on a GPU nothing else would check them).
     pub fn frame_embeds(&self, frames: &[Frame]) -> Result<Tensor, Error> {
         let column = |g: usize| frames.iter().map(|f| f[g]).collect::<Vec<u32>>();
-        let mut sum = embed_rows(&self.codec_embedding, &column(0))?.to_dtype(self.dtype)?;
-        for g in 1..NUM_CODEBOOKS {
-            let e = embed_rows(&self.predictor.embeddings[g - 1], &column(g))?.to_dtype(self.dtype)?;
-            sum = (sum + e)?;
+        let codebook = self.config.talker_config.code_predictor_config.decoder.vocab_size;
+        let mut parts = Vec::with_capacity(NUM_CODEBOOKS);
+        for g in 0..NUM_CODEBOOKS {
+            let ids = column(g);
+            if let Some(bad) = ids.iter().find(|&&c| c as usize >= codebook) {
+                return Err(Error::Format(format!("a frame's code {bad} is outside codebook {g} of {codebook}")));
+            }
+            let table = if g == 0 { &self.codec_embedding } else { &self.predictor.embeddings[g - 1] };
+            parts.push(embed_rows(table, &ids)?);
         }
-        Ok(sum)
+        Ok(sum_embeddings(&parts, self.dtype)?)
     }
 
     /// Builds the talker input exactly as `Qwen3TTSForConditionalGeneration.generate`
-    /// does for one sample.
+    /// does for one sample. The text, description and transcript are taken
+    /// without any control tokens they spell out
+    /// ([`TextTokenizer::strip_added_tokens`]), which the reference would
+    /// read as control tokens.
     pub fn prompt(&self, req: &Request) -> Result<Prompt, Error> {
         let tc = &self.config.talker_config;
-        let ids = self
-            .tokenizer
-            .encode(&format!("<|im_start|>assistant\n{}<|im_end|>\n<|im_start|>assistant\n", req.text))?;
+        let spoken = self.tokenizer.strip_added_tokens(req.text);
+        let ids =
+            self.tokenizer.encode(&format!("<|im_start|>assistant\n{spoken}<|im_end|>\n<|im_start|>assistant\n"))?;
         if ids.len() < 9 {
             return Err(Error::Unsupported("the text to speak is empty".into()));
         }
@@ -447,6 +511,7 @@ impl Talker {
                 codec_parts.push(e);
             }
             Conditioning::Description(d) if !d.is_empty() => {
+                let d = self.tokenizer.strip_added_tokens(d);
                 let ids = self.tokenizer.encode(&format!("<|im_start|>user\n{d}<|im_end|>\n"))?;
                 instruct = Some(self.text_embed(&ids)?);
             }
@@ -472,6 +537,7 @@ impl Talker {
             if frames.is_empty() {
                 return Err(Error::Unsupported("a reference with no codec frames".into()));
             }
+            let text = self.tokenizer.strip_added_tokens(text);
             let ref_ids = self.tokenizer.encode(&format!("<|im_start|>assistant\n{text}<|im_end|>\n"))?;
             if ref_ids.len() < 6 {
                 return Err(Error::Unsupported("the reference transcript is empty".into()));
@@ -487,9 +553,14 @@ impl Talker {
             } else if t1 > t2 {
                 parts.push((text.i((.., ..t2, ..))? + codec)?);
                 text.i((.., t2.., ..))?
-            } else {
+            } else if t1 < t2 {
                 let pads = tts_pad.broadcast_as((1, t2 - t1, self.hidden_size()))?;
                 parts.push((Tensor::cat(&[&text, &pads], 1)? + codec)?);
+                tts_pad.clone()
+            } else {
+                // As long as each other: no padding (and no zero-length
+                // tensor, which some GPU kernels refuse).
+                parts.push((text + codec)?);
                 tts_pad.clone()
             }
         } else if req.non_streaming {
@@ -500,7 +571,13 @@ impl Talker {
             tts_pad.clone()
         } else {
             parts.push((self.text_embed(&text_ids[..1])? + codec_input.i((.., l - 1.., ..))?)?);
-            Tensor::cat(&[&self.text_embed(&text_ids[1..])?, &tts_eos], 1)?
+            // A one-token text ("네", "!") has nothing after its first
+            // token: the reference's `text[4:-5]` is empty and only the end
+            // marker trails.
+            match &text_ids[1..] {
+                [] => tts_eos.clone(),
+                rest => Tensor::cat(&[&self.text_embed(rest)?, &tts_eos], 1)?,
+            }
         };
         Ok(Prompt { embeds: Tensor::cat(&parts, 1)?, trailing, tts_pad })
     }
@@ -519,6 +596,7 @@ impl Talker {
         opts: &GenerateOptions,
         mut on_frame: impl FnMut(&Frame) -> bool,
     ) -> Result<Generation, Error> {
+        opts.validate()?;
         let tc = &self.config.talker_config;
         let eos = tc.codec_eos_token_id;
         let vocab = tc.decoder.vocab_size;
@@ -527,12 +605,26 @@ impl Talker {
         let mut out = Generation::default();
         let mut history: Vec<u32> = Vec::new();
 
+        // The prompt and the frames share the positions the model was
+        // trained for: a longer text is refused (split it into sentences),
+        // and the frames stop where the positions run out.
+        let prompt_len = prompt.embeds.dim(1)?;
+        let mut max_new_tokens = opts.max_new_tokens;
+        if let Some(positions) = tc.decoder.max_position_embeddings {
+            if prompt_len >= positions {
+                return Err(Error::Unsupported(format!(
+                    "a prompt of {prompt_len} positions is longer than the model's {positions}: split the text"
+                )));
+            }
+            max_new_tokens = max_new_tokens.min(positions - prompt_len);
+        }
+
         let clock = Instant::now();
         let hidden = self.decoder.forward(&prompt.embeds, &mut cache)?;
         let mut last = hidden.i((.., hidden.dim(1)? - 1.., ..))?;
         out.prefill = clock.elapsed();
         let trailing_len = prompt.trailing.dim(1)?;
-        for step in 0..opts.max_new_tokens {
+        for step in 0..max_new_tokens {
             let clock = Instant::now();
             let mut logits: Vec<f32> =
                 self.codec_head.forward(&last)?.flatten_all()?.to_dtype(DType::F32)?.to_vec1()?;
@@ -554,14 +646,14 @@ impl Talker {
                 out.finished = true;
                 break;
             }
-            if step + 1 == opts.max_new_tokens {
+            if step + 1 == max_new_tokens {
                 break;
             }
             history.push(code0);
 
             let clock = Instant::now();
             let code0_embed = self.codec_embed(&[code0])?;
-            let (rest, rest_sum) = self.predictor.predict(&last, &code0_embed, &opts.predictor, &mut rng)?;
+            let (rest, rest_embeds) = self.predictor.predict(&last, &code0_embed, &opts.predictor, &mut rng)?;
             let mut frame = [0u32; NUM_CODEBOOKS];
             frame[0] = code0;
             frame[1..].copy_from_slice(&rest);
@@ -574,7 +666,9 @@ impl Talker {
             let clock = Instant::now();
             let text =
                 if step < trailing_len { prompt.trailing.i((.., step..step + 1, ..))? } else { prompt.tts_pad.clone() };
-            let input = ((code0_embed + rest_sum)? + text)?;
+            let mut embeds = rest_embeds;
+            embeds.insert(0, code0_embed);
+            let input = (sum_embeddings(&embeds, self.dtype)? + text)?;
             last = self.decoder.forward(&input, &mut cache)?;
             out.talker += clock.elapsed();
         }
@@ -604,11 +698,67 @@ impl Talker {
         self.predictor.trace(&last, &self.codec_embed(&frame[..1])?, &frame[1..])
     }
 
+    /// The embedding tables of codebooks 0 to 15, as stored, for checks.
+    pub fn codebook_tables(&self) -> Vec<&Tensor> {
+        std::iter::once(&self.codec_embedding).chain(&self.predictor.embeddings).collect()
+    }
+
     /// The speaker embedding of a 24 kHz mono clip (Base models).
     pub fn speaker_embedding(&self, samples: &[f32]) -> Result<Vec<f32>, Error> {
         let enc = self.speaker_encoder.as_ref().ok_or_else(|| {
             Error::Unsupported(format!("{} has no speaker encoder (only Base models do)", self.config.tts_model_type))
         })?;
         enc.embed(samples)
+    }
+}
+
+/// At least one id, each inside a vocabulary of `size`.
+fn check_ids(what: &str, ids: &[u32], size: usize) -> Result<(), Error> {
+    if ids.is_empty() {
+        return Err(Error::Unsupported(format!("no {what} tokens to embed")));
+    }
+    match ids.iter().find(|&&id| id as usize >= size) {
+        Some(bad) => Err(Error::Format(format!("{what} token {bad} is outside the vocabulary of {size}"))),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embeddings_sum_in_f32_and_round_once() {
+        let dev = Device::Cpu;
+        // 1 plus fifteen values each below half a bf16 step at 1 (2^-9):
+        // a running bf16 sum never leaves 1; the exact sum is 1 + 15/1024.
+        let one = Tensor::new(&[[[1f32]]], &dev).unwrap().to_dtype(DType::BF16).unwrap();
+        let small = Tensor::new(&[[[1f32 / 1024.0]]], &dev).unwrap().to_dtype(DType::BF16).unwrap();
+        let mut parts = vec![one];
+        parts.extend(std::iter::repeat_n(small, 15));
+        let sum = sum_embeddings(&parts, DType::BF16).unwrap();
+        assert_eq!(sum.dtype(), DType::BF16);
+        let got = sum.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap()[0];
+        let exact = Tensor::new(&[1f32 + 15.0 / 1024.0], &dev).unwrap().to_dtype(DType::BF16).unwrap();
+        let exact = exact.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap()[0];
+        assert!(exact > 1.0);
+        assert_eq!(got, exact, "one rounding of the exact sum");
+        let mut running = parts[0].clone();
+        for p in &parts[1..] {
+            running = (running + p).unwrap();
+        }
+        let running = running.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap()[0];
+        assert_eq!(running, 1.0, "what a running bf16 sum gives");
+        // In f32 it is the plain sum.
+        let f32_parts: Vec<Tensor> = parts.iter().map(|p| p.to_dtype(DType::F32).unwrap()).collect();
+        let sum = sum_embeddings(&f32_parts, DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert!((sum[0] - (1.0 + 15.0 / 1024.0)).abs() < 1e-7);
+    }
+
+    #[test]
+    fn ids_must_exist_and_fit() {
+        assert!(check_ids("text", &[], 10).unwrap_err().to_string().contains("no text tokens"));
+        assert!(check_ids("codec", &[3, 10], 10).unwrap_err().to_string().contains("token 10"));
+        assert!(check_ids("codec", &[0, 9], 10).is_ok());
     }
 }

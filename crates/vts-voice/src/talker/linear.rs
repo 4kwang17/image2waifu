@@ -84,13 +84,24 @@ impl Linear {
             Some(b) => Some(b.to_dtype(DType::F32)?.to_vec1()?),
             None => None,
         };
-        let mut y = vec![0f32; m * out_dim];
-        for r in 0..out_dim {
-            let b = bias.as_ref().map_or(0.0, |b| b[r]);
-            for i in 0..m {
-                y[i * out_dim + r] = per_row[r * m + i] + b;
+        let y = if m == 1 {
+            // One input row (every generation step): the products are
+            // already in output order.
+            let mut y = per_row;
+            if let Some(bias) = &bias {
+                y.iter_mut().zip(bias).for_each(|(v, b)| *v += b);
             }
-        }
+            y
+        } else {
+            let mut y = vec![0f32; m * out_dim];
+            for r in 0..out_dim {
+                let b = bias.as_ref().map_or(0.0, |b| b[r]);
+                for i in 0..m {
+                    y[i * out_dim + r] = per_row[r * m + i] + b;
+                }
+            }
+            y
+        };
         let mut shape = dims.to_vec();
         if let Some(last) = shape.last_mut() {
             *last = out_dim;

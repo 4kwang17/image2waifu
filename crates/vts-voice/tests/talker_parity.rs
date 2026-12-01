@@ -17,7 +17,7 @@ use std::sync::MutexGuard;
 use candle_core::{DType, Device, Tensor};
 use vts_voice::talker::mel::{MelConfig, log_mel};
 use vts_voice::talker::weights::SafeTensors;
-use vts_voice::talker::{Checkpoint, Conditioning, GenerateOptions, Request, Talker};
+use vts_voice::talker::{Checkpoint, Conditioning, GenerateOptions, LoadOptions, Request, Talker};
 use vts_voice::{Frame, Language};
 
 fn fixture_path() -> PathBuf {
@@ -328,4 +328,82 @@ fn in_context_prompt_matches_the_reference() {
         eprintln!("{name}: {} frames, first {same} identical", frames.len());
         greedy_agrees(name, frames.len(), expected.len(), same);
     }
+}
+
+/// One-token texts ("네", "!") in the x-vector streaming prompt: the
+/// reference's `text[4:-5]` is empty, so only the end marker trails. And an
+/// in-context prompt whose text and frames are equally long, which needs no
+/// padding. Neither may build a zero-length tensor (a GPU refuses some).
+#[test]
+fn one_token_texts_and_equal_lengths_make_prompts() {
+    let Some((f, talker, _turn)) = setup() else { return };
+    let spk = get(&f, "speaker_embedding").to_vec1::<f32>().unwrap();
+    // tts_eos as the prompt makes it (beside tts_bos and tts_pad: a GPU's
+    // products may round a lone row differently).
+    let c = talker.config();
+    let specials = talker.text_embed(&[c.tts_bos_token_id, c.tts_eos_token_id, c.tts_pad_token_id]).unwrap();
+    let eos = specials.narrow(1, 1, 1).unwrap();
+    for text in ["네", "응", "!", "아", "あ", "😀"] {
+        let req = Request {
+            text,
+            language: Language::Auto,
+            conditioning: Conditioning::SpeakerEmbedding(&spk),
+            non_streaming: false,
+        };
+        let prompt = talker.prompt(&req).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(prompt.trailing.dims(), eos.dims(), "{text}: only tts_eos trails");
+        assert!(rel_err(&prompt.trailing, &eos) == 0.0, "{text}: the trailing input is tts_eos");
+        let opts = GenerateOptions::greedy(talker.generation_config(), 4);
+        let frames = talker.generate_from(&prompt, &opts, |_| true).unwrap().frames;
+        assert_eq!(frames.len(), 3, "{text}");
+    }
+    if !f.contains("icl.ref_codes") {
+        return eprintln!("skipped the in-context case: the fixture has none");
+    }
+    let ref_text = "안녕하세요!";
+    let ref_ids = talker.tokenizer().encode(&format!("<|im_start|>assistant\n{ref_text}<|im_end|>\n")).unwrap();
+    let text_ids = talker
+        .tokenizer()
+        .encode(&format!("<|im_start|>assistant\n{TEXT}<|im_end|>\n<|im_start|>assistant\n"))
+        .unwrap();
+    // text' = reference transcript, text, tts_eos; codec' = codec BOS, frames.
+    let t1 = (ref_ids.len() - 5) + (text_ids.len() - 8) + 1;
+    let reference: Vec<Frame> = codes(&f, "icl.ref_codes").into_iter().cycle().take(t1 - 1).collect();
+    let req = Request {
+        text: TEXT,
+        language: Language::Korean,
+        conditioning: Conditioning::Reference { embedding: &spk, text: ref_text, frames: &reference },
+        non_streaming: false,
+    };
+    let prompt = talker.prompt(&req).unwrap();
+    assert_eq!(prompt.trailing.dim(1).unwrap(), 1, "tts_pad trails");
+    assert!(rel_err(&prompt.trailing, &prompt.tts_pad) == 0.0);
+}
+
+/// A frame's input is the sum of its 16 token embeddings, which the
+/// reference forms as one reduction (`cat(...).sum(1)`): in bf16 that is
+/// the f32 sum rounded once, not a running bf16 sum.
+#[test]
+fn frame_inputs_round_once_in_bf16() {
+    let Some((f, _, _turn)) = setup() else { return };
+    let dir = Checkpoint::Base0_6B.locate().unwrap();
+    let talker = Talker::load(&dir, &LoadOptions { dtype: DType::BF16, ..common::load_options() }).unwrap();
+    let frames: Vec<Frame> =
+        if f.contains("icl.ref_codes") { codes(&f, "icl.ref_codes") } else { codes(&f, "xvec_ko.codes") };
+    let ours = talker.frame_embeds(&frames).unwrap().to_dtype(DType::F32).unwrap();
+    let mut exact: Option<Tensor> = None;
+    for (g, table) in talker.codebook_tables().into_iter().enumerate() {
+        let ids: Vec<u32> = frames.iter().map(|fr| fr[g]).collect();
+        let ids = Tensor::new(ids.as_slice(), table.device()).unwrap();
+        let rows = table.index_select(&ids, 0).unwrap().to_dtype(DType::F32).unwrap();
+        exact = Some(match exact {
+            None => rows,
+            Some(sum) => (sum + rows).unwrap(),
+        });
+    }
+    let once = exact.unwrap().to_dtype(DType::BF16).unwrap().to_dtype(DType::F32).unwrap().unsqueeze(0).unwrap();
+    let diff = (ours - once).unwrap().abs().unwrap().flatten_all().unwrap().max(0).unwrap();
+    let diff = diff.to_device(&Device::Cpu).unwrap().to_scalar::<f32>().unwrap();
+    eprintln!("{} frames: bf16 frame inputs differ from one rounding by {diff:.1e}", frames.len());
+    assert_eq!(diff, 0.0);
 }

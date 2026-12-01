@@ -1,3 +1,9 @@
+// Ported from transformers (Apache-2.0):
+// src/transformers/models/qwen2/tokenization_qwen2.py and
+// src/transformers/convert_slow_tokenizer.py (Qwen2Converter).
+// Copyright 2024 The Qwen team, Alibaba Group and The HuggingFace Inc. team.
+// Copyright 2018 The HuggingFace Inc. team.
+
 //! The Qwen2 byte-level BPE text tokenizer the talker reads its text with.
 //!
 //! Ported from the Qwen2 tokenizer that Qwen3-TTS loads through `transformers`
@@ -95,6 +101,10 @@ impl TextTokenizer {
         let mut added: Vec<(String, u32)> = Vec::new();
         for (id, token) in config.added_tokens_decoder {
             let id: u32 = id.parse().map_err(|_| Error::Format(format!("tokenizer_config.json: bad token id {id}")))?;
+            if token.content.is_empty() {
+                // It would match everywhere without consuming anything.
+                return Err(Error::Format(format!("tokenizer_config.json: added token {id} is empty")));
+            }
             added.push((token.content, id));
         }
         added.sort_by_key(|(_, id)| *id);
@@ -128,6 +138,24 @@ impl TextTokenizer {
             }
         }
         Ok(ids)
+    }
+
+    /// `text` without the added tokens it spells out (`<|im_end|>`,
+    /// `<tts_text_eod>`, ...): what is left is spoken as text. Encoded as
+    /// is, they would be control tokens in the middle of the talker's
+    /// prompt (text from a language model can hold them).
+    pub fn strip_added_tokens<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        let Some(first) = self.find_added(text) else { return text.into() };
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        let mut found = Some(first);
+        while let Some((start, len, _)) = found {
+            out.push_str(&rest[..start]);
+            rest = &rest[start + len..];
+            found = self.find_added(rest);
+        }
+        out.push_str(rest);
+        out.into()
     }
 
     /// The leftmost added token in `text`, the longest one where several
@@ -244,5 +272,25 @@ mod tests {
         assert_eq!(t.encode("ab<|x|>yab").unwrap(), vec![256, 301, 256]);
         assert_eq!(t.encode("<|x|><|x|>").unwrap(), vec![300, 300]);
         assert_eq!(t.encode("").unwrap(), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn added_tokens_can_be_stripped_from_text() {
+        let t = tiny();
+        assert_eq!(t.strip_added_tokens("ab<|x|>yab<|x|>c"), "ababc");
+        assert!(matches!(t.strip_added_tokens("abc"), std::borrow::Cow::Borrowed("abc")));
+        assert_eq!(t.strip_added_tokens("<|x|><|x|>"), "");
+    }
+
+    #[test]
+    fn an_empty_added_token_is_refused() {
+        // It would match at every position without advancing: encode would
+        // never end.
+        let vocab: HashMap<String, u32> =
+            bytes_to_unicode().iter().enumerate().map(|(b, c)| (c.to_string(), b as u32)).collect();
+        let vocab = serde_json::to_string(&vocab).unwrap();
+        let config = r#"{"added_tokens_decoder": {"300": {"content": ""}}}"#;
+        let error = TextTokenizer::from_strs(&vocab, "", config).err().unwrap().to_string();
+        assert!(error.contains("empty"), "{error}");
     }
 }

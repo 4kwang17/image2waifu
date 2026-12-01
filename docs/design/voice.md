@@ -79,12 +79,16 @@ with the rest of the project:
 - `Error` wraps `codec::Error` and candle's.
 - Devices (`device.rs`): `DeviceChoice::{Auto, Cpu, Cuda(n), Metal(n)}`
   (`parse("auto" | "cpu" | "cuda:1" | "gpu" ...)`, `device()`): `Auto` is a
-  GPU when the crate is built with `cuda` or `metal` and the machine has
-  one, else the CPU, and never fails; a named GPU the build or machine
-  lacks is an error that says so. `LoadOptions::choose(choice)` (or
-  `LoadOptions::on(device)`) picks the precision too: f32 on the CPU, bf16
-  on a GPU; callers can still set `dtype`. `describe_device`,
-  `gpu_backends()`, and candle's `Device` and `DType` are re-exported.
+  GPU when the crate is built with `cuda` or `metal`, the machine has one
+  and it has room for the smallest model, else the CPU, and never fails; a
+  named GPU the build or machine lacks is an error that says so.
+  `LoadOptions::choose(choice)` (or `LoadOptions::on(device)`) picks the
+  precision too: f32 on the CPU, bf16 on a GPU that computes in it;
+  `LoadOptions::choose_for(choice, dir)` lets `Auto` weigh that
+  checkpoint's size (see "Room on the card"); callers can still set
+  `dtype`, which `Talker::load` accepts as f32 or bf16 only.
+  `describe_device`, `gpu_backends()`, `gpu_memory`, `check_room`, and
+  candle's `Device` and `DType` are re-exported or public in `device`.
 
 ```rust
 let designer = VoiceDesigner::load(None, &LoadOptions::default())?;
@@ -173,7 +177,20 @@ the raw text; the rest is NFC-normalised (`unicode-normalization`), split by
 the Qwen2 pattern (`fancy-regex`, for its `\s+(?!\S)` look-ahead), mapped
 through GPT-2's byte-to-unicode table and merged by rank (lowest first,
 leftmost on ties). No BOS or EOS is added. The `tokenizers` crate would do
-the same with a much larger dependency tree.
+the same with a much larger dependency tree. An empty added token in
+`tokenizer_config.json` is refused (it would match everywhere without
+advancing). Merging rescans a piece's pairs after each merge, quadratic in
+the piece's length: a sentence takes 0.02 ms, 1000 characters of
+Japanese without a break (one piece) 0.19 s and 4000 such characters
+2.7 s, against minutes of talker time to speak them.
+
+`config.json` is checked when read (`ModelConfig::validate`): key/value
+heads that share the attention heads evenly, an even head width, every
+codec token id inside the codec vocabulary and every text token id inside
+the text vocabulary, a speaker encoder whose Res2Net scale splits its
+channels and whose spectrogram is the 128-band, 24 kHz one, no sliding
+window and no RoPE scaling other than the default (neither is
+implemented). A damaged file is an error, not a panic deep in the model.
 
 ### Prompt
 
@@ -193,18 +210,35 @@ prompt = [T(<|im_start|>user\n{description}<|im_end|>\n)]     VoiceDesign only
          (tts_pad × (L-2), tts_bos) + codec[..L-1]
 then one of:
   streaming      T(text[0]) + codec[L-1];   trailing = (T(text[1..]), tts_eos)
+                 (just tts_eos for a one-token text: "네", "!")
   non-streaming  (T(text), tts_eos) + C(codec_pad × (n+1)), tts_pad + C(codec_bos);
                  trailing = tts_pad
   in context     text' = (T(ref_text ++ text), tts_eos), codec' = (C(codec_bos), frames(ref));
                  streaming: text'[..|codec'|] + codec', trailing = the rest of text'
-                 (or text' padded with tts_pad when shorter, trailing = tts_pad);
+                 (or text' padded with tts_pad when shorter, or as is when as
+                 long, trailing = tts_pad);
                  non-streaming: text' + C(codec_pad × |text'|), codec' + tts_pad
 ```
 
 `frames(f)` is a frame's input: the sum of its 16 token embeddings
 (codebook 0 through the talker's table, codebooks 1–15 through the code
-predictor's). VoiceDesign speaks non-streaming and Base streaming, the
+predictor's), formed as the reference's one `cat(...).sum(1)` reduction:
+accumulated in f32 and rounded once to the working precision (a running
+sum in bf16 rounded 15 times: 3.3 times the error, measured on a voice's
+83 frames). Every code of a reference clip's frames must be in its
+codebook (they come from a profile file, and a GPU would index past the
+table unchecked). VoiceDesign speaks non-streaming and Base streaming, the
 reference's defaults.
+
+No zero-length tensor is built: the reference's empty `text[4:-5]` of a
+one-token text and its zero `tts_pad` padding of an in-context text exactly
+as long as the clip are left out, since some GPU kernels refuse empty
+inputs (the one-token case failed with `CUDA_ERROR_INVALID_VALUE`, and on
+the CPU with a reshape error). The text, the description and the
+reference transcript are taken without any control token they spell out
+(`TextTokenizer::strip_added_tokens`: `<|im_end|>`, `<tts_text_eod>`, ...):
+text from a language model can hold them, and the reference would read
+them as control tokens in the middle of its prompt.
 
 ### Generation
 
@@ -223,10 +257,29 @@ Then, per frame:
 3. The next talker input is `frames(frame) + trailing[i]` (or `tts_pad`
    once the text has run out).
 
+The prompt and the frames share the positions the model was trained for
+(`max_position_embeddings`, 32 768): a longer prompt is refused (split the
+text; the companion's TTS chunker already does, `docs/design/persona.md`),
+and generation stops where the positions run out. Attention keeps each
+layer's keys and values in buffers with room to grow (doubling up to 1024
+positions, then 1024 at a time) and writes each step in place; the cos and
+sin of RoPE are a table on the device, grown the same way. Concatenating
+the history at every step had copied all of it each time: on the GPU in
+bf16 a 1430-frame (114 s) utterance took 21 ms per frame against 18 ms for
+a short one; now 17 ms against 16 ms. The attention softmax runs in f32
+and its weights are rounded once, as the reference's
+`softmax(..., dtype=torch.float32)` does (candle's bf16 softmax rounds each
+exponential, and on the CPU sums in bf16).
+
 Sampling follows `generation_config.json` (both stages: temperature 0.9,
 top-k 50, top-p 1; the talker also the repetition penalty), in
 transformers' order: penalty, end-token ban, suppression, temperature,
-top-k, top-p, then a draw from the softmax. The random source is our own
+top-k, top-p, then a draw from the softmax. A key set to `null` takes the
+reference's default; a temperature or penalty that is not a positive
+number, or `top_p` outside (0, 1], is refused when the file is read and
+when generation starts (`GenerateOptions::validate`; transformers' warpers
+raise too), and `sampling::choose` itself treats such a temperature as
+arg-max rather than divide the suppressed tokens' −∞ into +∞. The random source is our own
 seeded SplitMix64, so one seed gives the same utterance everywhere; it
 cannot match torch's draws, so parity is checked greedily. The talker's RoPE
 is the multimodal kind (interleaved sections 24/20/20), but its positions
@@ -300,8 +353,22 @@ f32 stays available (`--dtype f32`) and is the reference's arithmetic, now
 with the weights widened per product (above), which is slower on a GPU
 than wide f32 weights but fits the 1.7B models; the 0.6B model also fits
 wide (`--f32-weights`, 4.5 GB). f16 overflows: the 0.6B Base model said
-"아, 진짜?" and ran on to the 25 s limit, so the CLI refuses it. The codec
-runs in f32 on any device.
+"아, 진짜?" and ran on to the 25 s limit, so `Talker::load` refuses it (and
+any precision but f32 and bf16, `device::check_dtype`), and so does the
+CLI's `--dtype`. bf16 is the default only on a GPU that computes in it
+(`device::bf16_works`): CUDA from compute capability 8.0 (Ampere; candle's
+bf16 kernels need it), elsewhere a few bf16 operations are tried; other
+GPUs default to f32 with compact weights. The codec runs in f32 on any
+device.
+
+**Room on the card.** `DeviceChoice::Auto` takes the GPU only with at
+least 2.6 GB of it free (`device::AUTO_MIN_FREE`, what the 0.6B model needs
+with the codec), and `DeviceChoice::device_for(bytes)` /
+`LoadOptions::choose_for(choice, dir)` only with room for that checkpoint
+(`device::load_bytes`: its weights as held, plus 0.7 GB for the codec and
+working memory; 2.5 GB for the 0.6B Base model, 4.5 GB for the 1.7B
+ones). Otherwise Auto is the CPU. Free memory is known for CUDA
+(`device::gpu_memory`), not yet for Metal.
 
 Real-time factor (generation time over audio time; one Korean sentence,
 seed 1, the Base models in context with a 9.6 s clip; `vts voice say`,
@@ -330,11 +397,12 @@ the CPU's or smaller:
 
 | check | GPU f32 | GPU bf16 |
 |---|---|---|
-| prompt embeddings | ≤ 1.4e-7 | 1.6e-3 to 5.3e-3 |
-| prefill hidden states (0.6B) | ≤ 1.4e-6 | ≤ 2.8e-2 |
-| first logits (0.6B; 1.7B) | ≤ 8.2e-7; 5.0e-7 | ≤ 1.2e-2; 6.7e-3 |
-| code predictor heads (0.6B; 1.7B) | 2.6e-6; 2.5e-6 | 7.1e-2; 4.4e-2 |
+| prompt embeddings | ≤ 1.6e-7 | 1.6e-3 to 5.3e-3 |
+| prefill hidden states (0.6B) | ≤ 1.4e-6 | ≤ 2.4e-2 |
+| first logits (0.6B; 1.7B) | ≤ 8.2e-7; 5.0e-7 | ≤ 1.6e-2; 6.8e-3 |
+| code predictor heads (0.6B; 1.7B) | 2.6e-6; 2.5e-6 | 7.0e-2; 3.5e-2 |
 | greedy frames, 0.6B (5 prompts × 39) and 1.7B (23) | all identical | 0 to 39 of 39 identical |
+| frame inputs (83 frames) against one rounding of the f32 sum | | equal |
 | speaker embedding; log-mel | 7.7e-8; 2.0e-6 | the same (f32) |
 | codec decoder SNR; encoder codes | 105-118 dB; 5488/5488 | (f32) |
 
@@ -389,7 +457,13 @@ Slaney mel bands to 12 kHz, reflect padding, the librosa filter bank), a
 TDNN, three SE-Res2Net blocks (dilations 2, 3, 4), multi-layer aggregation,
 attentive statistics pooling and a 1×1 projection to the talker width. All
 convolutions pad "same" by reflection. Clips must be 24 kHz (our own
-designed clips are); resampling other rates is not built yet.
+designed clips are); resampling other rates is not built yet. A clip needs
+at least 512 samples (two spectrogram frames; torch's reflect padding
+needs more than its 384-sample pad, which this also ensures), every sample
+a number, and gives an embedding of numbers or an error: a NaN embedding
+would be saved as JSON `null` and leave the profile unreadable.
+`SpeakerEncoder::load_checkpoint(dir, device)` loads the encoder alone
+(about 0.1 GB of the checkpoint), for comparing voices.
 
 In-context cloning (ICL) is on by default: on the test voice it kept the
 voice a little closer than the embedding alone, followed the reference's
@@ -501,10 +575,28 @@ compact bf16 weights (the same values; only the summation order differs).
 ## Not built yet
 
 - Resampling reference clips from other rates than 24 kHz.
-- The Metal path is untested (no Mac at hand); CUDA is tested on one
-  Blackwell laptop GPU only.
-- Choosing f32 or bf16 on a GPU by free memory (Auto takes the GPU even
-  when another program holds most of it; `--device cpu` is the way out).
+- The Metal path is untested (no Mac at hand): its bf16 check is a probe
+  of a few operations and its free memory is unknown, so `Auto` takes an
+  Apple GPU without weighing its room. CUDA is tested on one Blackwell
+  laptop GPU only; the bf16 fallback for compute capability below 8.0 has
+  not met such a card.
+- Choosing a smaller precision or model by free memory: without room
+  `Auto` takes the CPU, and a named GPU is a clear error, but nothing tries
+  compact f32 or the 0.6B model on the GPU instead.
+- The wizard keeps its Base model loaded between takes (2.8 GB of the GPU
+  for the 0.6B model in bf16, 4.7 GB for the 1.7B), next to whatever else
+  (the persona step's local language model) wants the card, and loads
+  with `LoadOptions::choose`, which weighs the smallest model's room rather
+  than the chosen one's (`choose_for`): the app's side
+  (`crates/vts-studio/src/wizard/work.rs`, `docs/design/app.md`).
+- Loading the codec decoder holds its raw `decoder.*` tensors (0.45 GB)
+  beside the layers built from them until the build ends, a short peak
+  that far above the decoder's steady size.
+- A merge queue for the BPE (a heap of pairs, as `tokenizers` does), for
+  very long unbroken pieces; quadratic now, see "Text tokenizer".
+- Splitting long text: the talker refuses a prompt past its trained
+  positions; splitting an LLM's reply into sentences is the companion's
+  TTS chunker's job (`docs/design/persona.md`).
 - Downloading checkpoints (hf-hub, behind a feature).
 - The CustomVoice checkpoints' built-in speakers (`spk_id`) are parsed but
   not offered.

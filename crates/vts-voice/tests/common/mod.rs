@@ -1,11 +1,11 @@
 //! Where the heavy voice tests run: `VTS_TEST_DEVICE` (`auto`, the
 //! default: a GPU when the crate is built with one and the machine has it;
 //! `cpu`; `cuda`, `cuda:N`, `metal`) and `VTS_TEST_DTYPE` (`f32`, the
-//! default; `bf16`, `f16`). The tests in a binary take turns with their
+//! default; `bf16`; the talker refuses `f16`). The tests in a binary take turns with their
 //! models ([`model_turn`]), so one model is in memory (or on the GPU) at a
 //! time.
 //!
-//! The parity thresholds hold in f32 on any device. In bf16 or f16 the
+//! The parity thresholds hold in f32 on any device. In bf16 the
 //! errors are printed and only checked against [`loose`] bounds, and the
 //! greedy codes are reported rather than required to match: a reduced
 //! precision picks other tokens once two logits are close.
@@ -47,7 +47,7 @@ pub fn reduced() -> bool {
     load_options().dtype != DType::F32
 }
 
-/// `strict` in f32; in bf16 or f16 a bound that only catches a broken
+/// `strict` in f32; in bf16 a bound that only catches a broken
 /// port, not rounding.
 pub fn loose(strict: f32) -> f32 {
     if reduced() { strict.max(0.1) } else { strict }

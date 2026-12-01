@@ -1,3 +1,7 @@
+// Ported from Qwen3-TTS (Apache-2.0):
+// qwen_tts/core/models/modeling_qwen3_tts.py.
+// Copyright 2026 The Qwen team, Alibaba Group and the HuggingFace Inc. team.
+
 //! The speaker encoder of the Base models: an ECAPA-TDNN that turns a clip of
 //! speech into one vector (the "x-vector") the talker reads as its voice.
 //!
@@ -9,7 +13,7 @@
 use candle_core::{D, Device, Tensor};
 
 use super::config::SpeakerEncoderConfig;
-use super::mel::{MelConfig, log_mel};
+use super::mel::{MelConfig, log_mel, min_samples};
 use super::weights::Weights;
 use crate::Error;
 
@@ -138,6 +142,20 @@ pub struct SpeakerEncoder {
 }
 
 impl SpeakerEncoder {
+    /// Loads only the speaker encoder of a Base checkpoint directory (its
+    /// `config.json` and the `speaker_encoder.*` tensors of
+    /// `model.safetensors`, about 0.1 GB of the file), in f32 on `device`:
+    /// for comparing voices without loading the talker.
+    pub fn load_checkpoint(dir: &std::path::Path, device: &Device) -> Result<Self, Error> {
+        let config = super::ModelConfig::from_file(&dir.join("config.json"))?;
+        let cfg = config.speaker_encoder_config.as_ref().ok_or_else(|| {
+            Error::Unsupported(format!("{} has no speaker encoder (only Base models do)", dir.display()))
+        })?;
+        let file = super::weights::SafeTensors::open(&dir.join("model.safetensors"))?;
+        let w = Weights::new(&file, candle_core::DType::F32, device, false);
+        Self::load(&w.pp("speaker_encoder"), cfg)
+    }
+
     /// Loads `speaker_encoder.*` (`w` is the `speaker_encoder` prefix).
     pub fn load(w: &Weights, cfg: &SpeakerEncoderConfig) -> Result<Self, Error> {
         let ch = &cfg.enc_channels;
@@ -177,12 +195,25 @@ impl SpeakerEncoder {
 
     /// The embedding of a mono clip at [`sample_rate`](Self::sample_rate).
     pub fn embed(&self, samples: &[f32]) -> Result<Vec<f32>, Error> {
-        let (mel, frames) = log_mel(samples, &MelConfig::SPEAKER);
-        if frames < 2 {
-            return Err(Error::Audio("reference clip is too short for a speaker embedding".into()));
+        let cfg = MelConfig::SPEAKER;
+        // Two spectrogram frames at least (the convolutions reflect-pad).
+        let fewest = min_samples(&cfg, 2);
+        if samples.len() < fewest {
+            return Err(Error::Audio(format!(
+                "the reference clip has {} samples; a speaker embedding needs at least {fewest}",
+                samples.len()
+            )));
         }
-        let mel = Tensor::from_vec(mel, (1, frames, MelConfig::SPEAKER.n_mels), &self.device)?;
-        Ok(self.forward(&mel)?.flatten_all()?.to_vec1()?)
+        if samples.iter().any(|s| !s.is_finite()) {
+            return Err(Error::Audio("the reference clip holds a sample that is not a number".into()));
+        }
+        let (mel, frames) = log_mel(samples, &cfg);
+        let mel = Tensor::from_vec(mel, (1, frames, cfg.n_mels), &self.device)?;
+        let values: Vec<f32> = self.forward(&mel)?.flatten_all()?.to_vec1()?;
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Audio("the speaker embedding of this clip is not finite".into()));
+        }
+        Ok(values)
     }
 
     /// `(batch, frames, mels)` log-mel to `(batch, dim)`.

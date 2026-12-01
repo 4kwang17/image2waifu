@@ -1,3 +1,10 @@
+// Ported from transformers (Apache-2.0):
+// src/transformers/generation/utils.py (_get_logits_processor) and
+// src/transformers/generation/logits_process.py.
+// Copyright 2020 The Google AI Language Team Authors, Facebook AI Research
+// authors and The HuggingFace Inc. team.
+// Copyright 2024 The HuggingFace Inc. team and Google DeepMind.
+
 //! Choosing the next codec token from logits.
 //!
 //! The order and arithmetic follow the logits processors `transformers`
@@ -24,6 +31,12 @@ pub struct Sampling {
 impl Sampling {
     /// Always the most likely token: for tests and parity checks.
     pub const GREEDY: Sampling = Sampling { do_sample: false, temperature: 1.0, top_k: 0, top_p: 1.0 };
+
+    /// Settings sampling can use (see [`super::GenerationConfig::validate`]);
+    /// greedy decoding ignores them.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.do_sample { super::config::check_sampling("", self.temperature, self.top_p) } else { Ok(()) }
+    }
 }
 
 /// A small deterministic random number generator (SplitMix64), so a seed
@@ -54,7 +67,9 @@ impl Rng {
 /// logit divided by `penalty` if positive, multiplied if negative (once, however
 /// often it occurred).
 pub fn repetition_penalty(logits: &mut [f32], history: &[u32], penalty: f32) {
-    if penalty == 1.0 {
+    // A penalty that is not a positive number would flip or blow up the
+    // logits; generation refuses it ([`super::GenerateOptions::validate`]).
+    if penalty == 1.0 || !(penalty.is_finite() && penalty > 0.0) {
         return;
     }
     let mut seen = vec![false; logits.len()];
@@ -68,9 +83,12 @@ pub fn repetition_penalty(logits: &mut [f32], history: &[u32], penalty: f32) {
     }
 }
 
-/// Picks a token from processed logits.
+/// Picks a token from processed logits. A temperature that is not a
+/// positive number samples nothing: it is the arg-max (its limit as the
+/// temperature goes to 0), never a division that would turn the
+/// suppressed tokens' −∞ into +∞.
 pub fn choose(logits: &mut [f32], s: &Sampling, rng: &mut Rng) -> u32 {
-    if !s.do_sample {
+    if !s.do_sample || !(s.temperature.is_finite() && s.temperature > 0.0) {
         return argmax(logits);
     }
     if s.temperature != 1.0 {
@@ -173,6 +191,21 @@ mod tests {
         }
         let frac = counts[1] as f64 / 20000.0;
         assert!((frac - 0.75).abs() < 0.02, "{frac}");
+    }
+
+    #[test]
+    fn a_temperature_of_zero_or_less_is_greedy() {
+        let mut rng = Rng::new(3);
+        for temperature in [0.0, -0.5, f32::NAN] {
+            let s = Sampling { do_sample: true, temperature, top_k: 0, top_p: 1.0 };
+            // A suppressed token (−∞) must never win, nor a smaller logit.
+            let mut l = vec![f32::NEG_INFINITY, 0.5, 2.0, 0.0, f32::NEG_INFINITY];
+            assert_eq!(choose(&mut l, &s, &mut rng), 2, "temperature {temperature}");
+            assert!(s.validate().is_err());
+        }
+        let mut l = vec![2.0, -2.0];
+        repetition_penalty(&mut l, &[0, 1], 0.0);
+        assert_eq!(l, vec![2.0, -2.0], "a zero penalty leaves the logits");
     }
 
     #[test]
