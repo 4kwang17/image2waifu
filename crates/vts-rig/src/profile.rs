@@ -174,6 +174,10 @@ pub const PIN_BODY_ROLL_STOPS: [f32; 5] = [-10.0, -5.0, 0.0, 5.0, 10.0];
 /// needs at least this many pixels beyond the sum of their single keys
 /// somewhere on the part (a roll turns the offsets of the other motions).
 pub const PIN_PAIR_MIN: f32 = 0.05;
+/// Own: a frame-cut lock's pin blends to the body from the end of its hang,
+/// or from the chin when that end lies within this of the canvas bottom, hh
+/// (a lock rooted near the bottom: started there, its last rows folded).
+pub const PIN_RAMP: f32 = 1.0;
 
 // --- 3.6 per-role motions ---------------------------------------------------
 

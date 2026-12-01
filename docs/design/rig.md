@@ -733,12 +733,13 @@ for every member vertex `(x, y)`, the box
 `[x + Σₘ minₖ dx, x + Σₘ maxₖ dx] × [y + Σₘ minₖ dy, y + Σₘ maxₖ dy]` (sum
 over the vertex's morphs `m`, min/max over each morph's keys `k`); then grown
 by `0.05·hh`. So no child point is ever outside its warp, whatever the
-parameter combination. `body_warp` has
-`cols = clamp(⌈rect.width / cell⌉, min, max)` columns, likewise rows. A
-turn warp's lattice lies on its family's grid (3.5): lines through the
-head's centre, `cell` apart (the table's `hh/k`, coarser if the canvas
-would need more than 160 cells across twice its larger side), and its rect
-grows outward to whole cells of it, so its control points are grid points.
+parameter combination. Every lattice lies on a fixed grid, and its rect
+grows outward to whole cells of it, so its control points are grid points:
+`body_warp`'s on the body's grid (3.7: lines through `(axis_x, H)`,
+`hh/8` apart), a turn warp's on its family's grid (3.5): lines through the
+head's centre, `cell` apart (the table's `hh/k`). Either grid is coarser
+if the canvas would need more than 160 cells across twice its larger
+side.
 
 **Turn keys.** Every `*_turn` warp carries one 2D morph: axes `AngleX` stops
 `[-30, 0, 30]` and `AngleY` stops `[-30, 0, 30]`; key `i + 3j` (i over X, j
@@ -865,8 +866,12 @@ takes `p` (its row weight `w(y)` to the crop's bottom; without a body,
 nowhere). The sway is added in the world, so a swaying cut edge slides along
 the frame instead of tipping up with the roll. `share =
 smoothstep(pin_top, H, y)` with `pin_top = chin_y` (locks: the end of their
-hang band, at least `chin_y`; kept above `H − 1`, so a lock rooted near the
-bottom does not turn the ramp over and pin itself whole). A key stores that
+hang band, at least `chin_y`, or `chin_y` when that end lies within `hh` of
+the bottom; kept above `H − 1`, so the ramp never turns over and pins the
+part whole). *(Revised after review: a lock rooted near the bottom, under
+the bangs, started its ramp a pixel above the bottom, where the head's roll
+about the chin, carried down to it, met the body's motion within a row and
+flipped it, to −2.9 of its area.)* A key stores that
 position less `p + d` (the sway has its own morph).
 
 The pin has one 2D morph on `AngleX × AngleY` (the turn warps' stops) and 1D
@@ -890,10 +895,14 @@ breath and the sways at their extremes together included (24 px before).
 Bangs reaching the bottom get the same pin from the chin down. The pin adds
 about 6 % to a model.
 
-A hair layer whose crop reaches the canvas's left or right edge (`x0 ≤ 0`,
-`x1 ≥ W − 1`; silver's back hair runs off the left edge, whose straight cut
-swung into view on a roll and on every idle sway) is held on that side too,
-by `side(x) = smoothstep(0.5·hh, 0, x)` (mirrored for the right edge). Its
+A hair layer whose crop reaches the canvas's left or right edge (`x0 ≤ 1`,
+`x1 ≥ W − 1`: within a pixel of it, as for the bottom, crop boxes being in
+pixel edges; the body's layers likewise, 3.7; silver's back hair runs off
+the left edge, whose straight cut swung into view on a roll and on every
+idle sway) is held on that side too, by `side(x) = smoothstep(b, 0, x)`
+(mirrored for the right edge), `b = 0.5·hh`, at most half the canvas *(the
+two bands overlapping on a canvas narrower than `hh` flipped the held
+direction at its middle)*. Its
 sway (3.6) is scaled by `1 − side(x)`, and it gets the pin morphs above even
 when not cut at the bottom (bottom share 0, so only its own hang and sway),
 each key then corrected so that where the key's motion would carry a point

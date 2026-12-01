@@ -18,7 +18,7 @@ use crate::profile::{
     HAIR_FRONT_CELLS, HAIR_SIDE_CELLS, HAIR_SIDE_HANG, HAIR_SIDE_L, HAIR_SIDE_L2, HAIR_SIDE_R, HAIR_SIDE_R2,
     MOUTH_INNER_MIX, MOUTH_INNER_ROWS, MOUTH_INNER_TINT, MOUTH_OPEN_HEIGHT, MOUTH_OPEN_MAX, MOUTH_OPEN_MIN,
     MOUTH_REF_W, MOUTH_SMALL_WIDEN, MOUTH_TONGUE, MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX, MOUTH_TONGUE_RADII,
-    MOUTH_TOP_BAND, MOUTH_TOP_SHADE, MOUTH_UPPER_SHARE, MOUTH_WIDEN, OPAQUE_ALPHA, ROLL_DEG, SIDE_HANG_BAND,
+    MOUTH_TOP_BAND, MOUTH_TOP_SHADE, MOUTH_UPPER_SHARE, MOUTH_WIDEN, OPAQUE_ALPHA, PIN_RAMP, ROLL_DEG, SIDE_HANG_BAND,
     SWAY_BANGS, SWAY_LOCK, SWAY_LOCK_TIP,
 };
 use crate::raster::{self, Coverage, luma};
@@ -190,24 +190,25 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
     // own hang (`hang`) to all of it. One cut by the left or right edge stays
     // on that edge (`side`), easing back over `FRAME_SIDE_BAND`; its sway
     // fades there too.
+    // Within a pixel of an edge, every edge alike (crop boxes are in pixel
+    // edges: `x1 = W` touches the right edge).
     let bottom_cut = layer.crop.y1 >= m.height - 1.0;
-    let (left_cut, right_cut) = (layer.crop.x0 <= 0.5, layer.crop.x1 >= m.width - 0.5);
+    let (left_cut, right_cut) = (layer.crop.x0 <= 1.0, layer.crop.x1 >= m.width - 1.0);
     let cut = bottom_cut || left_cut || right_cut;
-    let band = FRAME_SIDE_BAND * hh;
-    // Signed: negative toward the left edge, positive toward the right.
-    let side = move |x: f32| {
-        let left = if left_cut { smoothstep(band, 0.0, x) } else { 0.0 };
-        let right = if right_cut { smoothstep(m.width - band, m.width, x) } else { 0.0 };
-        if left >= right { -left } else { right }
-    };
+    let side = side_hold(m.width, hh, [left_cut, right_cut]);
     let free = move |x: f32| 1.0 - side(x).abs();
     // The pin blends from the part's own hang and sway (`own`) to the body
     // from `pin_top` down, reaching the body at the canvas bottom (a top past
-    // the bottom would turn the ramp over, so it stays above it).
+    // the bottom would turn the ramp over, so it stays above it). A lock
+    // whose hang ends within `PIN_RAMP` of the bottom (rooted there, under
+    // the bangs) blends from the chin like the back hair: started that low,
+    // the head's roll about the chin, carried down to the lock's root, met
+    // the body's motion within a few rows and folded them.
     let pin = |part: &mut PartBuild, pin_top: f32, own: Own<'_>| {
         let family = part.warp.family().expect("hair hangs from a head warp");
         let pin = Pin { m, turn: cx.turn, torso: cx.torso, family, has_body: cx.has_body };
-        let top = pin_top.min(m.height - 1.0);
+        let top = if pin_top > m.height - PIN_RAMP * hh { pin_top.min(m.chin_y) } else { pin_top };
+        let top = top.min(m.height - 1.0);
         let share = |y: f32| if bottom_cut { smoothstep(top, m.height, y) } else { 0.0 };
         let morphs = pin.morphs(&part.pos, &own, share, side);
         part.morphs.extend(morphs);
@@ -316,6 +317,21 @@ fn lower_edge(layer: &Layer<'_>) -> impl Fn(f32) -> f32 {
         })
         .collect();
     move |x: f32| edge[(x.floor() - x0 as f32).clamp(0.0, (edge.len() - 1) as f32) as usize]
+}
+
+/// How much a hair layer cut by the canvas's left or right edge (`cut`) is
+/// held at `x` on a canvas `width` wide: signed, negative toward the left
+/// edge, positive toward the right, easing from 1 at the edge to 0
+/// `FRAME_SIDE_BAND` hh in, or at the middle of a canvas narrower than
+/// that twice (two overlapping bands flipped the held direction at the
+/// middle, where both still held).
+fn side_hold(width: f32, hh: f32, cut: [bool; 2]) -> impl Fn(f32) -> f32 + Copy {
+    let band = (FRAME_SIDE_BAND * hh).min(width / 2.0);
+    move |x: f32| {
+        let left = if cut[0] { smoothstep(band, 0.0, x) } else { 0.0 };
+        let right = if cut[1] { smoothstep(width - band, width, x) } else { 0.0 };
+        if left >= right { -left } else { right }
+    }
 }
 
 /// An eye's lids: its white's landmark box and its crease.
@@ -450,4 +466,26 @@ fn interior(band: Bounds, mouth: Bounds, rgb: [u8; 3]) -> RgbaImage {
         });
         Rgba([c[0], c[1], c[2], 255])
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_side_hold_is_continuous_on_a_canvas_narrower_than_its_bands() {
+        // Regression: the two bands overlapped on a canvas narrower than hh,
+        // and the hold jumped from -0.6 (against moving right) to +0.6 (against
+        // moving left) at the middle.
+        let side = side_hold(100.0, 230.0, [true, true]);
+        let mut x = 0.0;
+        while x < 100.0 {
+            assert!((side(x + 0.25) - side(x)).abs() < 0.05, "a jump at x {x}: {} -> {}", side(x), side(x + 0.25));
+            x += 0.25;
+        }
+        assert_eq!((side(0.0), side(50.0), side(100.0)), (-1.0, 0.0, 1.0));
+        // A canvas wide enough keeps the full band.
+        let side = side_hold(1000.0, 200.0, [true, false]);
+        assert!(side(99.0) < 0.0 && side(100.0) == 0.0);
+    }
 }

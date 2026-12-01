@@ -963,7 +963,7 @@ fn shoulders_at_the_cut_bottom_fold_nothing() {
 }
 
 /// The head, body, breath and sway parameters a frame-cut part answers.
-const PIN_PARAMS: [&str; 9] = [
+const PIN_PARAMS: [&str; 10] = [
     param::ANGLE_X,
     param::ANGLE_Y,
     param::ANGLE_Z,
@@ -973,6 +973,7 @@ const PIN_PARAMS: [&str; 9] = [
     param::BREATH,
     param::HAIR_BACK,
     param::HAIR_SIDE,
+    param::HAIR_FRONT,
 ];
 
 /// Poses that stress a frame pin: every pin parameter alone at its ends, the
@@ -1143,7 +1144,10 @@ fn a_side_lock_rooted_near_the_bottom_still_follows_the_head_above() {
     let mut set = full_set();
     set.insert(Role::HairSide(Side::Left), layer(|i| rect(i, 285, 110, 310, H, [60, 40, 30, 255]))).unwrap();
     set.insert(Role::HairFront, layer(|i| rect(i, 90, 60, 312, H - 10, [70, 50, 40, 255]))).unwrap();
-    let Rigged { model, .. } = rigged(&set);
+    let Rigged { model, report } = rigged(&set);
+    // The ramp down to the pinned bottom row spans rows of the mesh: kept a
+    // pixel above the bottom, the row above it swung past it and flipped.
+    assert!(report.folds.is_empty(), "{:?}", report.folds);
     let rig = Rig::new(model).unwrap();
     let (rest, rolled) = (pose(&rig, &[]), pose(&rig, &[(param::ANGLE_Z, 30.0)]));
     let (r, s) = (part_points(&rig, &rest, "hair_side_L"), part_points(&rig, &rolled, "hair_side_L"));

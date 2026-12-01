@@ -148,7 +148,8 @@ pub fn rig(layers: &LayerSet, options: &Options) -> Result<Rigged, RigError> {
         .iter()
         .filter_map(|&r| set.get(r).map(|l| l.crop))
         .collect();
-    let cut = [body_crops.iter().any(|c| c.x0 <= 0.5), body_crops.iter().any(|c| c.x1 >= m.width - 0.5)];
+    // Within a pixel of the edge, as hair (`parts.rs`) and the bottom.
+    let cut = [body_crops.iter().any(|c| c.x0 <= 1.0), body_crops.iter().any(|c| c.x1 >= m.width - 1.0)];
     let torso = body::Torso::new(&m, &turn, cut);
     let context = parts::Context { layers: &set, m: &m, turn: &turn, torso: &torso, has_body };
     let mut built = parts::build(&context, &mut report.dropped);
