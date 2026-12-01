@@ -55,3 +55,21 @@ header comment:
 
 The auto-rigger design in docs/design/rig.md takes its measurements and tuned
 constants from Iki's packages/editor/src/auto-rig.
+
+Code ported from Qwen3-TTS
+--------------------------
+
+Qwen3-TTS, https://github.com/QwenLM/Qwen3-TTS
+Copyright 2026 The Qwen team, Alibaba Group and the HuggingFace Inc. team.
+Copyright 2026 The Alibaba Qwen team.
+Licensed under the Apache License, Version 2.0; the full text is in
+third_party/licenses/qwen3-tts-LICENSE.txt.
+
+These files contain logic ported from Qwen3-TTS and name the Qwen3-TTS
+source in a header comment:
+
+- crates/vts-voice/src/codec/config.rs
+  (qwen_tts/core/tokenizer_12hz/configuration_qwen3_tts_tokenizer_v2.py)
+- crates/vts-voice/src/codec/quantizer.rs, nn.rs, transformer.rs and
+  decoder.rs (qwen_tts/core/tokenizer_12hz/modeling_qwen3_tts_tokenizer_v2.py;
+  decoder.rs also qwen_tts/inference/qwen3_tts_tokenizer.py)

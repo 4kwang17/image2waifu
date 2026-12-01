@@ -15,7 +15,15 @@ metal = ["candle-core/metal", "candle-nn/metal"]
 [dependencies]
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
+# The codec's fused SnakeBeta runs on candle's own thread pool.
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 thiserror = "2.0.21"
+
+[dev-dependencies]
+# The examples are binaries.
+anyhow = "1.0.105"
 
 [lints]
 workspace = true
