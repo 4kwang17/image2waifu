@@ -679,7 +679,7 @@ without a body (they have nothing to ride); the report says why.
 | roles | cell | min..max cells |
 |---|---|---|
 | eyes, irises, lashes, brows, nose, blush | `hh/12` | 2..12 |
-| mouth | `hh/12` | 2..12 rows, 8..12 columns (own: a smooth parting and opening on a small mouth), plus the lip-line cut (3.6) |
+| mouth | `hh/12` | 2..12 rows, 8..12 columns (own: a smooth parting and opening on a small mouth) over the lips' landmark box, plus a column out to faint paint more than a column past it (a stray speck spread the columns over the crop and left the lips three), plus the lip-line cut (3.6) |
 | face | `hh/7` | 4..24 |
 | hair_front | `hh/8` | 3..40 (split locks bend smoothly) |
 | hair_side | `hh/10` | 3..24 (rows matter for sway) |
@@ -1244,9 +1244,12 @@ sides.
   their min, rest and max: each spring on its own and each split lock's two
   links independently, each at its min, rest or max (the bangs at 1.4 Hz
   drift out of phase with a lock at 1 Hz, and a lock's lower link lags its
-  upper and whips past it). 9671 poses for either real set (2871 before
-  the sway patterns, which a lock swinging against silver's bangs, a strand
-  flipped to −0.51, showed were missing), and
+  upper and whips past it), and 512 random poses over the whole box from a
+  fixed seed (physics and the idle drive every parameter continuously and
+  independently, so a fold between the corners would ship). 10 183 poses
+  for either real set (2871 before the sway patterns, which a lock
+  swinging against silver's bangs, a strand flipped to −0.51, showed were
+  missing, and the random poses), and
   report triangles whose signed area flips or falls below 10 % of rest (a
   NaN ratio, which finite frames cannot give, would count as the worst),
   one line per part (how many triangles, the worst one, its ratio and
@@ -1296,8 +1299,10 @@ sides.
   lock still hangs from its root, and a short body keeps its cut bottom
   planted; a canvas too large for the format is refused first; faint lash
   tails and lip shading past their landmark boxes do not swing out; a dot
-  mouth's interior opens with its lips; a faint brow past the face is not
-  clipped to it; the fold check finds a fold that only the mouth form with
+  mouth's interior opens with its lips; a stray speck beside the mouth
+  leaves the lips their columns; a faint brow past the face is not
+  clipped to it; the fold check finds a fold only a roll between its keys
+  makes (by its random poses), and one that only the mouth form with
   the open mouth, or the breath with a bow, makes, tells a collapse from a
   flip, and skips the intended closures; a curved mouth parts along
   its line, its corners stay shut and the interior's edges lie on the lips;

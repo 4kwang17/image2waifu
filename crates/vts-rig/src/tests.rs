@@ -502,6 +502,34 @@ fn a_curved_mouth_parts_along_its_line_and_the_interior_fills_the_lens() {
 }
 
 #[test]
+fn a_stray_speck_beside_the_mouth_leaves_its_lips_their_columns() {
+    // A faint speck 85 px right of the lips widened the mouth's crop, and
+    // its columns spread over the crop left the lips three of them. The
+    // columns lie over the lips; one more reaches the speck.
+    let mut set = full_set();
+    set.insert(
+        Role::Mouth,
+        layer(|i| {
+            rect(i, 185, 270, 215, 278, [150, 50, 60, 255]);
+            rect(i, 298, 273, 301, 276, [150, 50, 60, 20]);
+        }),
+    )
+    .unwrap();
+    let Rigged { model, report } = rigged(&set);
+    assert!(report.folds.is_empty(), "{:?}", report.folds);
+    let mouth = model.part("mouth").unwrap();
+    let mut xs: Vec<f32> = mouth.mesh.positions.iter().map(|p| p[0]).filter(|x| (185.0..=215.0).contains(x)).collect();
+    xs.sort_by(f32::total_cmp);
+    xs.dedup();
+    assert!(xs.len() >= 9, "columns over the lips: {xs:?}");
+    // And the mouth still opens.
+    let rig = Rig::new(model).unwrap();
+    let (rest, open) = (pose(&rig, &[]), pose(&rig, &[(param::MOUTH_OPEN, 1.0)]));
+    let (r, o) = (part_points(&rig, &rest, "mouth"), part_points(&rig, &open, "mouth"));
+    assert!(r.iter().zip(o).any(|(a, b)| b[1] - a[1] > 5.0), "the lower lip drops");
+}
+
+#[test]
 fn a_dot_mouth_opens_its_interior_no_wider_than_its_lips() {
     // A 3 px mouth opens at least 0.08 hh (it would open 0.6 * 3 = 1.8 px
     // by its width); the interior's opening must still be the lips' own.
@@ -1475,6 +1503,28 @@ fn the_fold_check_swings_the_sways_against_each_other() {
         keys[at] = vts_model::MorphKey { offsets: squeeze.clone(), opacity: None };
         face.morphs.push(Morph { axes: vec![motions::axis(id, &stops)], keys });
     }
+    let closes = closes_of(&model);
+    let rig = Rig::new(model).unwrap();
+    let found = checks::fold_check(&rig, &closes);
+    assert!(found.folds.iter().any(|f| f.starts_with("face: ") && f.contains("flips")), "{:?}", found.folds);
+}
+
+#[test]
+fn the_fold_check_samples_between_the_corners() {
+    // Physics and the idle move every parameter through its whole range,
+    // so the check also takes seeded random poses: a squeeze that flips the
+    // face only around AngleZ 15, between the roll's corners and rest.
+    let Rigged { mut model, .. } = rigged(&full_set());
+    let face = model.parts.iter_mut().find(|p| p.id == "face").unwrap();
+    let squeeze: Vec<[f32; 2]> = face.mesh.positions.iter().map(|p| [-1.2 * (p[0] - 200.0), 0.0]).collect();
+    face.morphs.push(Morph {
+        axes: vec![motions::axis(param::ANGLE_Z, &[0.0, 15.0, 30.0])],
+        keys: vec![
+            vts_model::MorphKey::default(),
+            vts_model::MorphKey { offsets: squeeze, opacity: None },
+            vts_model::MorphKey::default(),
+        ],
+    });
     let closes = closes_of(&model);
     let rig = Rig::new(model).unwrap();
     let found = checks::fold_check(&rig, &closes);

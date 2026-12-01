@@ -1,6 +1,7 @@
 //! The fold check (`docs/design/rig.md` 3.9): evaluate the model at the
-//! corners of its parameter box and report triangles whose signed area flips
-//! or collapses below `FOLD_COLLAPSE` of rest. Diagnostic only.
+//! corners of its parameter box, the hair's sways out of phase and seeded
+//! random poses inside it, and report triangles whose signed area flips or
+//! collapses below `FOLD_COLLAPSE` of rest. Diagnostic only.
 //!
 //! Ported from Iki's `packages/engine/src/folds.ts` (`foldPoses`,
 //! `checkFolds`): the same poses (rest, each parameter alone at its ends,
@@ -82,6 +83,10 @@ const SWAY_GROUPS: [&[&str]; 5] = [
     &[crate::profile::HAIR_SIDE_L, crate::profile::HAIR_SIDE_L2],
     &[crate::profile::HAIR_SIDE_R, crate::profile::HAIR_SIDE_R2],
 ];
+/// Random poses over the whole parameter box, from a fixed seed (so a
+/// re-rig reports the same).
+const RANDOM_POSES: usize = 512;
+const RANDOM_SEED: u64 = 0x5eed_f01d;
 /// What every sign pattern of the sway groups is crossed with: the head's
 /// turn and roll at their min, rest and max (the springs' main inputs).
 const SWAY_PATTERN_AXES: [&str; 2] = [param::ANGLE_X, param::ANGLE_Z];
@@ -101,9 +106,10 @@ const SWAY_CORNERS: [&str; 7] = [
 /// form) and breath; every corner of the head's turn and nod with the eyes'
 /// opening and smile and the mouth's opening, form and width, and with the
 /// brows and the gaze; the corners of the head and body angles and the
-/// breath with every hair sway at its min, then its max; and every pattern
-/// of the sway groups (each link at its min, rest or max), crossed with the
-/// head's turn and roll at their min, rest and max.
+/// breath with every hair sway at its min, then its max; every pattern of
+/// the sway groups (each link at its min, rest or max), crossed with the
+/// head's turn and roll at their min, rest and max; and `RANDOM_POSES`
+/// seeded random poses over the whole box.
 pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
     let infos = params.infos();
     let ends = |i: usize| [infos[i].min, infos[i].max];
@@ -167,6 +173,21 @@ pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
             .collect();
     }
     out.extend(patterns);
+    // Seeded random poses over the whole box: physics and the idle drive
+    // every parameter continuously and independently, so any gap in the
+    // corners above would ship as a fold.
+    let mut seed = RANDOM_SEED;
+    for _ in 0..RANDOM_POSES {
+        out.push(
+            (0..infos.len())
+                .map(|i| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let u = (seed >> 40) as f32 / (1u64 << 24) as f32;
+                    (i, infos[i].min + u * (infos[i].max - infos[i].min))
+                })
+                .collect(),
+        );
+    }
     // Deduplicate by content, keeping the first.
     let mut seen = BTreeSet::new();
     out.retain(|pose| {

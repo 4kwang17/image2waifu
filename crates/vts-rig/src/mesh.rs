@@ -48,16 +48,30 @@ pub(crate) fn part_mesh(cov: &Coverage, crop: Bounds, cells: Cells, hh: f32) -> 
 /// parting line comes back as one point per column, left to right (on the
 /// mean lip height when the line is not inside the grid and the mesh is
 /// uncut).
+///
+/// The columns lie over the lips (`mouth`, the landmark box): faint paint
+/// reaching more than a column past it (a stray speck) gets one more
+/// column out to the crop's edge, instead of spreading every column over
+/// the crop and leaving the lips two or three.
 pub(crate) fn mouth_mesh(
     cov: &Coverage,
     crop: Bounds,
+    mouth: Bounds,
     cells: Cells,
     hh: f32,
     lip: &LipLine,
 ) -> Option<(GridMesh, Vec<[f32; 2]>)> {
-    let (mut xs, mut ys) = grid_lines(crop, cells, hh);
-    if xs.len() - 1 < usize::from(MOUTH_MIN_COLS) {
-        xs = lines(crop.x0, crop.x1, MOUTH_MIN_COLS);
+    let (_, mut ys) = grid_lines(crop, cells, hh);
+    let col = mouth.w() / f32::from(MOUTH_MIN_COLS);
+    let (far_left, far_right) = (crop.x0 < mouth.x0 - col, crop.x1 > mouth.x1 + col);
+    let (a, b) = (if far_left { mouth.x0 } else { crop.x0 }, if far_right { mouth.x1 } else { crop.x1 });
+    let n = cells_for(b - a, hh / cells.per_hh, MOUTH_MIN_COLS.max(cells.min), cells.max.max(MOUTH_MIN_COLS));
+    let mut xs = lines(a, b, n);
+    if far_left {
+        xs.insert(0, crop.x0);
+    }
+    if far_right {
+        xs.push(crop.x1);
     }
     let mean = xs.iter().map(|&x| lip.y(x)).sum::<f32>() / xs.len() as f32;
     let cut = lip_row(&mut ys, mean);

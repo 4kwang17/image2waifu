@@ -152,7 +152,7 @@ pub(crate) fn build(cx: &Context<'_>, dropped: &mut Vec<String>) -> Vec<PartBuil
     for (role, layer) in layers.iter() {
         let cov = Coverage::within(layer.img, CROP_ALPHA, layer.crop);
         let grid = if role == Role::Mouth {
-            mesh::mouth_mesh(&cov, layer.crop, cells(role), m.hh, &m.lip).map(|(grid, parting)| {
+            mesh::mouth_mesh(&cov, layer.crop, layer.lbox, cells(role), m.hh, &m.lip).map(|(grid, parting)| {
                 parts.push(mouth_inner(layer, m, &parting));
                 grid
             })
