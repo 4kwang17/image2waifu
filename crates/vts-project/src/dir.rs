@@ -12,6 +12,7 @@
 //!   persona.json            the character card (vts-persona's format)
 //!   voice-description.txt   the persona's voice description, for the voice step
 //!   voice.json              the voice profile (vts-voice's format)
+//!   voice.wav               its reference clip: the voice itself
 //! ```
 //!
 //! A background job writes a stage's files through a [`Layout`] (paths
@@ -39,6 +40,7 @@ const RIG_REPORT_FILE: &str = "model.rig.json";
 const PERSONA_FILE: &str = "persona.json";
 const VOICE_DESCRIPTION_FILE: &str = "voice-description.txt";
 const VOICE_FILE: &str = "voice.json";
+const VOICE_CLIP_FILE: &str = "voice.wav";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DirError {
@@ -137,7 +139,14 @@ pub struct VoiceOutput {
     /// The voice profile, written as `voice.json`; its format is
     /// vts-voice's.
     pub profile: Vec<u8>,
+    /// The voice's reference clip (a WAV file), written as `voice.wav`
+    /// beside the profile, which names it. A voice designed from a
+    /// description is this clip; the profile's embeddings are made from it.
+    pub clip: Option<Vec<u8>>,
 }
+
+/// The name the voice profile gives its reference clip in a project.
+pub const VOICE_CLIP: &str = VOICE_CLIP_FILE;
 
 /// Where a project's files live. Paths only, so background jobs can take a
 /// copy and write a stage's files off the UI thread.
@@ -197,6 +206,11 @@ impl Layout {
 
     pub fn voice(&self) -> PathBuf {
         self.root.join(VOICE_FILE)
+    }
+
+    /// The voice's reference clip, `voice.wav`.
+    pub fn voice_clip(&self) -> PathBuf {
+        self.root.join(VOICE_CLIP_FILE)
     }
 
     /// Copies the picture at `source` in as `picture.<ext>` (PNG, JPEG or
@@ -259,10 +273,17 @@ impl Layout {
         Ok(persona_fingerprints(&output.card, description.as_bytes()))
     }
 
-    /// Writes the voice profile; returns its fingerprints.
+    /// Writes the voice profile and its clip (removing an old clip when
+    /// there is none); returns their fingerprints.
     pub fn write_voice(&self, output: &VoiceOutput) -> Result<Fingerprints, DirError> {
+        let clip_path = self.voice_clip();
+        match &output.clip {
+            Some(clip) => write_atomic(&clip_path, clip)?,
+            None if clip_path.exists() => fs::remove_file(&clip_path).map_err(io(&clip_path))?,
+            None => {}
+        }
         write_atomic(&self.voice(), &output.profile)?;
-        Ok(files(Fingerprint::of(&output.profile)))
+        Ok(voice_fingerprints(&output.profile, output.clip.as_deref()))
     }
 
     /// The fingerprints of `stage`'s files as they are on disk, `None` when
@@ -285,7 +306,13 @@ impl Layout {
                 let description = String::from_utf8_lossy(&description);
                 Ok(Some(persona_fingerprints(&card, description.trim().as_bytes())))
             }
-            Stage::Voice => one(self.voice()),
+            Stage::Voice => {
+                let Some(profile) = read_if_present(&self.voice())? else {
+                    return Ok(None);
+                };
+                let clip = read_if_present(&self.voice_clip())?;
+                Ok(Some(voice_fingerprints(&profile, clip.as_deref())))
+            }
         }
     }
 
@@ -324,6 +351,14 @@ impl Layout {
         let fingerprint = Fingerprint::of_parts(layers.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())));
         Ok(Some(files(fingerprint)))
     }
+}
+
+/// The profile's fingerprint, or the profile's and the clip's together.
+fn voice_fingerprints(profile: &[u8], clip: Option<&[u8]>) -> Fingerprints {
+    files(match clip {
+        Some(clip) => Fingerprint::of_parts([(VOICE_FILE, profile), (VOICE_CLIP_FILE, clip)]),
+        None => Fingerprint::of(profile),
+    })
 }
 
 fn persona_fingerprints(card: &[u8], description: &[u8]) -> Fingerprints {
@@ -778,7 +813,7 @@ mod tests {
         assert_eq!(voice.voice_description, "a bright voice");
         assert_eq!(voice.card, root.join(PERSONA_FILE));
 
-        dir.set_voice(&VoiceOutput { profile: b"{\"speaker\": 1}".to_vec() }, "designed").unwrap();
+        dir.set_voice(&VoiceOutput { profile: b"{\"speaker\": 1}".to_vec(), clip: None }, "designed").unwrap();
         dir.approve(Stage::Voice).unwrap();
         // A new card with the same description keeps the voice; the sync
         // after writing them by hand agrees with the writer's fingerprints.
@@ -789,6 +824,28 @@ mod tests {
         fs::write(root.join(VOICE_DESCRIPTION_FILE), "a low voice").unwrap();
         assert_eq!(dir.sync().unwrap(), [Stage::Persona]);
         assert_eq!(dir.project().status(Stage::Voice), Status::Stale);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_voice_clip_is_part_of_the_voice() {
+        let (root, mut dir) = with_picture("voice-clip");
+        let card = PersonaOutput { card: b"{}".to_vec(), voice_description: "a bright voice".into() };
+        dir.set_persona(&card, "drafted").unwrap();
+        dir.approve(Stage::Persona).unwrap();
+        let voice = VoiceOutput { profile: b"{\"reference\": \"voice.wav\"}".to_vec(), clip: Some(b"RIFF1".to_vec()) };
+        dir.set_voice(&voice, "designed").unwrap();
+        assert_eq!(fs::read(root.join(VOICE_CLIP)).unwrap(), b"RIFF1");
+        assert_eq!(dir.sync().unwrap(), [], "the writer and the sync agree on the clip");
+        dir.approve(Stage::Voice).unwrap();
+        // The clip re-recorded by hand is a new voice to check.
+        fs::write(root.join(VOICE_CLIP), b"RIFF2").unwrap();
+        assert_eq!(dir.sync().unwrap(), [Stage::Voice]);
+        assert_eq!(dir.project().status(Stage::Voice), Status::Ready);
+        // A voice without a clip removes the old one.
+        dir.set_voice(&VoiceOutput { clip: None, ..voice }, "embedding only").unwrap();
+        assert!(!root.join(VOICE_CLIP).exists());
+        assert_eq!(dir.sync().unwrap(), []);
         fs::remove_dir_all(root).unwrap();
     }
 

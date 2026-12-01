@@ -23,8 +23,8 @@ mod stage;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use dir::{
-    DirError, ImportedLayers, LayerSource, Layout, PersonaInput, PersonaOutput, ProjectDir, VoiceInput, VoiceOutput,
-    find_seethrough_output, import_layers,
+    DirError, ImportedLayers, LayerSource, Layout, PersonaInput, PersonaOutput, ProjectDir, VOICE_CLIP, VoiceInput,
+    VoiceOutput, find_seethrough_output, import_layers,
 };
 pub use fingerprint::{Fingerprint, Fingerprints};
 pub use project::{

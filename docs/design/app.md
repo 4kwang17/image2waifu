@@ -42,6 +42,7 @@ and the user redoes those or keeps them as they are.
   persona.json            the character card (vts-persona's format)
   voice-description.txt   the persona's voice description
   voice.json              the voice profile (vts-voice's format)
+  voice.wav               its reference clip (24 kHz): the voice itself
   seethrough/             what the layer split command wrote (3.3)
 ```
 
@@ -92,7 +93,7 @@ UTC: the pure crate has no time zone database).
 | layers | `files` (the `<role>.png` files) | `picture.files` |
 | rig | `files` (`model.vts.json`) | `layers.files` |
 | persona | `files` (`persona.json`), `voice_description` | `picture.files` |
-| voice | `files` (`voice.json`) | `persona.voice_description` |
+| voice | `files` (`voice.json` and `voice.wav`) | `persona.voice_description` |
 
 A fingerprint is the SHA-256 of a stage's files (the layers: of each role
 file's name and bytes, length-prefixed, in name order; not of the preview
@@ -142,7 +143,9 @@ without the project knowing their formats:
   `voice-description.txt` (vts-persona's `Card::voice.instruction()`).
 - `ProjectDir::voice_input()` → `VoiceInput { voice_description, card,
   feedback }` (an error until the persona is approved);
-  `set_voice(VoiceOutput { profile })` writes `voice.json`.
+  `set_voice(VoiceOutput { profile, clip })` writes `voice.json` and the
+  clip as `voice.wav` (`VOICE_CLIP`, the name the profile gives it), and
+  fingerprints both: a clip re-recorded by hand is a new voice to check.
 
 ### 2.6 Tests
 
