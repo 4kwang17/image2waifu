@@ -177,11 +177,13 @@ impl<'a> Weights<'a> {
     }
 
     /// A weight matrix or embedding table: kept in bf16 if it is stored so
-    /// and the weights are compact, else in the working dtype.
+    /// and the weights are compact, else in the working dtype. On a GPU a
+    /// compact matrix is widened to f32 for each product (see
+    /// [`super::linear`]), which lets the 1.7B models compute in f32 on an
+    /// 8 GB card.
     pub fn matrix<S: Into<Shape>>(&self, name: &str, shape: S) -> Result<Tensor, Error> {
         let full = self.full(name);
-        let keep =
-            self.compact && self.dtype == DType::F32 && self.device.is_cpu() && self.file.dtype(&full)? == DType::BF16;
+        let keep = self.compact && self.dtype == DType::F32 && self.file.dtype(&full)? == DType::BF16;
         self.file.get_shaped(&full, shape, if keep { DType::BF16 } else { self.dtype }, self.device)
     }
 

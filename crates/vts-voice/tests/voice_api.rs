@@ -1,12 +1,13 @@
 //! The public voice API: profiles, languages, and "design once, then reuse"
 //! end to end with the 0.6B Base model (skipped when it or the reference
-//! clip fixture is absent; heavy: run with `--release`).
+//! clip fixture is absent; heavy: run with `--release`). The model runs on
+//! the device `tests/common/mod.rs` picks.
+
+mod common;
 
 use std::path::PathBuf;
 
-use vts_voice::{
-    Audio, Checkpoint, Language, LoadOptions, ReferenceClip, SAMPLE_RATE, SpeakOptions, Speaker, VoiceProfile,
-};
+use vts_voice::{Audio, Checkpoint, Language, ReferenceClip, SAMPLE_RATE, SpeakOptions, Speaker, VoiceProfile};
 
 #[test]
 fn profile_round_trips_through_json() {
@@ -61,7 +62,8 @@ fn a_base_model_speaks_in_a_stored_voice() {
     }
     let clip = Audio::read_wav(&clip_path).unwrap();
     assert_eq!(clip.sample_rate, SAMPLE_RATE);
-    let speaker = Speaker::load(Checkpoint::Base0_6B, None, &LoadOptions::default()).unwrap();
+    let _turn = common::model_turn();
+    let speaker = Speaker::load(Checkpoint::Base0_6B, None, &common::load_options()).unwrap();
 
     let mut voice = VoiceProfile::new("mika");
     voice.reference = Some(ReferenceClip {

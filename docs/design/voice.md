@@ -4,9 +4,10 @@ Status: v1. The text tokenizer, the talker, the code predictor and the
 speaker encoder (`crates/vts-voice/src/talker/`) and the codec decoder and
 encoder (`crates/vts-voice/src/codec/`) are ported from Qwen3-TTS
 (Apache-2.0, <https://github.com/QwenLM/Qwen3-TTS>) and match the reference
-token for token (greedy) and sample for sample. A voice is designed from a
-description once and then reused for any Korean or Japanese text, on the CPU
-at about real time with the 0.6B model.
+token for token (greedy) and sample for sample, on the CPU and on an NVIDIA
+GPU. A voice is designed from a description once and then reused for any
+Korean or Japanese text: on the CPU at about real time with the 0.6B model,
+on a GPU four to five times faster than real time (see "GPU").
 
 ```
            "A bright, cheerful young woman..."            reference clip (24 kHz) + transcript
@@ -22,16 +23,17 @@ The design flow is the one every stage follows: show the result, let the
 user check and redo it. Here the result is a sample sentence in the
 designed voice; once the user accepts it, that clip *is* the voice.
 
-| checkpoint | role | talker width | memory (CPU, compact) | real-time factor (CPU) |
-|---|---|---|---|---|
-| `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` | voice from a description | 2048 | 4.4 GB | 1.6 |
-| `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | speak in a stored voice | 2048 | 4.4 GB | 1.6 |
-| `Qwen/Qwen3-TTS-12Hz-0.6B-Base` | the same, smaller | 1024 | 2.4 GB | 1.1 |
+| checkpoint | role | talker width | memory (CPU, compact) | real-time factor (CPU) | GPU memory, RTF (bf16) |
+|---|---|---|---|---|---|
+| `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` | voice from a description | 2048 | 4.4 GB | 1.6 | 4.6 GB, 0.26 |
+| `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | speak in a stored voice | 2048 | 4.4 GB | 1.6 | 4.7 GB, 0.26 |
+| `Qwen/Qwen3-TTS-12Hz-0.6B-Base` | the same, smaller | 1024 | 2.4 GB | 1.1 | 2.8 GB, 0.19 |
 
 Memory is the whole process with the codec loaded; the factor is generation
 time over audio time (lower is faster) with the talker's weights in bf16
 (see "Precision" below), measured on the development laptop (Core Ultra 7
-255HX, 20 threads, with four other agents building). The checkpoints are
+255HX, 20 threads, with four other agents building; the GPU column on its
+RTX 5070 Laptop, 8 GB, see "GPU"). The checkpoints are
 read from the Hugging Face cache (`$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
 `$XDG_CACHE_HOME/huggingface/hub`, else `~/.cache/huggingface/hub`;
 `talker::hub`) or an explicit directory; nothing
@@ -53,6 +55,10 @@ with the rest of the project:
   `speak(description, text, language, &SpeakOptions)` and
   `design(name, description, sample_text, language, audio_file, &opts)`,
   which returns the profile and the sample (`Utterance { audio, generation }`).
+  `speak_with_progress` and `design_with_progress` take a callback that is
+  told how many frames are made (80 ms each) and stops generation when it
+  returns `false` (the wizard's progress line and Stop button);
+  `max_frames(text, &opts)` is the length limit in frames.
 - `Speaker::load(Checkpoint::Base0_6B | Base1_7B, dir, &LoadOptions)` (a
   Base model, its speaker encoder, the codec encoder and decoder):
   `prepare(&mut profile, &clip)` adds this checkpoint's speaker embedding
@@ -71,6 +77,14 @@ with the rest of the project:
   `Generation` carries the frames, whether the model ended the utterance
   itself, and the prefill, talker and code-predictor times.
 - `Error` wraps `codec::Error` and candle's.
+- Devices (`device.rs`): `DeviceChoice::{Auto, Cpu, Cuda(n), Metal(n)}`
+  (`parse("auto" | "cpu" | "cuda:1" | "gpu" ...)`, `device()`): `Auto` is a
+  GPU when the crate is built with `cuda` or `metal` and the machine has
+  one, else the CPU, and never fails; a named GPU the build or machine
+  lacks is an error that says so. `LoadOptions::choose(choice)` (or
+  `LoadOptions::on(device)`) picks the precision too: f32 on the CPU, bf16
+  on a GPU; callers can still set `dtype`. `describe_device`,
+  `gpu_backends()`, and candle's `Device` and `DType` are re-exported.
 
 ```rust
 let designer = VoiceDesigner::load(None, &LoadOptions::default())?;
@@ -201,8 +215,13 @@ bound by reading the weights, about half the time. `talker::linear` does
 those steps itself (one pass over each weight row, its dot products with up
 to 16 input rows): candle's matmul packs the whole matrix even for one
 input row and reached about a third of the memory bandwidth. Prompts (more
-rows) widen each matrix on all threads and use candle's matmul. Other
-devices, or `compact_weights: false`, use plain candle products in `dtype`.
+rows) widen each matrix on all threads and use candle's matmul. On a GPU
+in f32 the compact matrices are widened for each product and multiplied by
+cuBLAS: the reference's arithmetic in 3.4 GB for the 1.7B talker, which in
+plain f32 (7 GB) does not fit an 8 GB card. Other precisions, or
+`compact_weights: false`, use plain candle products in `dtype`. The speaker
+encoder always runs in f32 (it is small and runs once per clip), so a
+voice's embedding does not depend on the talker's precision.
 The safetensors are read tensor by tensor with plain file reads
 (`talker::weights`), so loading peaks at the final size (memory-mapping
 would need `unsafe`, which the workspace forbids).
@@ -214,10 +233,88 @@ at a real-time factor of about 2.1 (0.6B) and 6.5 (1.7B).
 
 ### GPU
 
-The `cuda` feature needs the CUDA toolkit: `cargo check -p vts-voice
---features cuda` stops in `cudarc`'s build script without `nvcc`. On CUDA
-run with `dtype: BF16` (the 1.7B talker in f32 would not fit 8 GB); this
-path is untested until the toolkit is installed.
+`--features cuda` (on `vts-voice`, and passed through by `vts-cli` and
+`vts-studio`) builds candle's CUDA kernels; `metal` does the same for Apple
+GPUs (untested). Both are off by default, so a build without the CUDA
+toolkit keeps working. At run time `DeviceChoice::Auto` takes the GPU when
+the build has one and the machine too, else the CPU; `vts voice
+--device cpu` (or `VTS_DEVICE=cpu`) and the wizard's "Runs on" choice force
+one.
+
+Setup on the development laptop (Ubuntu 26.04, RTX 5070 Laptop, Blackwell
+`sm_120`): NVIDIA driver R615 or newer (615.71.09; `nvidia-smi` shows the
+newest CUDA it supports, 13.4) and the CUDA 13.4 toolkit (nvcc, cuBLAS,
+cuRAND headers and libraries; NVIDIA's `cuda-toolkit-13-4` package, the
+toolkit only, since the driver is installed separately). Blackwell needs
+CUDA 12.8 or newer, and the toolkit must not be newer than the driver
+supports. The toolkit is not on `PATH` by default:
+
+```sh
+export PATH=/usr/local/cuda-13.4/bin:$PATH   # nvcc; the libraries are in ldconfig
+export CUDA_COMPUTE_CAP=120                  # build the kernels for this GPU only (faster)
+nvcc --version                                # release 13.4
+cargo build --release -p vts-cli --features cuda
+vts voice say --voice mika.voice.json --text "안녕하세요" -o hi.wav   # "running on the CUDA GPU 0 in BF16"
+```
+
+The first build compiles candle's kernels with nvcc (about 2 minutes on 6
+jobs; nvcc 13.4 works with GCC 15). cudarc 0.19.10 takes the CUDA version
+from the build system.
+
+**Precision.** On a GPU the talker runs in the checkpoint's own bf16 by
+default: four to five times faster than f32 there, and as intelligible.
+f32 stays available (`--dtype f32`) and is the reference's arithmetic, now
+with the weights widened per product (above), which is slower on a GPU
+than wide f32 weights but fits the 1.7B models; the 0.6B model also fits
+wide (`--f32-weights`, 4.5 GB). f16 overflows: the 0.6B Base model said
+"아, 진짜?" and ran on to the 25 s limit, so the CLI refuses it. The codec
+runs in f32 on any device.
+
+Real-time factor (generation time over audio time; one Korean sentence,
+seed 1, the Base models in context with a 9.6 s clip; `vts voice say`,
+the machine otherwise idle):
+
+| model | CPU f32 | GPU f32 (compact) | GPU f32 (wide) | GPU bf16 | GPU memory (bf16) |
+|---|---|---|---|---|---|
+| 1.7B VoiceDesign | 1.68 | 1.22 | does not fit | 0.26 | 4.6 GB |
+| 1.7B Base | 1.83 | 1.20 | does not fit | 0.26 | 4.7 GB |
+| 0.6B Base | 1.18 | 0.70 | 0.30 | 0.19 | 2.8 GB |
+| codec decoder (whole sentence; 1 frame at a time) | 0.36; 0.55 | 0.028; 0.056 | | | 0.5 GB |
+| codec encoder (13 s clip) | 0.11 | 0.009 | | | |
+
+GPU memory is the card's peak use during the call (`nvidia-smi`), the codec
+included. Loading takes 1 to 2 s (0.6B) and 3 to 4 s (1.7B) from the page
+cache on either device. Streaming on the GPU in bf16 gives the first audio
+0.07 s after the call with a primed voice (0.25 s in f32, 0.9 s on the
+CPU); the first call in a voice also primes the codec with the reference
+clip (about 0.5 s for a 9 s clip, against 4 to 5.5 s on the CPU).
+
+**Parity on the GPU** (`VTS_TEST_DEVICE=cuda cargo test --release -p
+vts-voice --features cuda`, see `tests/common/mod.rs`; on any device the
+tests take turns, so one model is in memory or on the card at a time). In f32 every parity check
+above and in "Codec" holds with the same thresholds, and the errors are
+the CPU's or smaller:
+
+| check | GPU f32 | GPU bf16 |
+|---|---|---|
+| prompt embeddings | ≤ 1.4e-7 | 1.6e-3 to 5.3e-3 |
+| prefill hidden states (0.6B) | ≤ 1.4e-6 | ≤ 2.8e-2 |
+| first logits (0.6B; 1.7B) | ≤ 8.2e-7; 5.0e-7 | ≤ 1.2e-2; 6.7e-3 |
+| code predictor heads (0.6B; 1.7B) | 2.6e-6; 2.5e-6 | 7.1e-2; 4.4e-2 |
+| greedy frames, 0.6B (5 prompts × 39) and 1.7B (23) | all identical | 0 to 39 of 39 identical |
+| speaker embedding; log-mel | 7.7e-8; 2.0e-6 | the same (f32) |
+| codec decoder SNR; encoder codes | 105-118 dB; 5488/5488 | (f32) |
+
+In f32 a sampled utterance comes out as on the CPU: with the same seed the
+0.6B and 1.7B Base sentences above were the same frames (the WAVs differ
+by at most one PCM step), and the VoiceDesign one the same for its first
+92 of 105 frames, where a near tie went the other way. In bf16 greedy
+decoding leaves the reference's path within a few frames, as any reduced
+precision does once two logits are close; the speech is as good, which the
+end-to-end check below measures: on the same Korean sentence, VoiceDesign
+and both Base models had the same CER in bf16 on the GPU, f32 on the GPU
+and f32 on the CPU (0.065 each, whisper-small), and the GPU bf16
+end-to-end set scored like the CPU set.
 
 ### Streaming
 
@@ -298,7 +395,10 @@ compact bf16 weights (the same values; only the summation order differs).
 ## Not built yet
 
 - Resampling reference clips from other rates than 24 kHz.
-- The `cuda` path is untested (no toolkit yet); Metal likewise.
+- The Metal path is untested (no Mac at hand); CUDA is tested on one
+  Blackwell laptop GPU only.
+- Choosing f32 or bf16 on a GPU by free memory (Auto takes the GPU even
+  when another program holds most of it; `--device cpu` is the way out).
 - Downloading checkpoints (hf-hub, behind a feature).
 - The CustomVoice checkpoints' built-in speakers (`spk_id`) are parsed but
   not offered.

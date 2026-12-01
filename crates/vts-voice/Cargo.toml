@@ -16,7 +16,7 @@ metal = ["candle-core/metal", "candle-nn/metal"]
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
 # Qwen2 pre-tokenizer: its pattern needs a look-ahead (`\s+(?!\S)`).
-fancy-regex = "0.16.2"
+fancy-regex = "0.17.0"
 # The codec's fused SnakeBeta runs on candle's own thread pool.
 rayon = "1.12.0"
 serde = { version = "1.0.229", features = ["derive"] }

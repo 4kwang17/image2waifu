@@ -11,6 +11,7 @@
 //! The design is in `docs/design/voice.md`.
 
 pub mod codec;
+pub mod device;
 pub mod talker;
 
 use std::path::{Path, PathBuf};
@@ -116,6 +117,9 @@ impl Language {
     }
 }
 
+/// The tensor types callers choose devices and precisions with.
+pub use candle_core::{DType, Device};
+pub use device::{DeviceChoice, describe as describe_device, gpu_backends};
 pub use talker::{Checkpoint, GenerateOptions, LoadOptions, Talker};
 
 /// Mono audio.
@@ -319,7 +323,24 @@ impl Voice {
     /// are decoded in front of the new ones, as the reference does, and
     /// their audio dropped.
     fn render(&self, req: &talker::Request, opts: &SpeakOptions, context: &[Frame]) -> Result<Utterance, Error> {
-        let generation = self.talker.generate(req, &opts.generate_options(&self.talker, req.text))?;
+        self.render_with(req, opts, context, |_| true)
+    }
+
+    /// [`render`](Self::render), telling `on_frame` how many frames are
+    /// made so far; generation stops when it returns `false`.
+    fn render_with(
+        &self,
+        req: &talker::Request,
+        opts: &SpeakOptions,
+        context: &[Frame],
+        mut on_frame: impl FnMut(usize) -> bool,
+    ) -> Result<Utterance, Error> {
+        let prompt = self.talker.prompt(req)?;
+        let mut made = 0;
+        let generation = self.talker.generate_from(&prompt, &opts.generate_options(&self.talker, req.text), |_| {
+            made += 1;
+            on_frame(made)
+        })?;
         if generation.frames.is_empty() {
             return Ok(Utterance { audio: Audio::new(Vec::new(), SAMPLE_RATE), generation });
         }
@@ -420,13 +441,33 @@ impl VoiceDesigner {
         language: Language,
         opts: &SpeakOptions,
     ) -> Result<Utterance, Error> {
+        self.speak_with_progress(description, text, language, opts, |_| true)
+    }
+
+    /// [`speak`](Self::speak), telling `on_frame` how many frames (80 ms
+    /// each) are made so far, for a progress display; generation stops
+    /// early when it returns `false`.
+    pub fn speak_with_progress(
+        &self,
+        description: &str,
+        text: &str,
+        language: Language,
+        opts: &SpeakOptions,
+        on_frame: impl FnMut(usize) -> bool,
+    ) -> Result<Utterance, Error> {
         let req = talker::Request {
             text,
             language,
             conditioning: talker::Conditioning::Description(description),
             non_streaming: true,
         };
-        self.voice.render(&req, opts, &[])
+        self.voice.render_with(&req, opts, &[], on_frame)
+    }
+
+    /// The most frames [`speak`](Self::speak) makes for `text`, at the
+    /// options' length limit.
+    pub fn max_frames(&self, text: &str, opts: &SpeakOptions) -> usize {
+        opts.generate_options(&self.voice.talker, text).max_new_tokens
     }
 
     /// Designs a voice: speaks `sample_text` in the described voice and
@@ -442,7 +483,23 @@ impl VoiceDesigner {
         audio_file: &str,
         opts: &SpeakOptions,
     ) -> Result<(VoiceProfile, Utterance), Error> {
-        let utterance = self.speak(description, sample_text, language, opts)?;
+        self.design_with_progress(name, description, sample_text, language, audio_file, opts, |_| true)
+    }
+
+    /// [`design`](Self::design) with [`speak_with_progress`](Self::speak_with_progress)'s
+    /// frame callback.
+    #[allow(clippy::too_many_arguments, reason = "design's arguments and the callback")]
+    pub fn design_with_progress(
+        &self,
+        name: &str,
+        description: &str,
+        sample_text: &str,
+        language: Language,
+        audio_file: &str,
+        opts: &SpeakOptions,
+        on_frame: impl FnMut(usize) -> bool,
+    ) -> Result<(VoiceProfile, Utterance), Error> {
+        let utterance = self.speak_with_progress(description, sample_text, language, opts, on_frame)?;
         let mut profile = VoiceProfile::new(name);
         profile.description = description.into();
         profile.reference = Some(ReferenceClip {

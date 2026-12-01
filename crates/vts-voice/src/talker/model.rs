@@ -148,16 +148,34 @@ pub struct LoadOptions {
     /// Activations (and weights, unless they are kept compact); f32 by
     /// default.
     pub dtype: DType,
-    /// On the CPU in f32, keep the checkpoint's bf16 matrices in bf16 and
-    /// widen them inside each product (see [`super::linear`]): the same f32
-    /// arithmetic on the same values, in half the memory and about half the
-    /// time. `false` widens them once at load, as the reference does.
+    /// In f32, keep the checkpoint's bf16 matrices in bf16 and widen them
+    /// inside each product (see [`super::linear`]): the same f32 arithmetic
+    /// on the same values, in half the memory (on the CPU also about half
+    /// the time; on a GPU this is what fits the 1.7B models on an 8 GB
+    /// card). `false` widens them once at load, as the reference does.
     pub compact_weights: bool,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
         Self { device: Device::Cpu, dtype: DType::F32, compact_weights: true }
+    }
+}
+
+impl LoadOptions {
+    /// On `device`, in its default precision
+    /// ([`crate::device::default_dtype`]: f32 on the CPU, bf16 on a GPU).
+    pub fn on(device: Device) -> Self {
+        let dtype = crate::device::default_dtype(&device);
+        Self { device, dtype, compact_weights: true }
+    }
+
+    /// On the device `choice` picks ([`DeviceChoice::Auto`]: a GPU when
+    /// this build has one and the machine too, else the CPU).
+    ///
+    /// [`DeviceChoice::Auto`]: crate::DeviceChoice::Auto
+    pub fn choose(choice: crate::DeviceChoice) -> Result<Self, Error> {
+        Ok(Self::on(choice.device()?))
     }
 }
 
@@ -293,8 +311,14 @@ impl Talker {
         let m = t.pp("model");
         let text_shape = (tc.text_vocab_size, tc.text_hidden_size);
         let text_embedding = m.matrix("text_embedding.weight", text_shape)?;
+        // The speaker encoder runs once per reference clip and is small: it
+        // stays in f32 at any precision, so a voice's embedding is the same
+        // whatever the talker runs in.
         let speaker_encoder = match (&config.speaker_encoder_config, kind) {
-            (Some(cfg), ModelKind::Base) => Some(SpeakerEncoder::load(&root.pp("speaker_encoder"), cfg)?),
+            (Some(cfg), ModelKind::Base) => {
+                let f32_root = Weights::new(&file, DType::F32, &opts.device, false);
+                Some(SpeakerEncoder::load(&f32_root.pp("speaker_encoder"), cfg)?)
+            }
             _ => None,
         };
         Ok(Self {

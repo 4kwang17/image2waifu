@@ -7,13 +7,16 @@
 //! test prints why and passes when either is missing. Run with `--release`:
 //! a debug build is slow.
 //!
-//! The decoded WAVs are written next to the fixtures (`*_rs.wav`).
+//! The decoded WAVs are written next to the fixtures (`*_rs.wav`). The codec
+//! runs in f32 on the device `tests/common/mod.rs` picks (`VTS_TEST_DEVICE`).
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use candle_core::{Device, Tensor};
+use candle_core::Tensor;
 use vts_voice::codec::{CodecDecoder, CodecEncoder, Codes, DecodeOptions, SampleFormat, Wav, find_speech_tokenizer};
 
 fn fixtures() -> PathBuf {
@@ -28,7 +31,7 @@ fn decoder() -> Option<&'static CodecDecoder> {
                 eprintln!("skipped: no Qwen3-TTS 12 Hz speech tokenizer in the HF cache");
                 return None;
             };
-            Some(CodecDecoder::load(dir, &Device::Cpu).expect("load the decoder"))
+            Some(CodecDecoder::load(dir, &common::device()).expect("load the decoder"))
         })
         .as_ref()
 }
@@ -156,7 +159,7 @@ fn encoder() -> Option<&'static CodecEncoder> {
     ENCODER
         .get_or_init(|| {
             let dir = find_speech_tokenizer()?;
-            Some(CodecEncoder::load(dir, &Device::Cpu).expect("load the encoder"))
+            Some(CodecEncoder::load(dir, &common::device()).expect("load the encoder"))
         })
         .as_ref()
 }

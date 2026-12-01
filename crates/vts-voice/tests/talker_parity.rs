@@ -5,21 +5,26 @@
 //! (about 11 MB, not committed), written by the dump script described in
 //! `docs/design/voice.md` ("Parity") from Qwen3-TTS-12Hz-0.6B-Base. The tests
 //! are skipped when the fixture or the model is absent. They are heavy: run
-//! them with `cargo test --release -p vts-voice --test talker_parity`.
+//! them with `cargo test --release -p vts-voice --test talker_parity`; on a
+//! GPU with `--features cuda` and `VTS_TEST_DTYPE=bf16` for the reduced
+//! precision (see `tests/common/mod.rs`).
+
+mod common;
 
 use std::path::PathBuf;
+use std::sync::MutexGuard;
 
 use candle_core::{DType, Device, Tensor};
 use vts_voice::talker::mel::{MelConfig, log_mel};
 use vts_voice::talker::weights::SafeTensors;
-use vts_voice::talker::{Checkpoint, Conditioning, GenerateOptions, LoadOptions, Request, Talker};
+use vts_voice::talker::{Checkpoint, Conditioning, GenerateOptions, Request, Talker};
 use vts_voice::{Frame, Language};
 
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workspace/out/voice/fixtures/talker_0.6b.safetensors")
 }
 
-fn setup() -> Option<(SafeTensors, Talker)> {
+fn setup() -> Option<(SafeTensors, Talker, MutexGuard<'static, ()>)> {
     let path = fixture_path();
     if !path.is_file() {
         eprintln!("skipped: no fixture at {}", path.display());
@@ -30,8 +35,9 @@ fn setup() -> Option<(SafeTensors, Talker)> {
         return None;
     };
     let fixture = SafeTensors::open(&path).unwrap();
-    let talker = Talker::load(&dir, &LoadOptions::default()).unwrap();
-    Some((fixture, talker))
+    let turn = common::model_turn();
+    let talker = Talker::load(&dir, &common::load_options()).unwrap();
+    Some((fixture, talker, turn))
 }
 
 fn get(f: &SafeTensors, name: &str) -> Tensor {
@@ -40,8 +46,8 @@ fn get(f: &SafeTensors, name: &str) -> Tensor {
 
 /// `max |a - b| / max |b|`.
 fn rel_err(a: &Tensor, b: &Tensor) -> f32 {
-    let a = a.to_dtype(DType::F32).unwrap().flatten_all().unwrap();
-    let b = b.to_dtype(DType::F32).unwrap().flatten_all().unwrap();
+    let a = a.to_device(&Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().flatten_all().unwrap();
+    let b = b.to_device(&Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().flatten_all().unwrap();
     assert_eq!(a.dims(), b.dims(), "shapes differ");
     let diff = (a - &b).unwrap().abs().unwrap().max(0).unwrap().to_scalar::<f32>().unwrap();
     let scale = b.abs().unwrap().max(0).unwrap().to_scalar::<f32>().unwrap().max(1e-12);
@@ -95,7 +101,8 @@ fn check_case(f: &SafeTensors, talker: &Talker, case: &Case, conditioning: Condi
     let tr = rel_err(&prompt.trailing.squeeze(0).unwrap(), &get(f, &format!("{name}.trailing")));
     let pad = rel_err(&prompt.tts_pad.flatten_all().unwrap(), &get(f, &format!("{name}.tts_pad")));
     eprintln!("{name}: prompt {:?} rel err {e:.2e}, trailing {tr:.2e}, tts_pad {pad:.2e}", prompt.embeds.dims());
-    assert!(e < 1e-5 && tr < 1e-5 && pad < 1e-5, "{name}: prompt differs");
+    let tol = common::loose(1e-5);
+    assert!(e < tol && tr < tol && pad < tol, "{name}: prompt differs");
 
     let (states, logits) = talker.prefill_trace(&prompt).unwrap();
     let mut worst = 0f32;
@@ -108,8 +115,8 @@ fn check_case(f: &SafeTensors, talker: &Talker, case: &Case, conditioning: Condi
     }
     let l = rel_err(&logits, &get(f, &format!("{name}.logits0")));
     eprintln!("{name}: worst hidden rel err {worst:.2e}, logits rel err {l:.2e}");
-    assert!(worst < 1e-3, "{name}: hidden states differ ({worst:.2e})");
-    assert!(l < 1e-3, "{name}: logits differ ({l:.2e})");
+    assert!(worst < common::loose(1e-3), "{name}: hidden states differ ({worst:.2e})");
+    assert!(l < common::loose(1e-3), "{name}: logits differ ({l:.2e})");
 
     let expected = codes(f, &format!("{name}.codes"));
     let opts = GenerateOptions::greedy(talker.generation_config(), expected.len() + 1);
@@ -139,13 +146,23 @@ fn check_case(f: &SafeTensors, talker: &Talker, case: &Case, conditioning: Condi
             expected.get(same)
         );
     }
-    assert_eq!(frames.len(), expected.len(), "{name}: frame count");
-    assert!(same >= expected.len() / 2, "{name}: greedy codes diverge at frame {same}");
+    greedy_agrees(name, frames.len(), expected.len(), same);
+}
+
+/// Greedy codes: in f32 the same as the reference's for at least half the
+/// frames (then a near tie may go the other way), and as many. In reduced
+/// precision only reported.
+fn greedy_agrees(name: &str, frames: usize, expected: usize, same: usize) {
+    if common::reduced() {
+        return eprintln!("{name}: reduced precision: {same}/{expected} frames identical, {frames} made");
+    }
+    assert_eq!(frames, expected, "{name}: frame count");
+    assert!(same >= expected / 2, "{name}: greedy codes diverge at frame {same}");
 }
 
 #[test]
 fn talker_matches_the_reference() {
-    let Some((f, talker)) = setup() else { return };
+    let Some((f, talker, _turn)) = setup() else { return };
     let spk = get(&f, "speaker_embedding").to_vec1::<f32>().unwrap();
     check_case(
         &f,
@@ -169,7 +186,7 @@ fn talker_matches_the_reference() {
 
 #[test]
 fn code_predictor_heads_match_on_the_first_frame() {
-    let Some((f, talker)) = setup() else { return };
+    let Some((f, talker, _turn)) = setup() else { return };
     let spk = get(&f, "speaker_embedding").to_vec1::<f32>().unwrap();
     let req = Request {
         text: TEXT,
@@ -185,7 +202,7 @@ fn code_predictor_heads_match_on_the_first_frame() {
     for (i, (a, b)) in ours.iter().zip(&heads).enumerate() {
         let err = rel_err(a, b);
         worst = worst.max(err);
-        assert!(err < 1e-3, "head {i}: rel err {err:.2e}");
+        assert!(err < common::loose(1e-3), "head {i}: rel err {err:.2e}");
     }
     eprintln!("code predictor heads: worst rel err {worst:.2e}");
     assert_eq!(ours.len(), 15);
@@ -193,7 +210,7 @@ fn code_predictor_heads_match_on_the_first_frame() {
 
 #[test]
 fn speaker_encoder_matches_the_reference() {
-    let Some((f, talker)) = setup() else { return };
+    let Some((f, talker, _turn)) = setup() else { return };
     let audio = get(&f, "audio").to_vec1::<f32>().unwrap();
     let (mel, frames) = log_mel(&audio, &MelConfig::SPEAKER);
     let mel = Tensor::from_vec(mel, (frames, 128), &Device::Cpu).unwrap();
@@ -203,7 +220,7 @@ fn speaker_encoder_matches_the_reference() {
     let emb_err = rel_err(&emb, &get(&f, "speaker_embedding"));
     eprintln!("mel rel err {mel_err:.2e}, embedding rel err {emb_err:.2e}");
     assert!(mel_err < 1e-4, "mel differs ({mel_err:.2e})");
-    assert!(emb_err < 1e-3, "speaker embedding differs ({emb_err:.2e})");
+    assert!(emb_err < common::loose(1e-3), "speaker embedding differs ({emb_err:.2e})");
 }
 
 /// The 1.7B VoiceDesign model: the instruction prompt, the wider talker and
@@ -221,7 +238,8 @@ fn voice_design_1_7b_matches_the_reference() {
         return;
     };
     let f = SafeTensors::open(&path).unwrap();
-    let talker = Talker::load(&dir, &LoadOptions::default()).unwrap();
+    let _turn = common::model_turn();
+    let talker = Talker::load(&dir, &common::load_options()).unwrap();
     let name = "design_ko";
     let req = Request {
         text: TEXT,
@@ -234,7 +252,7 @@ fn voice_design_1_7b_matches_the_reference() {
     let prompt = talker.prompt(&req).unwrap();
     let e = rel_err(&prompt.embeds.squeeze(0).unwrap(), &get(&f, &format!("{name}.embeds")));
     eprintln!("1.7B: prompt {:?} rel err {e:.2e}", prompt.embeds.dims());
-    assert!(e < 1e-5, "prompt differs ({e:.2e})");
+    assert!(e < common::loose(1e-5), "prompt differs ({e:.2e})");
 
     let (states, logits) = talker.prefill_trace(&prompt).unwrap();
     let mut worst = 0f32;
@@ -247,7 +265,7 @@ fn voice_design_1_7b_matches_the_reference() {
         }
     }
     let l = rel_err(&logits, &get(&f, &format!("{name}.logits0")));
-    assert!(worst < 1e-3 && l < 1e-3, "hidden {worst:.2e}, logits {l:.2e}");
+    assert!(worst < common::loose(1e-3) && l < common::loose(1e-3), "hidden {worst:.2e}, logits {l:.2e}");
 
     let expected = codes(&f, &format!("{name}.codes"));
     let heads = talker.predictor_trace(&prompt, &expected[0]).unwrap();
@@ -255,7 +273,7 @@ fn voice_design_1_7b_matches_the_reference() {
     for (i, h) in heads.iter().enumerate() {
         let err = rel_err(h, &get(&f, &format!("{name}.head{i}")));
         worst_head = worst_head.max(err);
-        assert!(err < 1e-3, "head {i}: rel err {err:.2e}");
+        assert!(err < common::loose(1e-3), "head {i}: rel err {err:.2e}");
     }
     eprintln!("1.7B: logits rel err {l:.2e}, code predictor heads worst rel err {worst_head:.2e}");
 
@@ -270,8 +288,7 @@ fn voice_design_1_7b_matches_the_reference() {
         generation.predictor.as_secs_f64(),
         generation.real_time_factor()
     );
-    assert_eq!(generation.frames.len(), expected.len());
-    assert!(same >= expected.len() / 2, "greedy codes diverge at frame {same}");
+    greedy_agrees("1.7B", generation.frames.len(), expected.len(), same);
 }
 
 /// In-context cloning (the Base models' ICL prompt): the reference clip's
@@ -280,7 +297,7 @@ fn voice_design_1_7b_matches_the_reference() {
 /// (the codec encoder has its own parity test).
 #[test]
 fn in_context_prompt_matches_the_reference() {
-    let Some((f, talker)) = setup() else { return };
+    let Some((f, talker, _turn)) = setup() else { return };
     if !f.contains("icl.ref_codes") {
         eprintln!("skipped: the fixture has no in-context cases");
         return;
@@ -303,13 +320,12 @@ fn in_context_prompt_matches_the_reference() {
             prompt.embeds.dims(),
             prompt.trailing.dims()
         );
-        assert!(e < 1e-5 && tr < 1e-5, "{name}: prompt differs");
+        assert!(e < common::loose(1e-5) && tr < common::loose(1e-5), "{name}: prompt differs");
         let expected = codes(&f, &format!("{name}.codes"));
         let opts = GenerateOptions::greedy(talker.generation_config(), expected.len() + 1);
         let frames = talker.generate_from(&prompt, &opts, |_| true).unwrap().frames;
         let same = frames.iter().zip(&expected).take_while(|(a, b)| a == b).count();
         eprintln!("{name}: {} frames, first {same} identical", frames.len());
-        assert_eq!(frames.len(), expected.len(), "{name}: frame count");
-        assert!(same >= expected.len() / 2, "{name}: greedy codes diverge at frame {same}");
+        greedy_agrees(name, frames.len(), expected.len(), same);
     }
 }
