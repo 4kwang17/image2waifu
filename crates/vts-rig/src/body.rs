@@ -20,14 +20,22 @@ pub(crate) fn body_pivot(m: &Measure) -> [f32; 2] {
     [m.axis_x, m.height]
 }
 
-/// A `body_warp` control point's share of the upper body's motion: 1 at or
-/// above the shoulders, easing to 0 at the body's bottom.
+/// A point's share of the upper body's motion: 1 at or above the shoulders,
+/// easing to 0 at the body's bottom (`Measure` keeps the shoulders above
+/// it; were they not, the weight would still be 0 at and below the bottom).
 pub(crate) fn weight(m: &Measure, y: f32) -> f32 {
+    weight_to(m, y, m.body.map_or(m.height, |b| b.y1))
+}
+
+/// The weight easing to 0 at `end` instead.
+fn weight_to(m: &Measure, y: f32, end: f32) -> f32 {
+    if y >= end {
+        return 0.0;
+    }
     if y <= m.shoulder_y {
         return 1.0;
     }
-    let bottom = m.body.map_or(m.height, |b| b.y1);
-    1.0 - smoothstep(m.shoulder_y, bottom, y)
+    1.0 - smoothstep(m.shoulder_y, end, y)
 }
 
 /// The motions that exist for this layer set.
@@ -42,8 +50,14 @@ fn rigid(b: &BodyMotion, v: f32, hh: f32) -> Rigid {
 }
 
 /// The `body_warp` morphs over its control points.
+/// The weight reaches 0 at the lattice row at or above the body's bottom,
+/// not at the bottom itself: a vertex on a waist cut at the canvas edge lies
+/// in a cell between that row and the next, and blends both, so with a
+/// moving row above it the cut edge lifted (half a pixel on the sample).
 pub(crate) fn body_warp_morphs(m: &Measure, points: &[[f32; 2]]) -> Vec<Morph> {
     let pivot = body_pivot(m);
+    let bottom = m.body.map_or(m.height, |b| b.y1);
+    let end = points.iter().map(|p| p[1]).filter(|&y| y <= bottom + 1e-3).reduce(f32::max).unwrap_or(bottom);
     motions(true)
         .map(|b| Morph {
             axes: vec![axis(b.param, b.stops)],
@@ -58,7 +72,7 @@ pub(crate) fn body_warp_morphs(m: &Measure, points: &[[f32; 2]]) -> Vec<Morph> {
                     let offsets = points
                         .iter()
                         .map(|&p| {
-                            let w = weight(m, p[1]);
+                            let w = weight_to(m, p[1], end);
                             let turn = rotation_offset(p, pivot, r.angle * w);
                             [w * r.offset[0] + turn[0], w * r.offset[1] + turn[1]]
                         })

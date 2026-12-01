@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use vts_engine::{Puppet, Rig};
+use vts_engine::{Frame, ParamStore, Puppet, Rig};
 use vts_layers::LayerSet;
 use vts_model::{Model, param};
 use vts_rig::{Options, Rigged};
@@ -31,6 +31,119 @@ const CORNERS: [&str; 9] = [
     param::EYE_R_OPEN,
     param::MOUTH_OPEN,
 ];
+
+fn doubled_area(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+}
+
+/// The fold check's triangle test (rig.md 3.9) on any pose: a triangle whose
+/// signed area flips or falls below 10 % of rest, skipping the intended
+/// closures and slivers.
+struct Folds {
+    rest: Vec<Vec<f32>>,
+    found: Vec<String>,
+}
+
+impl Folds {
+    fn new(rig: &Rig) -> Self {
+        let frame = rig.evaluate(&rig.params());
+        Self { rest: (0..rig.part_count()).map(|i| areas(rig, &frame, i)).collect(), found: Vec::new() }
+    }
+
+    fn check(&mut self, rig: &Rig, params: &ParamStore, frame: &Frame, pose: &str) {
+        let shut = |id: &str| params.get_id(id).is_some_and(|v| v < 1.0);
+        for i in 0..rig.part_count() {
+            let closes = match rig.model().parts[i].id.as_str() {
+                "mouth_inner" => true,
+                "eye_L" | "lash_lower_L" => shut(param::EYE_L_OPEN),
+                "eye_R" | "lash_lower_R" => shut(param::EYE_R_OPEN),
+                _ => false,
+            };
+            if closes {
+                continue;
+            }
+            for (t, (area, rest)) in areas(rig, frame, i).into_iter().zip(&self.rest[i]).enumerate() {
+                let ratio = area / rest;
+                if rest.abs() >= 0.01 && (ratio.is_nan() || ratio < 0.1) && self.found.len() < 20 {
+                    self.found.push(format!(
+                        "{} triangle {t}: {:.2} of rest at {pose}",
+                        rig.model().parts[i].id,
+                        area / rest
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn areas(rig: &Rig, frame: &Frame, i: usize) -> Vec<f32> {
+    let p = frame.part(i).positions;
+    rig.mesh(i)
+        .indices
+        .chunks(3)
+        .map(|t| doubled_area(p[usize::from(t[0])], p[usize::from(t[1])], p[usize::from(t[2])]))
+        .collect()
+}
+
+/// A hair part's vertices on the frame: on the canvas bottom, and on a side
+/// (with that side's x).
+struct CutHair {
+    part: usize,
+    bottom: Vec<usize>,
+    sides: Vec<(usize, f32)>,
+}
+
+/// How far hair cut by the frame strays from it: its vertices on the canvas
+/// bottom rise above it, those on a side move in from it (worst of each,
+/// with the pose).
+struct Edges {
+    parts: Vec<CutHair>,
+    height: f32,
+    worst: (f32, f32, String, String),
+}
+
+impl Edges {
+    fn new(rig: &Rig) -> Self {
+        let (w, h) = (rig.model().canvas.width as f32, rig.model().canvas.height as f32);
+        let mut parts = Vec::new();
+        for (i, part) in rig.model().parts.iter().enumerate().filter(|(_, p)| p.id.starts_with("hair")) {
+            let rest = &part.mesh.positions;
+            let bottom = (0..rest.len()).filter(|&k| rest[k][1] >= h - 0.01).collect();
+            let sides = (0..rest.len())
+                .filter_map(|k| {
+                    if rest[k][0] <= 0.01 {
+                        Some((k, 0.0))
+                    } else if rest[k][0] >= w - 0.01 {
+                        Some((k, w))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            parts.push(CutHair { part: i, bottom, sides });
+        }
+        Self { parts, height: h, worst: (0.0, 0.0, String::new(), String::new()) }
+    }
+
+    fn check(&mut self, frame: &Frame, pose: &str) {
+        for CutHair { part, bottom, sides } in &self.parts {
+            let p = frame.part(*part).positions;
+            for &k in bottom {
+                if self.height - p[k][1] > self.worst.0 {
+                    self.worst.0 = self.height - p[k][1];
+                    self.worst.2 = pose.to_owned();
+                }
+            }
+            for &(k, x) in sides {
+                let inward = (p[k][0] - x) * if x == 0.0 { 1.0 } else { -1.0 };
+                if inward > self.worst.1 {
+                    self.worst.1 = inward;
+                    self.worst.3 = pose.to_owned();
+                }
+            }
+        }
+    }
+}
 
 /// Rigs the set and checks it; `expected` are the starts of the warnings it
 /// must give, and it may give no others.
@@ -64,6 +177,8 @@ fn check(name: &str, expected: &[&str]) {
     let others: Vec<usize> = (0..defaults.len()).filter(|i| !corner_ids.contains(i)).collect();
     let mut params = rig.params();
     let mut frame = rig.new_frame();
+    let mut folds = Folds::new(&rig);
+    let mut edges = Edges::new(&rig);
     let mut poses = 0;
     for bits in 0..1u32 << corner_ids.len() {
         for rest in 0..3 {
@@ -83,9 +198,55 @@ fn check(name: &str, expected: &[&str]) {
                 "non-finite position at corner {bits:b}, others {rest}"
             );
             assert!(frame.opacities().iter().all(|o| (0.0..=1.0).contains(o)));
+            folds.check(&rig, &params, &frame, &format!("corner {bits:b}, others {rest}"));
+            edges.check(&frame, &format!("corner {bits:b}, others {rest}"));
         }
     }
-    eprintln!("{name}: {poses} corner poses evaluated");
+    eprintln!("{name}: {poses} corner poses evaluated; frame-cut hair strays {:?}", edges.worst);
+    assert!(folds.found.is_empty(), "folds at the corner poses: {:#?}", folds.found);
+    // Every head and body angle at its extreme together, with the breath and
+    // the sways: the cut bottom stays on the frame; the side hold, which
+    // only acts inward and so does not add across motions, lets a cut side
+    // in by up to about 3 px there (rig.md 3.5).
+    assert!(edges.worst.0 < 1.0 && edges.worst.1 < 4.0, "frame-cut hair strays {:?}", edges.worst);
+
+    // Each pin parameter between its keys and every pair of them at their
+    // ends: within a pixel.
+    let pins = [
+        param::ANGLE_X,
+        param::ANGLE_Y,
+        param::ANGLE_Z,
+        param::BODY_ANGLE_X,
+        param::BODY_ANGLE_Y,
+        param::BODY_ANGLE_Z,
+        param::BREATH,
+        param::HAIR_BACK,
+        param::HAIR_FRONT,
+    ];
+    let ids: Vec<usize> = pins.iter().filter_map(|id| defaults.index(id)).collect();
+    let mut edges = Edges::new(&rig);
+    let z = defaults.index(param::ANGLE_Z).unwrap();
+    for v in [-26.25, -18.75, -11.25, -3.75, 3.75, 11.25, 18.75, 26.25] {
+        params.copy_from(&defaults);
+        params.set(z, v);
+        rig.evaluate_into(&params, &mut frame);
+        edges.check(&frame, &format!("AngleZ {v}"));
+    }
+    for (n, &a) in ids.iter().enumerate() {
+        for &b in &ids[n + 1..] {
+            for va in [defaults.info(a).min, defaults.info(a).max] {
+                for vb in [defaults.info(b).min, defaults.info(b).max] {
+                    params.copy_from(&defaults);
+                    params.set(a, va);
+                    params.set(b, vb);
+                    rig.evaluate_into(&params, &mut frame);
+                    edges.check(&frame, &format!("{}={va} {}={vb}", defaults.info(a).id, defaults.info(b).id));
+                }
+            }
+        }
+    }
+    eprintln!("{name}: off-key and paired poses: frame-cut hair strays {:?}", edges.worst);
+    assert!(edges.worst.0 < 0.5 && edges.worst.1 < 1.0, "frame-cut hair strays {:?}", edges.worst);
 
     // A puppet runs idle, expressions and lip-sync on it.
     let mut puppet = Puppet::new(model, 11).unwrap();

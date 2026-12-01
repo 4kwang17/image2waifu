@@ -11,7 +11,7 @@ use crate::geom::{Bounds, smoothstep};
 use crate::measure::{Layer, Layers, Measure, si};
 use crate::mesh::{self, GridMesh};
 use crate::motions;
-use crate::pin::Pin;
+use crate::pin::{Own, Pin};
 use crate::profile::{
     BODY_CELLS, BODY_WARP, BROW_TURN, CROP_ALPHA, Cells, EYE_TURN, FACE_CELLS, FACE_TURN, FEATURE_CELLS,
     FRAME_SIDE_BAND, HAIR_BACK_CELLS, HAIR_BACK_HANG, HAIR_BACK_TURN, HAIR_FRONT_CELLS, HAIR_FRONT_TURN,
@@ -211,16 +211,23 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
         if left >= right { -left } else { right }
     };
     let free = move |x: f32| 1.0 - side(x).abs();
-    let pin = |part: &mut PartBuild, pin_top: f32, hang: &dyn Fn(f32) -> f32| {
+    // The pin blends from the part's own hang and sway (`own`) to the body
+    // from `pin_top` down, reaching the body at the canvas bottom (a top past
+    // the bottom would turn the ramp over, so it stays above it).
+    let pin = |part: &mut PartBuild, pin_top: f32, own: Own<'_>| {
         let family = part.warp.family().expect("hair hangs from a head warp");
         let pin = Pin { m, turn: cx.turn, family, has_body: cx.has_body };
-        let share = |y: f32| if bottom_cut { smoothstep(pin_top, m.height, y) } else { 0.0 };
-        let roll = |y: f32| {
-            let g = hang(y);
-            g + (1.0 - g) * share(y)
-        };
-        let morphs = pin.morphs(&part.pos, share, roll, side);
+        let top = pin_top.min(m.height - 1.0);
+        let share = |y: f32| if bottom_cut { smoothstep(top, m.height, y) } else { 0.0 };
+        let morphs = pin.morphs(&part.pos, &own, share, side);
         part.morphs.extend(morphs);
+    };
+    // The sway morph and its offsets at +1, which the pin reads.
+    let sway = |part: &mut PartBuild, id: &'static str, top: f32| -> Vec<[f32; 2]> {
+        let morph = motions::sway(id, &part.pos, top, layer.crop.y1, hh, free);
+        let at_one = morph.keys[1].offsets.clone();
+        part.morphs.push(morph);
+        at_one
     };
     match role {
         Role::Eye(s) | Role::LashLower(s) => {
@@ -246,29 +253,37 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
         }
         Role::Blush(_) => part.morphs.push(motions::blush()),
         Role::HairFront => {
-            part.morphs.push(motions::sway(param::HAIR_FRONT, pos, layer.crop.y0, layer.crop.y1, hh, free));
+            let sway_at_one = sway(part, param::HAIR_FRONT, layer.crop.y0);
             if cut {
-                pin(part, m.chin_y, &|_| 0.0);
+                let own =
+                    Own { hang_pivot: [m.axis_x, m.chin_y], hang: &|_| 0.0, sway: param::HAIR_FRONT, sway_at_one };
+                pin(part, m.chin_y, own);
             }
         }
         Role::HairSide(s) => {
             let root = m.root_y[si(s)].unwrap_or(layer.crop.y0);
-            part.morphs.push(motions::sway(param::HAIR_SIDE, pos, root, layer.crop.y1, hh, free));
+            let sway_at_one = sway(part, param::HAIR_SIDE, root);
             let band = root + SIDE_HANG_BAND * hh;
             let hang = |y: f32| HAIR_SIDE_HANG * smoothstep(root, band, y);
+            let pivot = [layer.crop.cx(), root];
             if cut {
-                pin(part, band.max(m.chin_y), &hang);
-            } else if let Some(h) = motions::hang(pos, [layer.crop.cx(), root], ROLL_DEG, hang) {
+                pin(
+                    part,
+                    band.max(m.chin_y),
+                    Own { hang_pivot: pivot, hang: &hang, sway: param::HAIR_SIDE, sway_at_one },
+                );
+            } else if let Some(h) = motions::hang(&part.pos, pivot, ROLL_DEG, hang) {
                 part.morphs.push(h);
             }
         }
         Role::HairBack => {
-            part.morphs.push(motions::sway(param::HAIR_BACK, pos, layer.crop.y0, layer.crop.y1, hh, free));
+            let sway_at_one = sway(part, param::HAIR_BACK, layer.crop.y0);
             let bottom = layer.crop.y1;
             let hang = |y: f32| if bottom > m.chin_y { HAIR_BACK_HANG * smoothstep(m.chin_y, bottom, y) } else { 0.0 };
+            let pivot = [m.axis_x, m.chin_y];
             if cut {
-                pin(part, m.chin_y, &hang);
-            } else if let Some(h) = motions::hang(pos, [m.axis_x, m.chin_y], ROLL_DEG, hang) {
+                pin(part, m.chin_y, Own { hang_pivot: pivot, hang: &hang, sway: param::HAIR_BACK, sway_at_one });
+            } else if let Some(h) = motions::hang(&part.pos, pivot, ROLL_DEG, hang) {
                 part.morphs.push(h);
             }
         }

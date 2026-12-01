@@ -157,6 +157,16 @@ pub const SIDE_HANG_BAND: f32 = 0.2;
 /// Own: hair cut by the canvas's left or right edge stays on that edge,
 /// easing back to its own motion over this far in from it, hh.
 pub const FRAME_SIDE_BAND: f32 = 0.5;
+/// Own: the frame pin's `AngleZ` and `BodyAngleZ` morphs undo rotations,
+/// whose offsets are not linear in the angle, so they take finer stops: the
+/// cut edge then strays at most about 0.2 px between keys (with
+/// `[-30, 0, 30]` it rose 2.7 px at `AngleZ` ±15).
+pub const PIN_ROLL_STOPS: [f32; 9] = [-30.0, -22.5, -15.0, -7.5, 0.0, 7.5, 15.0, 22.5, 30.0];
+pub const PIN_BODY_ROLL_STOPS: [f32; 5] = [-10.0, -5.0, 0.0, 5.0, 10.0];
+/// Own: a pair of parameters gets a 2D pin morph when their combined pose
+/// needs at least this many pixels beyond the sum of their single keys
+/// somewhere on the part (a roll turns the offsets of the other motions).
+pub const PIN_PAIR_MIN: f32 = 0.05;
 
 // --- 3.6 per-role motions ---------------------------------------------------
 

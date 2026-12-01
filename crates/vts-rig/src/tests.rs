@@ -9,8 +9,8 @@ use vts_model::{Deformer, Model, Morph, param};
 use super::*;
 use crate::profile::{BODY_MOTIONS, BREATH_HEAD_SHARE};
 
-const W: u32 = 400;
-const H: u32 = 480;
+pub(crate) const W: u32 = 400;
+pub(crate) const H: u32 = 480;
 
 const SKIN: [u8; 4] = [250, 220, 200, 255];
 
@@ -18,7 +18,7 @@ fn blank() -> RgbaImage {
     RgbaImage::new(W, H)
 }
 
-fn rect(img: &mut RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]) {
+pub(crate) fn rect(img: &mut RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]) {
     for y in y0..y1.min(H) {
         for x in x0..x1.min(W) {
             img.put_pixel(x, y, Rgba(c));
@@ -26,7 +26,7 @@ fn rect(img: &mut RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]) {
     }
 }
 
-fn ellipse(img: &mut RgbaImage, cx: f32, cy: f32, rx: f32, ry: f32, c: [u8; 4]) {
+pub(crate) fn ellipse(img: &mut RgbaImage, cx: f32, cy: f32, rx: f32, ry: f32, c: [u8; 4]) {
     for y in 0..H {
         for x in 0..W {
             let (dx, dy) = ((x as f32 + 0.5 - cx) / rx, (y as f32 + 0.5 - cy) / ry);
@@ -37,7 +37,7 @@ fn ellipse(img: &mut RgbaImage, cx: f32, cy: f32, rx: f32, ry: f32, c: [u8; 4]) 
     }
 }
 
-fn layer(f: impl FnOnce(&mut RgbaImage)) -> RgbaImage {
+pub(crate) fn layer(f: impl FnOnce(&mut RgbaImage)) -> RgbaImage {
     let mut img = blank();
     f(&mut img);
     img
@@ -46,7 +46,7 @@ fn layer(f: impl FnOnce(&mut RgbaImage)) -> RgbaImage {
 /// A full set: face 200 px wide centred at x 200, eyes at y 180..200, a
 /// mouth at y 270..278, hair, side locks, blush and a body cut by the
 /// canvas bottom.
-fn full_set() -> LayerSet {
+pub(crate) fn full_set() -> LayerSet {
     let mut set = LayerSet::new(W, H);
     let mut put = |role: Role, img: RgbaImage| {
         set.insert(role, img).unwrap();
@@ -368,11 +368,20 @@ fn physics_drives_the_hair_from_the_head() {
     assert!(moved > 0.05, "the bangs swing when the head turns: {moved}");
 }
 
-/// Every key combination of a part's morphs.
-fn key_combinations(morphs: &[Morph]) -> Vec<Vec<usize>> {
-    morphs.iter().fold(vec![Vec::new()], |acc, m| {
-        acc.into_iter().flat_map(|c| (0..m.keys.len()).map(move |k| [c.clone(), vec![k]].concat())).collect()
-    })
+/// The extremes vertex `i` can reach through `morphs`: per axis, the sum of
+/// each morph's least and greatest key offset. Blended offsets are convex
+/// combinations of keys and morphs add, so no parameter combination goes
+/// past them, and some combination of keys reaches each.
+fn extremes(morphs: &[Morph], i: usize) -> ([f32; 2], [f32; 2]) {
+    let (mut lo, mut hi) = ([0.0f32; 2], [0.0f32; 2]);
+    for m in morphs {
+        for k in 0..2 {
+            let values = m.keys.iter().map(|key| key.offsets.get(i).map_or(0.0, |o| o[k]));
+            lo[k] += values.clone().fold(f32::INFINITY, f32::min);
+            hi[k] += values.fold(f32::NEG_INFINITY, f32::max);
+        }
+    }
+    (lo, hi)
 }
 
 #[test]
@@ -387,16 +396,11 @@ fn every_child_point_lies_inside_its_warp_at_every_key() {
                 continue;
             };
             let r = w.rect;
-            for combo in key_combinations(&part.morphs) {
-                for (i, p) in part.mesh.positions.iter().enumerate() {
-                    let mut q = *p;
-                    for (m, &k) in part.morphs.iter().zip(&combo) {
-                        if let Some(o) = m.keys[k].offsets.get(i) {
-                            q = [q[0] + o[0], q[1] + o[1]];
-                        }
-                    }
+            for (i, p) in part.mesh.positions.iter().enumerate() {
+                let (lo, hi) = extremes(&part.morphs, i);
+                for q in [[p[0] + lo[0], p[1] + lo[1]], [p[0] + hi[0], p[1] + hi[1]]] {
                     let inside = q[0] >= r.x && q[0] <= r.x + r.width && q[1] >= r.y && q[1] <= r.y + r.height;
-                    assert!(inside, "{} vertex {i} at {q:?} leaves {} {r:?} (keys {combo:?})", part.id, w.id);
+                    assert!(inside, "{} vertex {i} can reach {q:?}, outside {} {r:?}", part.id, w.id);
                 }
             }
         }
@@ -434,35 +438,121 @@ fn the_body_warp_top_rows_move_with_the_upper_body() {
     }
 }
 
+/// The head, body, breath and sway parameters a frame-cut part answers.
+const PIN_PARAMS: [&str; 9] = [
+    param::ANGLE_X,
+    param::ANGLE_Y,
+    param::ANGLE_Z,
+    param::BODY_ANGLE_X,
+    param::BODY_ANGLE_Y,
+    param::BODY_ANGLE_Z,
+    param::BREATH,
+    param::HAIR_BACK,
+    param::HAIR_SIDE,
+];
+
+/// Poses that stress a frame pin: every pin parameter alone at its ends, the
+/// rolls between their keys, and every pair of them at their ends.
+fn pin_poses(rig: &Rig) -> Vec<Vec<(&'static str, f32)>> {
+    let params = rig.params();
+    let ids: Vec<&'static str> = PIN_PARAMS.iter().copied().filter(|id| params.index(id).is_some()).collect();
+    let ends = |id: &str| {
+        let info = params.info(params.index(id).unwrap());
+        [info.min, info.max]
+    };
+    let mut out = Vec::new();
+    for &a in &ids {
+        out.extend(ends(a).map(|v| vec![(a, v)]));
+    }
+    for v in [-22.5, -15.0, -7.5, -3.0, 4.0, 11.25, 18.75, 26.25] {
+        out.push(vec![(param::ANGLE_Z, v)]);
+    }
+    if params.index(param::BODY_ANGLE_Z).is_some() {
+        out.extend([-7.5, -2.5, 2.5, 7.5].map(|v| vec![(param::BODY_ANGLE_Z, v)]));
+    }
+    for (n, &a) in ids.iter().enumerate() {
+        for &b in &ids[n + 1..] {
+            for va in ends(a) {
+                for vb in ends(b) {
+                    out.push(vec![(a, va), (b, vb)]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How far a part's edges stray from the frame at worst over some poses:
+/// how far its vertices on the canvas bottom rise above it (`rise`) and its
+/// vertices on the left or right edge move in from it (`inward`), each with
+/// the pose where it was worst, and how many such vertices there are.
+#[derive(Debug)]
+struct Drift {
+    rise: (f32, String),
+    inward: (f32, String),
+    bottom: usize,
+    sides: usize,
+}
+
+fn edge_drift(rig: &Rig, part: &str, poses: &[Vec<(&'static str, f32)>]) -> Drift {
+    let i = rig.part_index(part).unwrap();
+    let rest = rig.mesh(i).positions.clone();
+    let (w, h) = (rig.model().canvas.width as f32, rig.model().canvas.height as f32);
+    let bottom: Vec<usize> = (0..rest.len()).filter(|&k| rest[k][1] >= h - 0.01).collect();
+    let left: Vec<usize> = (0..rest.len()).filter(|&k| rest[k][0] <= 0.01).collect();
+    let right: Vec<usize> = (0..rest.len()).filter(|&k| rest[k][0] >= w - 0.01).collect();
+    let mut drift = Drift {
+        rise: (0.0, String::new()),
+        inward: (0.0, String::new()),
+        bottom: bottom.len(),
+        sides: left.len() + right.len(),
+    };
+    for values in poses {
+        let frame = pose(rig, values);
+        let p = frame.part(i).positions;
+        let rise = bottom.iter().map(|&k| h - p[k][1]).fold(0.0f32, f32::max);
+        let inward = left.iter().map(|&k| p[k][0]).chain(right.iter().map(|&k| w - p[k][0])).fold(0.0f32, f32::max);
+        if rise > drift.rise.0 {
+            drift.rise = (rise, format!("{values:?}"));
+        }
+        if inward > drift.inward.0 {
+            drift.inward = (inward, format!("{values:?}"));
+        }
+    }
+    drift
+}
+
 #[test]
 fn hair_cut_by_the_frame_stays_on_it() {
+    // Back hair, bangs and a side lock cut by the canvas bottom, with and
+    // without a body (without one the cut edge stays where it is drawn).
     let mut set = full_set();
     set.insert(Role::HairBack, layer(|i| rect(i, 80, 70, 320, H, [60, 40, 30, 255]))).unwrap();
-    let Rigged { model, report } = rigged(&set);
-    assert!(report.folds.is_empty(), "{:?}", report.folds);
-    let rig = Rig::new(model).unwrap();
-    let rest = pose(&rig, &[]);
-    let bottom: Vec<usize> = part_points(&rig, &rest, "hair_back")
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p[1] == H as f32)
-        .map(|(i, _)| i)
-        .collect();
-    assert!(!bottom.is_empty());
-    let poses: [&[(&str, f32)]; 7] = [
-        &[(param::ANGLE_Z, 30.0)],
-        &[(param::ANGLE_Z, -30.0)],
-        &[(param::ANGLE_Y, 30.0)],
-        &[(param::ANGLE_X, 30.0), (param::ANGLE_Y, -30.0)],
-        &[(param::BODY_ANGLE_Z, 10.0)],
-        &[(param::BODY_ANGLE_Y, 10.0)],
-        &[(param::BREATH, 1.0)],
-    ];
-    for values in poses {
-        let frame = pose(&rig, values);
-        for &i in &bottom {
-            let p = part_points(&rig, &frame, "hair_back")[i];
-            assert!((p[1] - H as f32).abs() < 1.0, "{values:?}: bottom vertex {i} at {p:?}");
+    set.insert(Role::HairSide(Side::Left), layer(|i| rect(i, 285, 110, 310, H, [60, 40, 30, 255]))).unwrap();
+    set.insert(
+        Role::HairFront,
+        layer(|i| {
+            rect(i, 90, 60, 310, 140, [70, 50, 40, 255]);
+            rect(i, 90, 140, 110, H, [70, 50, 40, 255]);
+        }),
+    )
+    .unwrap();
+    let mut bodiless = LayerSet::new(W, H);
+    for (role, img) in set.iter().filter(|(role, _)| *role != Role::Body) {
+        bodiless.insert(role, img.clone()).unwrap();
+    }
+    for set in [set, bodiless] {
+        let Rigged { model, report } = rigged(&set);
+        assert!(report.folds.is_empty(), "{:?}", report.folds);
+        let rig = Rig::new(model).unwrap();
+        let poses = pin_poses(&rig);
+        for part in ["hair_back", "hair_side_L", "hair_front"] {
+            let drift = edge_drift(&rig, part, &poses);
+            assert!(drift.bottom > 0, "{part} reaches the bottom");
+            // Within half a pixel at every key, between the rolls' keys and
+            // at every pair of motions (2.7 px between keys and 11 px for a
+            // roll with a sway before the pin had finer stops and pairs).
+            assert!(drift.rise.0 < 0.5, "{part}: {drift:?}");
         }
     }
 }
@@ -470,44 +560,107 @@ fn hair_cut_by_the_frame_stays_on_it() {
 #[test]
 fn hair_cut_by_a_side_of_the_frame_stays_on_it() {
     // Back hair running off the canvas's left edge and its bottom, as the
-    // silver set's does.
+    // silver set's does, and a side lock off the right edge only.
     let mut set = full_set();
     set.insert(Role::HairBack, layer(|i| rect(i, 0, 70, 320, H, [60, 40, 30, 255]))).unwrap();
+    set.insert(Role::HairSide(Side::Left), layer(|i| rect(i, 285, 110, W, 380, [60, 40, 30, 255]))).unwrap();
     let Rigged { model, report } = rigged(&set);
     assert!(report.folds.is_empty(), "{:?}", report.folds);
     let rig = Rig::new(model).unwrap();
-    let rest = pose(&rig, &[]);
-    let edge: Vec<usize> = part_points(&rig, &rest, "hair_back")
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p[0].abs() < 0.01)
-        .map(|(i, _)| i)
-        .collect();
-    assert!(edge.len() > 3);
-    let poses: [&[(&str, f32)]; 9] = [
-        &[(param::ANGLE_Z, 30.0)],
-        &[(param::ANGLE_Z, -30.0)],
-        &[(param::ANGLE_X, 30.0)],
-        &[(param::ANGLE_X, -30.0), (param::ANGLE_Y, 30.0)],
-        &[(param::BODY_ANGLE_X, 10.0)],
-        &[(param::BODY_ANGLE_Z, -10.0)],
-        &[(param::HAIR_BACK, 1.0)],
-        &[(param::HAIR_BACK, -1.0), (param::ANGLE_Z, 30.0)],
-        &[(param::BREATH, 1.0)],
-    ];
-    // The cut edge never moves in from the frame (moving out shows no gap).
-    for values in poses {
-        let frame = pose(&rig, values);
-        for &i in &edge {
-            let p = part_points(&rig, &frame, "hair_back")[i];
-            assert!(p[0] < 1.0, "{values:?}: edge vertex {i} at {p:?}");
-        }
-    }
+    let poses = pin_poses(&rig);
+    // The cut edge never moves in from the frame (moving out shows no gap),
+    // and the bottom stays on it.
+    let drift = edge_drift(&rig, "hair_back", &poses);
+    assert!(drift.sides > 3 && drift.rise.0 < 0.5 && drift.inward.0 < 1.0, "{drift:?}");
+    let drift = edge_drift(&rig, "hair_side_L", &poses);
+    assert!(drift.sides > 3 && drift.inward.0 < 1.0, "{drift:?}");
     // Away from the edge the hair still sways.
+    let rest = pose(&rig, &[]);
     let sway = pose(&rig, &[(param::HAIR_BACK, 1.0)]);
     let (r, s) = (part_points(&rig, &rest, "hair_back"), part_points(&rig, &sway, "hair_back"));
     let moved = r.iter().zip(s).filter(|(a, _)| a[0] > 200.0 && a[1] > 400.0).map(|(a, b)| b[0] - a[0]);
     assert!(moved.fold(0.0f32, f32::max) > 10.0);
+}
+
+#[test]
+fn a_side_lock_cut_by_the_frame_still_hangs_from_its_root() {
+    // A lock cut by the right edge only: away from the edge its roll is its
+    // own hang, a turn back by 0.45 of the roll about (its crop's centre,
+    // its root), not a turn about the chin (whose long lever squashed the
+    // lock under the bangs).
+    let mut set = full_set();
+    set.insert(Role::HairSide(Side::Left), layer(|i| rect(i, 285, 110, W, 380, [60, 40, 30, 255]))).unwrap();
+    let Rigged { model, report } = rigged(&set);
+    let root = report.measurements["root_y_L"];
+    let hh = report.measurements["hh"];
+    let lock = model.part("hair_side_L").unwrap();
+    let roll =
+        lock.morphs.iter().find(|m| m.axes.len() == 1 && m.axes[0].param == param::ANGLE_Z).expect("a roll morph");
+    let k = roll.axes[0].stops.iter().position(|&v| v == 30.0).unwrap();
+    let band = W as f32 - 0.5 * hh;
+    let mut checked = 0;
+    for (p, o) in lock.mesh.positions.iter().zip(&roll.keys[k].offsets) {
+        if p[0] > band {
+            continue;
+        }
+        let g = 0.45 * geom::smoothstep(root, root + 0.2 * hh, p[1]);
+        let want = geom::rotation_offset(*p, [(285.0 + W as f32) / 2.0, root], -14.0 * g);
+        assert!((o[0] - want[0]).abs() < 0.02 && (o[1] - want[1]).abs() < 0.02, "{p:?}: {o:?}, want {want:?}");
+        checked += 1;
+    }
+    assert!(checked > 10);
+}
+
+#[test]
+fn a_side_lock_rooted_near_the_bottom_still_follows_the_head_above() {
+    // The bangs cover the lock down to 10 px above the canvas bottom, so
+    // its hang band ends past the bottom: the pin's ramp must not turn over
+    // and pin the whole lock to the body.
+    let mut set = full_set();
+    set.insert(Role::HairSide(Side::Left), layer(|i| rect(i, 285, 110, 310, H, [60, 40, 30, 255]))).unwrap();
+    set.insert(Role::HairFront, layer(|i| rect(i, 90, 60, 312, H - 10, [70, 50, 40, 255]))).unwrap();
+    let Rigged { model, .. } = rigged(&set);
+    let rig = Rig::new(model).unwrap();
+    let (rest, rolled) = (pose(&rig, &[]), pose(&rig, &[(param::ANGLE_Z, 30.0)]));
+    let (r, s) = (part_points(&rig, &rest, "hair_side_L"), part_points(&rig, &rolled, "hair_side_L"));
+    let top = (0..r.len()).min_by(|&a, &b| r[a][1].total_cmp(&r[b][1])).unwrap();
+    // Above the chin a clockwise roll carries the lock's top to the right.
+    assert!(s[top][0] - r[top][0] > 10.0, "the top of the lock stayed: {:?} -> {:?}", r[top], s[top]);
+}
+
+#[test]
+fn a_short_body_keeps_its_cut_bottom_planted() {
+    // A tight crop: no body row is 1.5 face widths wide, and the fallback
+    // shoulder row (chin + 0.5 hh) lies below the canvas, so the weight
+    // must still fall to 0 at the body's cut bottom.
+    let (w, h) = (W, 360);
+    let full = full_set();
+    let mut set = LayerSet::new(w, h);
+    for (role, img) in full.iter() {
+        let img = if role == Role::Body {
+            layer(|i| rect(i, 175, 290, 225, h, SKIN))
+        } else {
+            image::imageops::crop_imm(img, 0, 0, w, h).to_image()
+        };
+        set.insert(role, image::imageops::crop_imm(&img, 0, 0, w, h).to_image()).unwrap();
+    }
+    let Rigged { model, report } = rigged(&set);
+    assert!(report.measurements["shoulder_y"] < h as f32, "{}", report.measurements["shoulder_y"]);
+    let rig = Rig::new(model).unwrap();
+    let body = rig.part_index("body").unwrap();
+    let bottom: Vec<usize> =
+        (0..rig.mesh(body).positions.len()).filter(|&k| rig.mesh(body).positions[k][1] == h as f32).collect();
+    assert!(!bottom.is_empty());
+    for values in [&[(param::BREATH, 1.0)][..], &[(param::BODY_ANGLE_Y, 10.0)], &[(param::BODY_ANGLE_X, -10.0)]] {
+        let frame = pose(&rig, values);
+        for &k in &bottom {
+            let p = frame.part(body).positions[k];
+            assert!((p[1] - h as f32).abs() < 0.01, "{values:?}: body bottom at {p:?}");
+        }
+    }
+    // The back hair, cut there too, stays on it.
+    let drift = edge_drift(&rig, "hair_back", &pin_poses(&rig));
+    assert!(drift.rise.0 < 0.5, "{drift:?}");
 }
 
 #[test]

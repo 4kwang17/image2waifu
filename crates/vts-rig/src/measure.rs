@@ -176,10 +176,15 @@ impl Measure {
         let chin_y = chin(face_layer.img, face, axis_x, CHIN_BAND * face_w).unwrap_or(face.y1);
         let hh = (chin_y - eye_y).max(1.0);
         let body = layers.get(Role::Body).map(|l| l.crop);
-        let shoulder_y = layers
-            .get(Role::Body)
-            .and_then(|l| shoulder(l.img, l.crop, SHOULDER_SPAN * face_w))
-            .unwrap_or(chin_y + SHOULDER_FALLBACK * hh);
+        // Without a row that wide (a close-up, a narrow torso) the shoulders
+        // sit a little below the chin, but above the body's bottom, so its
+        // weight still falls to 0 there and a cut bottom stays put (3.7).
+        let fallback = match body {
+            Some(b) if chin_y + SHOULDER_FALLBACK * hh >= b.y1 => b.cy(),
+            _ => chin_y + SHOULDER_FALLBACK * hh,
+        };
+        let shoulder_y =
+            layers.get(Role::Body).and_then(|l| shoulder(l.img, l.crop, SHOULDER_SPAN * face_w)).unwrap_or(fallback);
         let hair_front = layers.get(Role::HairFront);
         let root_y = Side::BOTH.map(|s| {
             layers.get(Role::HairSide(s)).map(|lock| {

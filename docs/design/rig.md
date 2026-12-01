@@ -564,7 +564,7 @@ box below (`lash.y1`, `lash_w`, the brow's centre, ...) is an `lbox`.
 | `nose_at`, `nose_top` | centre and top of `lbox(nose)` |
 | `face_top` | top of `box(face, 128)` |
 | `hair_*_box` | crop boxes of the hair layers |
-| `shoulder_y` | first body row, from the top, whose span from leftmost to rightmost pixel with alpha ≥ 128 exceeds `1.5 · face_w`; else `chin_y + 0.5 · hh` |
+| `shoulder_y` | first body row, from the top, whose span from leftmost to rightmost pixel with alpha ≥ 128 exceeds `1.5 · face_w`; else `chin_y + 0.5 · hh`, or the body crop's middle row when that lies at or below the body's bottom (a close-up), so the body's weight still falls to 0 there (3.7) |
 | `root_y[s]` | for `hair_side_s`: first row with an opaque pixel not covered by opaque `hair_front`, else top + ¼ of its box |
 
 Reject (with `RigError`) a required layer with no pixel of alpha ≥ 8, a face
@@ -706,37 +706,69 @@ part morphs on `AngleZ` (stops `[-30, 0, 30]`) rotate each vertex by
   `g = 0.45·smoothstep(root_y, root_y + 0.2·hh, y)`.
 - Bangs do not hang.
 
+The hang keys sit at `[-30, 0, 30]`; between them a rotation's offsets
+drift off the arc by a pixel or two, which on hanging hair does not show (on
+hair cut by the frame it does, below).
+
 **Hair cut by the frame** (this design's own, after the first visual check).
 A bust crop often cuts long hair at the canvas bottom; hung from the head,
 that cut edge swung up on a roll and opened a gap in the picture (silver's
 back hair at `AngleZ ±30`). A hair layer whose crop reaches the canvas
 bottom (`y1 ≥ H − 1`) therefore gets, instead of its hang morph, pin morphs
-that blend it from the head's motion to the body's: one 2D morph on
-`AngleX × AngleY` (the turn warps' stops) and 1D morphs on `AngleZ` and,
-where they exist, `BodyAngleX/Y/Z` and `Breath`. Each key's offset is
-`share(y) · (C⁻¹(B(p)) − p)`, where `C` is the part's head chain at that key
-(its turn warp's field, the head roll, `upper_body`), inverted exactly for
-the rotations and by fixed-point iteration for the warp, and `B` is where
-`body_warp` takes `p` (its row weight `w(y)`; without a body, nowhere).
-`share = smoothstep(pin_top, H, y)` with `pin_top = chin_y` (locks: the end of
-their hang band, at least `chin_y`); on the roll the share is
-`g + (1 − g)·share` with `g` the layer's own hang above, so the cut edge stays
-on the frame (within a pixel) at every head and body key, and the hair above
-it still hangs. Bangs reaching the bottom get the same pin from the chin
-down.
+that blend it from its own motion to the body's. At a pose, the part alone
+would take a vertex at `p` to `f = p + h + d`, `h` its hang above (about its
+own pivot: a lock still turns about its root) and `d` its sway (3.6). The
+pin takes it to `f + share(y)·(C⁻¹(B(p) + d) − f)`, where `C` is the part's
+head chain at that pose (its turn warp's field, the head roll,
+`upper_body`), inverted exactly for the rotations and by fixed-point
+iteration for the warp (until a step moves under 0.001 px; four fixed steps
+left 1.4 px on the bangs' steepest field), and `B` is where `body_warp`
+takes `p` (its row weight `w(y)` to the crop's bottom; without a body,
+nowhere). The sway is added in the world, so a swaying cut edge slides along
+the frame instead of tipping up with the roll. `share =
+smoothstep(pin_top, H, y)` with `pin_top = chin_y` (locks: the end of their
+hang band, at least `chin_y`; kept above `H − 1`, so a lock rooted near the
+bottom does not turn the ramp over and pin itself whole). A key stores that
+position less `p + d` (the sway has its own morph).
+
+The pin has one 2D morph on `AngleX × AngleY` (the turn warps' stops) and 1D
+morphs on `AngleZ` every 7.5 (`[-30, -22.5, …, 30]`), on `BodyAngleZ` every
+5 and, where they exist, on `BodyAngleX/Y` and `Breath`: a rotation's
+offsets are not linear in its angle, and with stops `[-30, 0, 30]` the cut
+edge rose 2.7 px at `AngleZ ±15`. Morph offsets add but the chain does not
+(a roll turns every offset that runs before it: `AngleZ 30` with
+`BodyAngleX 10` lifted the edge 4.7 px, with the sway 11 px), so every pair
+of these parameters and the part's sway whose combined pose needs at least
+0.05 px more than the sum of its two single keys somewhere gets a 2D morph
+on stops `[min, 0, max]` holding that difference at its corners (the
+products are close to bilinear, so its corners carry it). Measured on both
+real sets, the cut bottom then stays within 0.4 px of the frame at every
+key, between keys and at any combination, every head and body angle, the
+breath and the sways at their extremes together included (24 px before).
+Bangs reaching the bottom get the same pin from the chin down. The pin adds
+about 6 % to a model.
 
 A hair layer whose crop reaches the canvas's left or right edge (`x0 ≤ 0`,
 `x1 ≥ W − 1`; silver's back hair runs off the left edge, whose straight cut
 swung into view on a roll and on every idle sway) is held on that side too,
 by `side(x) = smoothstep(0.5·hh, 0, x)` (mirrored for the right edge). Its
 sway (3.6) is scaled by `1 − side(x)`, and it gets the pin morphs above even
-when not cut at the bottom (bottom share 0, the roll share its own hang),
+when not cut at the bottom (bottom share 0, so only its own hang and sway),
 each key then corrected so that where the key's motion would carry a point
 in from the edge, its world `x` moves back toward its rest `x` by
-`side(x)`: `C⁻¹((Pₓ + side·(pₓ − Pₓ), P_y)) − p`, `P = C(p + o)` the point
-with the bottom pin's offset `o`. Moving out past the edge shows no gap and
-is left free: held both ways, a roll's large motion near the edge folded
-the band where the hold eases off.
+`side(x)`: `C⁻¹((Pₓ + side·(pₓ − Pₓ), P_y)) − p`, `P = C(q)` the point
+after the bottom pin. Moving out past the edge shows no gap and is left
+free: held both ways, a roll's large motion near the edge folded the band
+where the hold eases off. Acting only inward, the hold does not add across
+keys, so the pair morphs keep it only among the nod and the two rolls
+(`AngleY`, `AngleZ`, `BodyAngleZ`) and leave it out elsewhere, as measured:
+kept in every pair, random full-range poses brought silver's left edge
+26 px in; left out of every pair, the two rolls together brought it 10 px
+in, and kept for the turn too, full-range poses went wrong again (the turn
+alone carries the edge straight in or out). A cut side then stays within
+0.6 px at every key, between keys and at every pair, within 1.4 px at
+random full-range poses, and within 3 px with every head and body angle at
+its extreme together (silver; 13.6 px before).
 
 ### 3.6 Per-role motions (part morphs, before the turn)
 
@@ -824,8 +856,12 @@ hair's turn as per-vertex morphs; switch to that if it shows.
 
 `body_warp` follows 3.4 (its members have no morphs, so its rect is their
 crops plus `0.05·hh`); cells `hh/4` (2..8). Control-point weight `w(y) = 1` at or above `shoulder_y`, else
-`1 − smoothstep(shoulder_y, body_bottom, y)` (`body_bottom` its crop's bottom,
-so a waist cut at the canvas edge stays put). Morphs, key at `v`:
+`1 − smoothstep(shoulder_y, body_bottom, y)`, 0 from `body_bottom` down, so a
+waist cut at the canvas edge stays put. `body_bottom` is the last lattice row
+at or above the crop's bottom, not the bottom itself: a vertex on the cut
+lies in the cell below that row and blends it, so a moving row there lifted
+the cut half a pixel. (The frame pin's `B` eases to the crop's bottom; both
+are 0 on the cut.) Morphs, key at `v`:
 
 | parameter, stops | `body_warp` control point `p` | `upper_body` key |
 |---|---|---|
@@ -916,16 +952,23 @@ left empty is dropped. `L/R` means both sides.
 - Tests: synthetic layer sets (rectangles, as in `vts-layers`'s See-through
   tests) for each rule above (the white collapses at `EyeOpen 0`; the nose
   moves more than the plate at `AngleX 30`; physics outputs exist; every child
-  point lies inside its warp at every key; frame-cut hair stays on the frame,
-  and hair cut by a side never moves in from it; a curved mouth parts along
+  point lies inside its warp at every key; frame-cut back hair, bangs and
+  locks stay on the frame, with and without a body, between keys and at
+  every pair of motions, hair cut by a side never moves in from it, a cut
+  lock still hangs from its root, and a short body keeps its cut bottom
+  planted; a curved mouth parts along
   its line, its corners stay shut and the interior's edges lie on the lips;
   a planted fold is found); the real sets when present (`sample-layers`,
   `silver-layers`): rig them, validate, evaluate every corner of the head,
   body, eye and mouth parameters crossed with every other parameter at its
-  min, default and max (1536 poses), assert finite output, no folds and
-  exactly the expected warnings (none for the sample, the nose box for
-  silver, from layer sets the current mapper made), and run a puppet through
-  every expression with lip-sync.
+  min, default and max (1536 poses), assert finite output, no folds at any
+  of those poses (the fold check's triangle test, not just its own poses),
+  hair cut by the frame within 1 px of the bottom and 4 px of a side there,
+  and within 0.5 px of the bottom and 1 px of a side between the rolls'
+  keys and at every pair of pin parameters at their ends; exactly the
+  expected warnings (none for the sample, the nose box for silver, from
+  layer sets the current mapper made); and run a puppet through every
+  expression with lip-sync.
 - `crates/vts-rig/examples/rig_dir.rs` rigs a layer directory like
   `vts rig` without the CLI; `examples/sheet.rs` tiles renders into a contact
   sheet for eyeballing.
@@ -1185,3 +1228,11 @@ Keyframed motions (nod, shake, wave), occlusion parts, draw-order keyforms,
 per-part tint and blend modes, multi-segment pendulum physics, arm roles and
 poses (with rigid-frame rotations under warps, 2.4), `mouth_open` / lip-set
 roles, eyewear, vowel mouth shapes, a binary container format.
+
+Frame cuts beyond hair (3.5): a side hold for a body and arms cut by a side
+of the frame (silver's body moves in from its right edge by about 20 px at
+`BodyAngleX ±10` and 49 px with every angle at its extreme), and a hold for
+parts cut by the canvas top (tall hair, an ahoge or a hat; looking down
+moves the plate 0.18 hh). The pin inverts the turn warps' analytic fields,
+not the bilinear lattices the engine evaluates (exact on the back hair's
+constant field; about 0.6 px on bangs cut by the bottom).
