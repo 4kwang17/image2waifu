@@ -1188,6 +1188,52 @@ fn a_short_body_keeps_its_cut_bottom_planted() {
 }
 
 #[test]
+fn a_face_much_wider_than_tall_nods_without_folding() {
+    // Regression: the head's depth followed its width alone, so on a face
+    // 300 px wide and 90 px tall the surface's slope down the face reached
+    // 3.4 and a nod folded the face and the bangs (and the frame pin's
+    // inversion, which needs the field's gradient under 1, would not
+    // converge).
+    let mut set = LayerSet::new(W, H);
+    set.insert(Role::Face, layer(|i| ellipse(i, 200.0, 200.0, 150.0, 45.0, SKIN))).unwrap();
+    for (side, x0) in [(Side::Left, 225), (Side::Right, 135)] {
+        set.insert(Role::Eye(side), layer(|i| rect(i, x0, 185, x0 + 40, 200, [255, 255, 255, 255]))).unwrap();
+    }
+    set.insert(Role::Mouth, layer(|i| rect(i, 190, 225, 210, 230, [150, 50, 60, 255]))).unwrap();
+    set.insert(Role::HairFront, layer(|i| rect(i, 70, 150, 330, 185, [70, 50, 40, 255]))).unwrap();
+    let Rigged { report, .. } = rigged(&set);
+    assert!(report.folds.is_empty(), "{:?}", report.folds);
+    let (depth, ry) = (report.measurements["head_depth"], report.measurements["head_ry"]);
+    assert!(depth <= 1.2 * ry + 1e-3, "depth {depth}, half-height {ry}");
+}
+
+#[test]
+fn a_forehead_showing_a_sliver_keeps_the_head_its_width() {
+    // Regression: the head's width is the face's widest row above the ears;
+    // a face layer left unpainted under the bangs, its forehead a 20 px
+    // sliver there, shrank the head (and its turn) to that sliver.
+    let mut set = full_set();
+    set.insert(
+        Role::Face,
+        layer(|i| {
+            ellipse(i, 200.0, 200.0, 100.0, 120.0, SKIN);
+            for y in 0..175 {
+                for x in 0..W {
+                    if !(190..210).contains(&x) {
+                        i.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+                    }
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let Rigged { report, .. } = rigged(&set);
+    let (half, face_w) = (report.measurements["head_half_w"], report.measurements["face_w"]);
+    assert!(half >= 0.25 * face_w, "half-width {half} of a {face_w} px face");
+    assert!(report.folds.is_empty(), "{:?}", report.folds);
+}
+
+#[test]
 fn missing_and_empty_optional_layers_are_dropped_with_a_reason() {
     let mut set = minimal_set();
     set.insert(Role::Nose, blank()).unwrap();
@@ -1228,6 +1274,11 @@ fn rejects_layers_it_cannot_rig() {
     let mut narrow = minimal_set();
     narrow.insert(Role::Face, layer(|i| rect(i, 190, 100, 210, 300, SKIN))).unwrap();
     assert!(matches!(rig(&narrow, &Options::default()), Err(RigError::FaceTooNarrow { .. })));
+
+    // A face too short (Iki's check too): its ellipsoid would have no height.
+    let mut short = minimal_set();
+    short.insert(Role::Face, layer(|i| rect(i, 100, 185, 300, 205, SKIN))).unwrap();
+    assert!(matches!(rig(&short, &Options::default()), Err(RigError::FaceTooShort { .. })));
 
     let full = full_set();
     let mut swapped = minimal_set();

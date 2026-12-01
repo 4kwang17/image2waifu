@@ -646,7 +646,8 @@ box below (`lash.y1`, `lash_w`, the brow's centre, ...) is an `lbox`.
 Reject (with `RigError`) a canvas side outside `1..=16384` (the format's
 limit, checked before any work; it used to surface as an invalid model
 after all of it), a required layer with no pixel of alpha ≥ 8, a face
-narrower than 24 px, `eye_L` not to the right of `eye_R` (the character's
+narrower or shorter than 24 px (Iki's check; the height was added after
+review), `eye_L` not to the right of `eye_R` (the character's
 left eye is on the viewer's right), or a mouth above the eyes. An optional
 layer with no pixel of alpha ≥ 8 is treated as absent, and so are arms
 without a body (they have nothing to ride); the report says why.
@@ -766,11 +767,18 @@ offset (`turn.rs`).
 **The head.** `half_w` is half the face's widest opaque row (leftmost to
 rightmost pixel of alpha ≥ 128) from its top down to `0.25·hh` above the
 eye row, where ears usually start (silver 184 px, the sample 182.5; without
-such rows `0.4·face_w`). The ellipse is centred at `axis_x` midway between
-the face's top and the chin, with semi-axes `R_x = 1.1·half_w` and
-`R_y = 1.15·(chin_y − face_top)/2` (span at least `hh`), so the face's own
-edges sit inside its rim, where the surface still has depth; its depth at
-the centre is `R_z = 0.8·half_w`. For a point `p`, `(u, v)` are its offsets
+such rows `0.4·face_w`), and at least `0.25·face_w` *(revised after
+review: a face layer left unpainted under the bangs, its forehead a sliver
+there, shrank the head and its turn to that sliver)*. The ellipse is
+centred at `axis_x` midway between the face's top and the chin, with
+semi-axes `R_x = 1.1·half_w` and `R_y = 1.15·(chin_y − face_top)/2` (span
+at least `hh`), so the face's own edges sit inside its rim, where the
+surface still has depth; its depth at the centre is
+`R_z = min(0.8·half_w, 1.2·R_y)`: the surface's slope down the face, up to
+1.6 `R_z/R_y` (1.15 times that on the bangs' shell), then stays under 2.2,
+so a nod keeps every cell at 0.4 of its height and the frame pin's
+inversion converges *(revised after review: on a face three times wider
+than tall a nod folded the face and the bangs)*. For a point `p`, `(u, v)` are its offsets
 from the centre over the semi-axes and `r = √(u² + v²)`.
 
 **The surface.** `z(p) = R_z·g(r)`, `g` a sphere `√(1 − r²)` out to
@@ -791,7 +799,7 @@ shoulders do not shrink toward the head).
 | `eye_*_turn` | the surface `+ 0.03` |
 | `brow_*_turn` | `+ 0.06` (the brow ridge) |
 | `mouth_turn` | `+ 0.05` |
-| `nose_turn` | `+ 0.08` at the top of the nose box, rising (smoothstep) to `+ 0.25` at its bottom: the tip leads the bridge |
+| `nose_turn` | `+ 0.08` at the top of the nose box, rising (smoothstep) to `+ 0.25` at its bottom: the tip leads the bridge; the rise spans at least `0.15·R_z` up from the bottom, so a small nose (a dot, a dash) moves as its tip *(revised after review: across a 4 px dash the whole rise fell in one lattice cell, which a turn sheared and a nod squeezed flat, and on a head wider than 1.7 hh flipped)* |
 | `hair_front_turn` | `1.15·z(p)`: over the forehead the bangs ride in front of it and lead it; beside the cheeks, where the surface has turned away, a lock moves as the cheek's edge does *(revised: on a 10 % larger ellipse the locks led the cheeks' edges and slid over the near cheek)* |
 | `hair_back_turn` | every point moves as the point `0.15·R_z` behind the centre does: the other way from the face, the same everywhere |
 
@@ -1301,7 +1309,12 @@ sides.
   own two links and the bangs' sway leaves it, that a strand beside a short
   lock keeps a tenth of its area with the lock and the bangs swinging
   against each other, and that the fold check finds a fold only such
-  opposite sways make.
+  opposite sways make; that a face three times wider than tall nods
+  without folding, a forehead showing only a sliver keeps the head a
+  quarter of the face's width, and a 4 px nose on a wide head keeps every
+  cell at 0.4 of its area at every key; that a smiling eye's arched lash
+  closes on the arch and meets the white through a smiling blink, and the
+  lower lash lifts with the white.
 - `crates/vts-rig/examples/rig_dir.rs` rigs a layer directory like
   `vts rig` without the CLI; `examples/sheet.rs` tiles renders into a contact
   sheet for eyeballing. For the "check motion" step, `vts render` also takes

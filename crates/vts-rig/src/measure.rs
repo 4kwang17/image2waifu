@@ -13,8 +13,8 @@ use vts_layers::{LayerSet, Role, Side};
 use crate::RigError;
 use crate::geom::Bounds;
 use crate::profile::{
-    CHIN_BAND, CROP_ALPHA, HEAD_DEPTH, HEAD_EAR_CLEAR, HEAD_HEIGHT, HEAD_WIDTH, IRIS_FALLBACK, MIN_FACE_PX,
-    OPAQUE_ALPHA, SHOULDER_FALLBACK, SHOULDER_SPAN, SIDE_ROOT_FALLBACK,
+    CHIN_BAND, CROP_ALPHA, HEAD_DEPTH, HEAD_DEPTH_MAX, HEAD_EAR_CLEAR, HEAD_HEIGHT, HEAD_MIN_WIDTH, HEAD_WIDTH,
+    IRIS_FALLBACK, MIN_FACE_PX, OPAQUE_ALPHA, SHOULDER_FALLBACK, SHOULDER_SPAN, SIDE_ROOT_FALLBACK,
 };
 use crate::raster::{alpha_box, luma};
 
@@ -172,6 +172,9 @@ impl Measure {
         if face_w < MIN_FACE_PX {
             return Err(RigError::FaceTooNarrow { width: face_w, min: MIN_FACE_PX });
         }
+        if face.h() < MIN_FACE_PX {
+            return Err(RigError::FaceTooShort { height: face.h(), min: MIN_FACE_PX });
+        }
         let eye = [layers.required(Role::Eye(Side::Left)).lbox, layers.required(Role::Eye(Side::Right)).lbox];
         if eye[0].cx() <= eye[1].cx() {
             return Err(RigError::EyesSwapped { left_x: eye[0].cx(), right_x: eye[1].cx() });
@@ -205,16 +208,18 @@ impl Measure {
             .and_then(|l| widest_row(l.img, l.crop, shoulder_y, shoulder_y + 1.0))
             .map_or(face_w / 2.0, |w| w / 2.0);
         // The head: the face's widest row above the ears (a face too short
-        // for that band falls back to most of its box), centred between its
-        // top and the chin.
+        // for that band falls back to most of its box; a forehead showing
+        // only a sliver, as on a face layer not painted under the bangs, to
+        // at least half of it), centred between its top and the chin. Its
+        // depth is at most `HEAD_DEPTH_MAX` of its half-height, so a face
+        // much wider than tall does not fold on a nod.
         let band_bottom = eye_y - HEAD_EAR_CLEAR * hh;
-        let head_half_w = widest_row(face_layer.img, face, face.y0, band_bottom).unwrap_or(0.8 * face_w) / 2.0;
+        let widest = widest_row(face_layer.img, face, face.y0, band_bottom).unwrap_or(0.8 * face_w);
+        let head_half_w = widest.max(HEAD_MIN_WIDTH * face_w) / 2.0;
         let span = (chin_y - face.y0).max(hh);
-        let head = Head {
-            c: [axis_x, chin_y - span / 2.0],
-            r: [HEAD_WIDTH * head_half_w, HEAD_HEIGHT * span / 2.0],
-            depth: HEAD_DEPTH * head_half_w,
-        };
+        let r = [HEAD_WIDTH * head_half_w, HEAD_HEIGHT * span / 2.0];
+        let head =
+            Head { c: [axis_x, chin_y - span / 2.0], r, depth: (HEAD_DEPTH * head_half_w).min(HEAD_DEPTH_MAX * r[1]) };
         let hair_front = layers.get(Role::HairFront);
         let root_y = Side::BOTH.map(|s| {
             layers.get(Role::HairSide(s)).map(|lock| {

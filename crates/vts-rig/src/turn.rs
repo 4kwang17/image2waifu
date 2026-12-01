@@ -32,7 +32,7 @@ use crate::motions::axis;
 use crate::profile::{
     BROW_GRID, BROW_LIFT, EYE_GRID, EYE_LIFT, FACE_GRID, HAIR_BACK_DEPTH, HAIR_BACK_GRID, HAIR_FRONT_GRID, HAIR_SHELL,
     HEAD_STOPS, MAX_HEAD_CELLS, MOUTH_GRID, MOUTH_LIFT, NOD_PITCH_DEG, NOSE_GRID, NOSE_LIFT_TIP, NOSE_LIFT_TOP,
-    SURFACE_EDGE, SURFACE_SPHERE, TURN_YAW_DEG,
+    NOSE_RAMP, SURFACE_EDGE, SURFACE_SPHERE, TURN_YAW_DEG,
 };
 
 /// Which surface a turn warp's points lie on.
@@ -151,9 +151,15 @@ impl Turn {
             Family::Eye(_) => EYE_LIFT,
             Family::Brow(_) => BROW_LIFT,
             Family::Mouth => MOUTH_LIFT,
+            // Rising over the nose's box, or at least `NOSE_RAMP` of the
+            // head's depth up from its tip: across a small nose (a dot, a
+            // dash) the whole rise fell within one lattice cell, which a turn
+            // sheared and a nod squeezed flat (it flipped on a head wider than
+            // 1.7 hh); the mark now moves as the tip does.
             Family::Nose => match self.nose_rows {
                 Some([top, tip]) => {
-                    NOSE_LIFT_TOP + (NOSE_LIFT_TIP - NOSE_LIFT_TOP) * smoothstep(top, tip.max(top + 1.0), p[1])
+                    let from = top.min(tip - (NOSE_RAMP * self.head.depth).max(1.0));
+                    NOSE_LIFT_TOP + (NOSE_LIFT_TIP - NOSE_LIFT_TOP) * smoothstep(from, tip, p[1])
                 }
                 None => NOSE_LIFT_TOP,
             },
@@ -290,6 +296,35 @@ mod tests {
             assert!((last - g) / step < 1.62, "slope {} at {r}", (last - g) / step);
             last = g;
             r += step;
+        }
+    }
+
+    #[test]
+    fn a_small_nose_moves_as_its_tip_without_folding() {
+        // Regression: the nose's lift rose from its top to its tip however
+        // short the nose, so a 4 px dash on a head wider than 1.7 hh had the
+        // whole rise in one lattice cell: a nod flipped it. The rise now
+        // spans at least NOSE_RAMP of the head's depth.
+        let t = Turn {
+            head: Head { c: [500.0, 400.0], r: [230.0, 150.0], depth: 165.0 },
+            hh: 120.0,
+            nose_rows: Some([436.0, 440.0]),
+            // A canvas small enough that the lattice keeps its hh/16 cells.
+            extent: 500.0,
+        };
+        let moved = |p: [f32; 2], a: f32, b: f32| {
+            let f = t.field(Family::Nose, p, a, b);
+            [p[0] + f[0], p[1] + f[1]]
+        };
+        for (a, b) in KEYS {
+            for y in (400..470).step_by(2) {
+                for x in (470..530).step_by(3) {
+                    let p = [x as f32 + 0.25, y as f32 + 0.25];
+                    let (o, r, d) = (moved(p, a, b), moved([p[0] + 1.0, p[1]], a, b), moved([p[0], p[1] + 1.0], a, b));
+                    let det = doubled_area(o, r, d);
+                    assert!(det > 0.4, "({a}, {b}) at {p:?}: a unit cell keeps {det} of its area");
+                }
+            }
         }
     }
 

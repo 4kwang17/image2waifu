@@ -99,6 +99,16 @@ pub const NOD_PITCH_DEG: f32 = 15.0;
 pub const HEAD_WIDTH: f32 = 1.1;
 pub const HEAD_HEIGHT: f32 = 1.15;
 pub const HEAD_DEPTH: f32 = 0.8;
+/// Own: the widest row is at least this share of the face's width (a
+/// forehead showing only a sliver above the ears' band would shrink the
+/// head and its turn to nothing), and the depth at most `HEAD_DEPTH_MAX`
+/// times the half-height: the surface's slope down the face, up to 1.6
+/// times depth over half-height (1.15 times more on the bangs' shell),
+/// then stays under 2.2, so a nod's 15° pitch keeps every cell at 0.4 of
+/// its height and the frame pin's inversion converges (a face three times
+/// wider than tall folded).
+pub const HEAD_MIN_WIDTH: f32 = 0.5;
+pub const HEAD_DEPTH_MAX: f32 = 1.2;
 /// Own: the face's width is measured on rows down to this far above the
 /// eye row, hh, where ears usually start.
 pub const HEAD_EAR_CLEAR: f32 = 0.25;
@@ -116,6 +126,10 @@ pub const BROW_LIFT: f32 = 0.06;
 pub const MOUTH_LIFT: f32 = 0.05;
 pub const NOSE_LIFT_TOP: f32 = 0.08;
 pub const NOSE_LIFT_TIP: f32 = 0.25;
+/// Own: the nose's lift rises from its top to its tip over at least this
+/// share of the head's depth up from the tip (a nod then keeps a cell over
+/// a small nose at 0.55 of its height).
+pub const NOSE_RAMP: f32 = 0.15;
 /// Own: the bangs lie on a shell this much deeper than the face's surface
 /// (the same ellipse), so they ride in front of the forehead and lead it,
 /// while locks beside the cheeks, where the surface has turned away, move

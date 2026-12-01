@@ -88,6 +88,8 @@ pub enum RigError {
     EmptyLayer(Role),
     #[error("the face is {width:.0} px wide; at least {min:.0} px are needed to mesh it")]
     FaceTooNarrow { width: f32, min: f32 },
+    #[error("the face is {height:.0} px tall; at least {min:.0} px are needed to mesh it")]
+    FaceTooShort { height: f32, min: f32 },
     #[error(
         "eye_L (centre x {left_x:.0}) is not to the right of eye_R (centre x {right_x:.0}); \
          the character's left eye is on the viewer's right"
