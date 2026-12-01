@@ -169,7 +169,7 @@ mod tests {
     fn physics_reacts_to_base_changes_and_moves_the_frame() {
         let mut puppet = Puppet::new(puppet_model(), 5).unwrap();
         puppet.set_idle_enabled(false);
-        let rest = puppet.update(1.0 / 60.0).part(0).positions.clone();
+        let rest = puppet.update(1.0 / 60.0).part(0).positions.to_vec();
         assert!(puppet.set_param(param::ANGLE_X, 30.0));
         assert!(!puppet.set_param("ParamNope", 1.0));
         let mut swung = false;
@@ -185,7 +185,7 @@ mod tests {
     fn idle_runs_deterministically() {
         let run = || {
             let mut puppet = Puppet::new(puppet_model(), 11).unwrap();
-            (0..600).map(|_| puppet.update(1.0 / 60.0).part(0).positions.clone()).collect::<Vec<_>>()
+            (0..600).map(|_| puppet.update(1.0 / 60.0).part(0).positions.to_vec()).collect::<Vec<_>>()
         };
         assert_eq!(run(), run());
     }

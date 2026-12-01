@@ -7,6 +7,11 @@ use vts_model::Blend;
 
 use crate::{ParamStore, Rig};
 
+/// The most layers kept at once. Only switching expressions faster than they
+/// fade in stacks more; [`Expressions::play`] then drops the layers that move
+/// the result least.
+const MAX_LAYERS: usize = 8;
+
 #[derive(Debug, Clone)]
 struct Def {
     id: String,
@@ -46,7 +51,8 @@ enum Fade {
 /// [`Expressions::play`] fades the new expression in over its `fade_in`
 /// (the older layers hold until it is in, then are dropped);
 /// [`Expressions::stop`] fades every layer out over the newest one's
-/// `fade_out`, all reaching zero together. A zero fade is instant.
+/// `fade_out`, all reaching zero together. A zero fade is instant. At most
+/// eight layers are kept.
 #[derive(Debug, Clone)]
 pub struct Expressions {
     defs: Vec<Def>,
@@ -101,18 +107,46 @@ impl Expressions {
         let speed = per_second(self.defs[expr].fade_in);
         match self.layers.last_mut() {
             Some(last) if last.expr == expr => last.fade = Fade::In(speed),
-            _ => self.layers.push(Layer { expr, weight: 0.0, fade: Fade::In(speed) }),
+            _ => {
+                self.layers.push(Layer { expr, weight: 0.0, fade: Fade::In(speed) });
+                self.trim();
+            }
         }
         self.update(0.0);
         true
     }
 
+    /// Drops layers, never the newest, until at most [`MAX_LAYERS`] remain:
+    /// each time the one that moves the result least, i.e. whose eased
+    /// weight, times what the layers above it let through, is smallest. So a
+    /// fully-in expression under a burst of quick switches stays.
+    fn trim(&mut self) {
+        while self.layers.len() > MAX_LAYERS {
+            let mut through = 1.0;
+            let mut least = (f32::INFINITY, 0);
+            for k in (0..self.layers.len() - 1).rev() {
+                through *= 1.0 - smoothstep(self.layers[k + 1].weight);
+                let influence = smoothstep(self.layers[k].weight) * through;
+                if influence < least.0 {
+                    least = (influence, k);
+                }
+            }
+            self.layers.remove(least.1);
+        }
+    }
+
     /// Fades every active expression out over the newest one's `fade_out`,
     /// all reaching zero together so no older one shows through on the way.
+    /// Calling it again while they fade out changes nothing.
     pub fn stop(&mut self) {
         let Some(last) = self.layers.last() else {
             return;
         };
+        // Every layer was set fading out together; restarting the fade from
+        // the current weights would stretch it past `fade_out`.
+        if matches!(last.fade, Fade::Out(_)) {
+            return;
+        }
         let speed = per_second(self.defs[last.expr].fade_out);
         if speed.is_infinite() {
             self.layers.clear();
@@ -314,6 +348,54 @@ mod tests {
         assert_eq!(e.layers.len(), 1);
         assert_eq!(value(&rig, &e, param::MOUTH_FORM), before);
         e.update(1.0);
+        assert_eq!(value(&rig, &e, param::MOUTH_FORM), 1.0);
+    }
+
+    #[test]
+    fn stopping_again_while_fading_out_does_not_stretch_the_fade() {
+        let rig = expression_rig();
+        let mut e = Expressions::new(&rig);
+        e.play("smile"); // fade-out 0.2 s
+        e.update(1.0);
+        e.stop();
+        e.update(0.1);
+        e.stop();
+        e.update(0.1);
+        assert!(e.layers.is_empty(), "{:?}", e.layers);
+        assert_eq!(value(&rig, &e, param::MOUTH_FORM), 0.0);
+        // A host stopping every frame gets the same linear fade: 0.2 s is
+        // 12 frames (13 with rounding), not an exponential tail.
+        e.play("smile");
+        e.update(1.0);
+        for frame in 1..=13 {
+            e.stop();
+            e.update(1.0 / 60.0);
+            if frame <= 11 {
+                assert!(!e.layers.is_empty(), "gone early, at frame {frame}");
+            }
+        }
+        assert!(e.layers.is_empty(), "{:?}", e.layers);
+    }
+
+    #[test]
+    fn quick_switching_keeps_the_stack_bounded_without_popping() {
+        let rig = expression_rig();
+        let mut e = Expressions::new(&rig);
+        e.play("smile");
+        e.update(1.0);
+        let mut last = value(&rig, &e, param::MOUTH_FORM);
+        for i in 0..4000 {
+            // Faster than either fades in: every play stacks a layer.
+            e.play(if i % 2 == 0 { "look_up" } else { "smile" });
+            e.update(0.001);
+            assert!(e.layers.len() <= MAX_LAYERS);
+            let now = value(&rig, &e, param::MOUTH_FORM);
+            assert!((now - last).abs() < 0.01, "jumped from {last} to {now} at play {i}");
+            last = now;
+        }
+        // Once the switching stops, the newest fades in and the rest go.
+        e.update(1.0);
+        assert_eq!(e.layers.len(), 1);
         assert_eq!(value(&rig, &e, param::MOUTH_FORM), 1.0);
     }
 

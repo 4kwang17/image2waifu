@@ -158,7 +158,7 @@ fn a_hand_built_model_from_real_layers_validates_round_trips_and_evaluates() {
     params.set_id(param::EYE_L_OPEN, 0.0);
     params.set_id(param::ANGLE_X, 30.0);
     let frame = rig.evaluate(&params);
-    let eye_pose = &frame.part(1).positions;
+    let eye_pose = frame.part(1).positions;
     // Shut: one line at the crease, slid right by the turn.
     for p in eye_pose {
         assert!((p[1] - crease).abs() < 1e-2, "{p:?}");
@@ -170,6 +170,6 @@ fn a_hand_built_model_from_real_layers_validates_round_trips_and_evaluates() {
     let mut puppet = Puppet::new(model, 1).unwrap();
     for _ in 0..300 {
         let frame = puppet.update(1.0 / 60.0);
-        assert!(frame.parts().iter().all(|p| { p.positions.iter().all(|v| v[0].is_finite() && v[1].is_finite()) }));
+        assert!(frame.positions().iter().all(|v| v[0].is_finite() && v[1].is_finite()));
     }
 }

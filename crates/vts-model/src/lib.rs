@@ -37,7 +37,7 @@ pub use types::{
     Axis, Blend, Canvas, Deformer, Expression, ExpressionParam, InputMode, Mesh, Model, Morph, MorphKey, Parameter,
     Part, PhysicsInput, PhysicsOutput, PhysicsRig, Rect, RotationDeformer, RotationKey, RotationMorph, WarpDeformer,
 };
-pub use validate::{MAX_AXES, MAX_MAGNITUDE, MAX_PHYSICS_RATE, MAX_STOPS, MAX_WARP_CELLS};
+pub use validate::{MAX_AXES, MAX_MAGNITUDE, MAX_PHYSICS_RATE, MAX_STOPS, MAX_TEXTURE_SIDE, MAX_WARP_CELLS};
 
 /// The value of [`Model::format`]: what a file must say it is.
 pub const FORMAT: &str = "vts-model";

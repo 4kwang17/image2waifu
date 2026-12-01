@@ -2,25 +2,39 @@
 //! evaluates to.
 
 use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
 
-use vts_model::{Axis, Deformer, Mesh, Model, Morph};
+use vts_model::{Axis, Deformer, MAX_MAGNITUDE, Mesh, Model, Morph};
 
 use crate::deform::{self, Affine};
 use crate::keyform;
 use crate::{EngineError, ParamStore};
 
+/// The largest magnitude an evaluated vertex coordinate can have, in canvas
+/// pixels. Evaluation clamps every point to it after the part's morphs and
+/// after each deformer, so a [`Frame`] is always finite, even for a valid but
+/// pathological model (deep chains of extreme scales or extrapolating warps).
+/// Real models stay orders of magnitude inside it.
+pub const MAX_POSITION: f32 = 1e7;
+
 /// A model ready to evaluate: validated, with every id resolved to an index.
 ///
-/// A renderer uploads each part's static data once ([`Rig::mesh`]: indices,
-/// UVs, texture page) and then, every frame, only the positions and opacity
-/// that [`Rig::evaluate_into`] writes into a [`Frame`].
+/// A renderer uploads the static data once ([`Rig::mesh`]: indices, UVs,
+/// texture page, laid out by [`Rig::vertex_range`]) and then, every frame,
+/// only the positions and opacities that [`Rig::evaluate_into`] writes into a
+/// [`Frame`]. Cloning is cheap: the model is shared.
 #[derive(Debug, Clone)]
 pub struct Rig {
-    model: Model,
+    model: Arc<Model>,
     defaults: ParamStore,
     part_index: HashMap<String, usize>,
     parts: Vec<PartLinks>,
     deformers: Vec<DeformerLinks>,
+    /// Part `i`'s vertices are `starts[i]..starts[i + 1]` of a frame's
+    /// positions. Shared with every frame this rig makes, which is how
+    /// [`Rig::evaluate_into`] recognizes them.
+    starts: Arc<[usize]>,
 }
 
 #[derive(Debug, Clone)]
@@ -38,20 +52,25 @@ struct DeformerLinks {
     morphs: Vec<Vec<usize>>,
 }
 
-/// The evaluated pose of one part.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PartPose {
+/// The evaluated pose of one part, borrowed from a [`Frame`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PartPose<'a> {
     /// Deformed vertex positions, canvas pixels, parallel to the mesh's.
-    pub positions: Vec<[f32; 2]>,
+    pub positions: &'a [[f32; 2]],
     /// Final opacity, `0..=1`.
     pub opacity: f32,
 }
 
 /// The pose of every part for one set of parameter values. Reuse one frame
 /// across evaluations: after the first, evaluation allocates nothing.
+///
+/// Every part's positions sit in one array, in part order, so a renderer
+/// uploads them with a single buffer write ([`Frame::positions`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
-    parts: Vec<PartPose>,
+    starts: Arc<[usize]>,
+    positions: Vec<[f32; 2]>,
+    opacities: Vec<f32>,
     deformers: Vec<DeformerPose>,
 }
 
@@ -63,13 +82,32 @@ enum DeformerPose {
 }
 
 impl Frame {
-    /// Part poses, in model order (the draw order).
-    pub fn parts(&self) -> &[PartPose] {
-        &self.parts
+    /// Every part's deformed vertex positions, canvas pixels, concatenated in
+    /// part order: part `i`'s are at [`Rig::vertex_range`]`(i)`. Each
+    /// coordinate is finite and within [`MAX_POSITION`].
+    pub fn positions(&self) -> &[[f32; 2]] {
+        &self.positions
     }
 
-    pub fn part(&self, index: usize) -> &PartPose {
-        &self.parts[index]
+    /// Each part's final opacity, `0..=1`, in part order.
+    pub fn opacities(&self) -> &[f32] {
+        &self.opacities
+    }
+
+    pub fn part_count(&self) -> usize {
+        self.opacities.len()
+    }
+
+    /// Part poses, in model order (the draw order).
+    pub fn parts(&self) -> impl ExactSizeIterator<Item = PartPose<'_>> {
+        (0..self.part_count()).map(|i| self.part(i))
+    }
+
+    pub fn part(&self, index: usize) -> PartPose<'_> {
+        PartPose {
+            positions: &self.positions[self.starts[index]..self.starts[index + 1]],
+            opacity: self.opacities[index],
+        }
     }
 }
 
@@ -112,7 +150,13 @@ impl Rig {
                 },
             })
             .collect();
-        Ok(Self { model, defaults, part_index, parts, deformers })
+        let starts = std::iter::once(0)
+            .chain(model.parts.iter().scan(0, |end, p| {
+                *end += p.mesh.positions.len();
+                Some(*end)
+            }))
+            .collect();
+        Ok(Self { model: Arc::new(model), defaults, part_index, parts, deformers, starts })
     }
 
     pub fn model(&self) -> &Model {
@@ -137,6 +181,17 @@ impl Rig {
         &self.model.parts[part].mesh
     }
 
+    /// Where part `part`'s vertices sit in [`Frame::positions`]; a renderer
+    /// lays its UV buffer out the same way.
+    pub fn vertex_range(&self, part: usize) -> Range<usize> {
+        self.starts[part]..self.starts[part + 1]
+    }
+
+    /// The number of vertices of all parts together.
+    pub fn vertex_count(&self) -> usize {
+        self.starts[self.parts.len()]
+    }
+
     /// The mask parts `part` is clipped to; empty when it is not clipped.
     pub fn clip_masks(&self, part: usize) -> &[usize] {
         &self.parts[part].clip
@@ -159,13 +214,17 @@ impl Rig {
 
     /// Evaluates the pose at `params` into a new frame.
     pub fn evaluate(&self, params: &ParamStore) -> Frame {
-        let mut frame = Frame {
-            parts: self
-                .model
-                .parts
-                .iter()
-                .map(|p| PartPose { positions: Vec::with_capacity(p.mesh.positions.len()), opacity: p.opacity })
-                .collect(),
+        let mut frame = self.blank_frame();
+        self.evaluate_into(params, &mut frame);
+        frame
+    }
+
+    /// A frame of the right shape for this rig, not yet evaluated.
+    fn blank_frame(&self) -> Frame {
+        Frame {
+            starts: Arc::clone(&self.starts),
+            positions: vec![[0.0; 2]; self.vertex_count()],
+            opacities: vec![0.0; self.parts.len()],
             deformers: self
                 .model
                 .deformers
@@ -175,18 +234,27 @@ impl Rig {
                     Deformer::Rotation(_) => DeformerPose::Rotation(Affine::IDENTITY),
                 })
                 .collect(),
-        };
-        self.evaluate_into(params, &mut frame);
-        frame
+        }
     }
 
-    /// Evaluates the pose at `params` into `frame`, which must come from
-    /// [`Rig::new_frame`] of this rig.
+    /// Evaluates the pose at `params` into `frame`. A frame from
+    /// [`Rig::new_frame`] or [`Rig::evaluate`] of this rig (or a clone of it)
+    /// is reused without allocating; any other frame, e.g. one from the model
+    /// a viewer just replaced, is first rebuilt for this rig.
     ///
     /// Each deformer is resolved once (warp control points, rotation
     /// affines); then each part's rest vertices get their morph offsets and
     /// pass up through their deformer chain, innermost first.
+    ///
+    /// # Panics
+    ///
+    /// If `params` is not a store of this rig's parameters (its length
+    /// differs).
     pub fn evaluate_into(&self, params: &ParamStore, frame: &mut Frame) {
+        assert_eq!(params.len(), self.defaults.len(), "the parameter store does not belong to this rig");
+        if !Arc::ptr_eq(&frame.starts, &self.starts) {
+            *frame = self.blank_frame();
+        }
         let values = params.values();
         for (i, deformer) in self.model.deformers.iter().enumerate() {
             let links = &self.deformers[i];
@@ -198,7 +266,7 @@ impl Rig {
                     }
                 }
                 (Deformer::Rotation(r), DeformerPose::Rotation(affine)) => {
-                    let (mut angle, mut offset, mut scale) = (0.0, [0.0f32; 2], 1.0);
+                    let (mut angle, mut offset, mut scale) = (0.0, [0.0f32; 2], 1.0f32);
                     for (morph, axes) in r.morphs.iter().zip(&links.morphs) {
                         let (mut a, mut o, mut s) = (0.0, [0.0f32; 2], 0.0);
                         for (k, w) in weights(&morph.axes, axes, values).iter() {
@@ -211,43 +279,57 @@ impl Rig {
                         offset = [offset[0] + o[0], offset[1] + o[1]];
                         scale *= s;
                     }
-                    *affine = Affine::about(r.pivot, angle, offset, scale);
+                    // Each key's scale is at most MAX_MAGNITUDE, but their
+                    // product is not; saturate it (an infinite product would
+                    // turn the affine into NaN).
+                    *affine = Affine::about(r.pivot, angle, offset, scale.min(MAX_MAGNITUDE));
                 }
-                _ => unreachable!("frame does not belong to this rig"),
+                _ => unreachable!("the frame was built for this rig"),
             }
         }
 
+        let Frame { positions, opacities, deformers, .. } = frame;
         for (i, part) in self.model.parts.iter().enumerate() {
             let links = &self.parts[i];
-            let pose = &mut frame.parts[i];
-            pose.positions.clear();
-            pose.positions.extend_from_slice(&part.mesh.positions);
+            let points = &mut positions[self.vertex_range(i)];
+            points.copy_from_slice(&part.mesh.positions);
             let mut opacity = part.opacity;
             for (morph, axes) in part.morphs.iter().zip(&links.morphs) {
-                opacity *= add_offsets(morph, axes, values, &mut pose.positions);
+                opacity *= add_offsets(morph, axes, values, points);
             }
-            pose.opacity = opacity.clamp(0.0, 1.0);
-            if let Some(parent) = links.parent {
-                for p in &mut pose.positions {
-                    *p = self.deform(&frame.deformers, parent, *p);
-                }
+            opacities[i] = opacity.clamp(0.0, 1.0);
+            for p in points {
+                let q = bound(*p);
+                *p = match links.parent {
+                    Some(parent) => self.deform(deformers, parent, q),
+                    None => q,
+                };
             }
         }
     }
 
-    /// Passes `p` through deformer `d` and its ancestors, innermost first.
+    /// Passes `p` through deformer `d` and its ancestors, innermost first,
+    /// bounding the point after each.
     fn deform(&self, poses: &[DeformerPose], d: usize, mut p: [f32; 2]) -> [f32; 2] {
         let mut next = Some(d);
         while let Some(i) = next {
-            p = match (&poses[i], &self.model.deformers[i]) {
+            p = bound(match (&poses[i], &self.model.deformers[i]) {
                 (DeformerPose::Warp(points), Deformer::Warp(w)) => deform::warp_point(w, points, p),
                 (DeformerPose::Rotation(affine), _) => affine.apply(p),
-                _ => unreachable!("frame does not belong to this rig"),
-            };
+                _ => unreachable!("the frame was built for this rig"),
+            });
             next = self.deformers[i].parent;
         }
         p
     }
+}
+
+/// `p` clamped to `±MAX_POSITION` on each axis. Validated inputs keep every
+/// step finite before this clamp (see `MAX_MAGNITUDE`), and clamping keeps
+/// the next step's inputs bounded in turn.
+#[expect(clippy::manual_clamp, reason = "unlike clamp, max/min turn even a NaN into a finite value")]
+fn bound([x, y]: [f32; 2]) -> [f32; 2] {
+    [x.max(-MAX_POSITION).min(MAX_POSITION), y.max(-MAX_POSITION).min(MAX_POSITION)]
 }
 
 fn weights(axes: &[Axis], params: &[usize], values: &[f32]) -> keyform::Weights {
@@ -446,14 +528,125 @@ mod tests {
     fn evaluating_into_a_frame_reuses_its_buffers() {
         let rig = chain_model();
         let mut frame = rig.new_frame();
-        let ptr = frame.part(0).positions.as_ptr();
+        let ptr = frame.positions().as_ptr();
         let mut params = rig.params();
         for v in [0.0, 10.0, 30.0] {
             params.set_id(param::ANGLE_X, v);
             rig.evaluate_into(&params, &mut frame);
         }
-        assert_eq!(frame.part(0).positions.as_ptr(), ptr);
+        assert_eq!(frame.positions().as_ptr(), ptr);
         assert_eq!(frame, rig.evaluate(&params));
+        // A clone shares the model, and its frames are interchangeable.
+        let clone = rig.clone();
+        assert!(std::ptr::eq(clone.model(), rig.model()));
+        clone.evaluate_into(&params, &mut frame);
+        assert_eq!(frame.positions().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn positions_are_one_array_in_part_order() {
+        let mut m = base_model(&[]);
+        m.parts.push(part("a", quad(0.0, 0.0, 4.0, 4.0)));
+        let mut b = part("b", quad(10.0, 0.0, 4.0, 4.0));
+        b.mesh.positions.push([12.0, 6.0]);
+        b.mesh.uvs.push([0.5, 1.0]);
+        b.mesh.indices.extend([2, 3, 4]);
+        m.parts.push(b);
+        let rig = Rig::new(m).unwrap();
+        assert_eq!((rig.vertex_range(0), rig.vertex_range(1), rig.vertex_count()), (0..4, 4..9, 9));
+        let frame = rig.new_frame();
+        assert_eq!(frame.positions().len(), 9);
+        assert_eq!(frame.positions()[4..], rig.mesh(1).positions[..]);
+        assert_eq!(frame.part(1).positions, rig.mesh(1).positions);
+        assert_eq!(frame.opacities(), &[1.0, 1.0]);
+        assert_eq!(frame.parts().len(), 2);
+    }
+
+    #[test]
+    fn a_frame_from_another_rig_is_rebuilt_for_this_one() {
+        let mut m = base_model(&[param::ANGLE_X, param::ANGLE_Z]);
+        m.parts.push(part("a", quad(0.0, 0.0, 4.0, 4.0)));
+        let small = Rig::new(m).unwrap();
+        let big = chain_model();
+        let mut frame = small.new_frame();
+        let mut params = big.params();
+        params.set_id(param::ANGLE_Z, 30.0);
+        big.evaluate_into(&params, &mut frame);
+        assert_eq!(frame, big.evaluate(&params));
+        // And back: the deformer poses of the other rig are dropped too.
+        small.evaluate_into(&small.params(), &mut frame);
+        assert_eq!(frame, small.new_frame());
+    }
+
+    #[test]
+    #[should_panic(expected = "the parameter store does not belong to this rig")]
+    fn a_parameter_store_of_another_rig_is_refused() {
+        let rig = chain_model();
+        let other = Rig::new(base_model(&[param::BREATH])).unwrap();
+        rig.evaluate(&other.params());
+    }
+
+    fn scaling(id: &str, parent: Option<&str>, morphs: usize) -> Deformer {
+        let key = RotationKey { scale: 1e6, ..RotationKey::default() };
+        Deformer::Rotation(RotationDeformer {
+            id: id.to_owned(),
+            parent: parent.map(str::to_owned),
+            pivot: [0.0, 0.0],
+            morphs: (0..morphs)
+                .map(|_| RotationMorph { axes: vec![axis(param::BREATH, &[0.0, 1.0])], keys: vec![key, key] })
+                .collect(),
+        })
+    }
+
+    #[track_caller]
+    fn assert_bounded(m: Model) {
+        let rig = Rig::new(m).unwrap();
+        let frame = rig.new_frame();
+        let ok = |v: f32| v.is_finite() && v.abs() <= MAX_POSITION;
+        assert!(frame.positions().iter().all(|p| ok(p[0]) && ok(p[1])), "{:?}", frame.positions());
+    }
+
+    /// Valid models whose chains compound past `f32::MAX` still evaluate to
+    /// finite, bounded positions.
+    #[test]
+    fn compounding_chains_stay_finite() {
+        let hang = |m: &mut Model, x: f32, parent: &str| {
+            let mut p = part("p", quad(x, 0.0, 1.0, 1.0));
+            p.parent = Some(parent.to_owned());
+            m.parts.push(p);
+        };
+        // Seven scale keys of 1e6 multiplied on one rotation: 1e42 is inf.
+        let mut m = base_model(&[param::BREATH]);
+        m.deformers.push(scaling("r0", None, 7));
+        hang(&mut m, 1.0, "r0");
+        assert_bounded(m);
+        // Seven nested rotations, each scaling by 1e6.
+        let mut m = base_model(&[param::BREATH]);
+        for i in 0..7 {
+            let parent = (i > 0).then(|| format!("r{}", i - 1));
+            m.deformers.push(scaling(&format!("r{i}"), parent.as_deref(), 1));
+        }
+        hang(&mut m, 1.0, "r6");
+        assert_bounded(m);
+        // Six nested 1 px warps stretching their right column by 1e6, with
+        // the part far outside: extrapolation multiplies by ~1e6 per level.
+        let mut m = base_model(&[param::BREATH]);
+        let stretch = MorphKey { offsets: vec![[0.0, 0.0], [1e6, 0.0], [0.0, 0.0], [1e6, 0.0]], opacity: None };
+        for i in 0..6 {
+            m.deformers.push(Deformer::Warp(WarpDeformer {
+                id: format!("w{i}"),
+                parent: (i > 0).then(|| format!("w{}", i - 1)),
+                rect: Rect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 },
+                cols: 1,
+                rows: 1,
+                morphs: vec![Morph {
+                    axes: vec![axis(param::BREATH, &[0.0, 1.0])],
+                    keys: vec![stretch.clone(), stretch.clone()],
+                }],
+            }));
+        }
+        hang(&mut m, 1e6 - 1.0, "w5");
+        assert_bounded(m);
     }
 
     #[test]

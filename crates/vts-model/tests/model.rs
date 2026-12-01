@@ -212,6 +212,43 @@ fn rejects_another_format_or_version() {
 }
 
 #[test]
+fn a_newer_version_or_a_foreign_file_says_so_before_any_unknown_field() {
+    let value = || -> serde_json::Value { serde_json::from_str(&sample().to_json().unwrap()).unwrap() };
+    let error = |v: &serde_json::Value| {
+        let text = v.to_string();
+        let err = Model::from_json(&text).unwrap_err();
+        assert!(matches!(err, ModelError::Invalid(_)), "{err:?}");
+        assert_eq!(Model::from_slice(text.as_bytes()).unwrap_err().to_string(), err.to_string());
+        err.to_string()
+    };
+    // Version 2 adds fields: report the version, not the first new field.
+    let mut v = value();
+    v["version"] = serde_json::json!(2);
+    v["parts"][0]["tint"] = serde_json::json!([1, 0, 0]);
+    v["blend_shapes"] = serde_json::json!([]);
+    assert_eq!(error(&v), "invalid model: version: unsupported version 2 (this build reads version 1)");
+    // Another format: report the format, whatever its version and fields.
+    v["format"] = serde_json::json!("iki");
+    assert_eq!(error(&v), "invalid model: format: expected \"vts-model\", found \"iki\"");
+    v["format"] = serde_json::json!(7);
+    assert_eq!(error(&v), "invalid model: format: expected \"vts-model\", found 7");
+    // A file with no format at all, such as a Live2D model3.json.
+    let live2d = serde_json::json!({"Version": 3, "FileReferences": {"Moc": "mika.moc3", "Textures": ["mika.png"]}});
+    assert_eq!(error(&live2d), "invalid model: format: missing; expected \"vts-model\" (not a vts-model file)");
+
+    // Version 1 with an unknown field still names the field.
+    let mut v = value();
+    v["parts"][0]["tint"] = serde_json::json!([1, 0, 0]);
+    assert!(parse_error(&v.to_string()).starts_with("parts[0].tint: unknown field `tint`"));
+    // A version that is not an integer is a type error at its path.
+    let mut v = value();
+    v["version"] = serde_json::json!("2");
+    assert!(parse_error(&v.to_string()).starts_with("version: invalid type: string"));
+    // Malformed JSON keeps its syntax error.
+    assert!(parse_error("{\"format\": \"iki\",").contains("EOF"));
+}
+
+#[test]
 fn rejects_an_empty_canvas() {
     let mut m = sample();
     m.canvas.width = 0;
@@ -240,6 +277,21 @@ fn rejects_textures_that_do_not_match_their_png() {
     m.textures.push(Texture { width: 1, height: 1, png: b"nope".to_vec() });
     assert_issue(&m, "textures[0].png: the PNG is 4x4 px, but the texture says 8x4 px");
     assert_issue(&m, "textures[1].png: not a PNG file");
+
+    // A header claiming a page no GPU allocates, consistent with the texture.
+    let mut m = sample();
+    let side = 1u32 << 20;
+    let mut png = m.textures[0].png.clone();
+    png[16..20].copy_from_slice(&side.to_be_bytes());
+    png[20..24].copy_from_slice(&side.to_be_bytes());
+    m.textures.push(Texture { width: side, height: side, png });
+    assert_eq!(issues(&m), vec!["textures[1]: 1048576x1048576 px; each side needs 1..=16384"]);
+    m.textures[1].width = 16_384;
+    m.textures[1].height = 16_384;
+    let png = &mut m.textures[1].png;
+    png[16..20].copy_from_slice(&16_384u32.to_be_bytes());
+    png[20..24].copy_from_slice(&16_384u32.to_be_bytes());
+    assert_eq!(issues(&m), Vec::<String>::new());
 }
 
 /// The model the task's example error comes from: part 3 has 14 vertices.

@@ -19,7 +19,10 @@ pub const MAX_PHYSICS_RATE: f32 = 60.0;
 
 /// The largest magnitude any number in a model may have (pixels, degrees,
 /// parameter units, physics constants). Far beyond any real model, and far
-/// enough below `f32::MAX` that no sum or product the engine forms overflows.
+/// enough below `f32::MAX` that one evaluation step (a morph sum, one
+/// deformer) cannot overflow. Chains can still compound (nested deformers,
+/// many scale keys multiplied), so the engine bounds what each step hands on;
+/// see `docs/design/rig.md` 2.4.
 pub const MAX_MAGNITUDE: f32 = 1e6;
 
 /// The most stops one morph axis may have.
@@ -30,6 +33,11 @@ pub const MAX_WARP_CELLS: u16 = 256;
 
 /// The largest canvas side, in pixels.
 const MAX_CANVAS: u32 = 16_384;
+
+/// The largest texture page side, in pixels: what desktop GPUs allocate. A
+/// renderer still checks pages against its device's limit (2048 on some
+/// WebGL2 devices), and decodes the pixels, which validation does not.
+pub const MAX_TEXTURE_SIDE: u32 = 16_384;
 
 /// Validation stops collecting after this many issues.
 const MAX_ISSUES: usize = 64;
@@ -134,6 +142,8 @@ impl<'a> Validator<'a> {
             let path = format!("textures[{i}]");
             if t.width == 0 || t.height == 0 {
                 self.issue(&path, format!("{}x{} px has no pixels", t.width, t.height));
+            } else if t.width > MAX_TEXTURE_SIDE || t.height > MAX_TEXTURE_SIDE {
+                self.issue(&path, format!("{}x{} px; each side needs 1..={MAX_TEXTURE_SIDE}", t.width, t.height));
             }
             match t.png_size() {
                 None => self.issue(format!("{path}.png"), "not a PNG file"),

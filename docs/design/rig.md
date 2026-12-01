@@ -42,8 +42,11 @@ layer set is a few MB.)
 }
 ```
 
-Unknown fields are rejected everywhere, so a typo or a file from a newer
-version fails loudly instead of being half-read. Optional fields may be left
+Unknown fields are rejected everywhere, so a typo fails loudly instead of
+being half-read. A document that fails to parse is checked for its `format`
+and `version` (only those two fields are read), so a newer version or a
+foreign file (Iki's, a Live2D `model3.json`) is reported as such rather than
+by its first unknown field (1.10). Optional fields may be left
 out and take their defaults; the writer leaves out empty lists, absent options
 and fields at their default (opacity 1, scale 1, follow mode, add blend, 0.4 s
 fades).
@@ -87,9 +90,12 @@ Models may declare any other ids; hosts ignore what they do not know.
 ### 1.4 Textures
 
 `{ width, height, png }`: straight-alpha RGBA PNG pages, base64 in JSON. The
-validator checks the PNG signature and that the IHDR size equals
-`width × height`; pixels are decoded by the renderer. Pages should not exceed
-2048 × 2048, the size every WebGL2 device supports.
+validator checks the PNG signature, that the IHDR size equals
+`width × height` and that each side is at most `MAX_TEXTURE_SIDE` (16 384);
+it reads only the header, so the pixels are first decoded by the renderer.
+Pages should not exceed 2048 × 2048, the size every WebGL2 device supports.
+Corrupt pixel data and a page beyond the device's `max_texture_dimension_2d`
+are the renderer's errors to report (section 4).
 
 ### 1.5 Parts and meshes
 
@@ -190,6 +196,11 @@ texel alpha × the mask part's opacity ≥ 0.5, at the mask's current pose. A
 mask also draws normally in its own slot. Masks do not nest: a part used as a
 mask is not itself clipped.
 
+The threshold is hard (raised in review): a feathered mask edge clips with
+aliased edges, and a mask whose opacity is keyed makes what it clips pop in
+or out at 0.5. The rigger therefore keys no mask's opacity (3.9), and soft
+mask edges are planned for the renderer (section 4).
+
 ### 1.9 Physics and expressions
 
 **Physics rig** — a 1D spring that drives one parameter from others:
@@ -223,7 +234,8 @@ stably. Semantics in 2.6.
 
 - `format` must be `"vts-model"`; `version` is an integer, currently 1.
 - Any schema change bumps `version`. A reader accepts exactly the versions it
-  knows and rejects the rest with a clear error; converters may upgrade.
+  knows and rejects the rest with a clear error, checked before the schema so
+  a newer version's new fields do not mask it (1.1); converters may upgrade.
 - Until the project's 1.0, version 1 may still change in place; such a change
   is called out in the commit and the README.
 
@@ -238,13 +250,15 @@ collected in document order (at most 64) as `path: message`, e.g.
 
 - `format`, `version`; canvas sides in `1..=16384`.
 - Every number finite and within `±MAX_MAGNITUDE` (1e6): far beyond real
-  models, far enough below `f32::MAX` that no sum or product the engine forms
-  overflows.
+  models, far enough below `f32::MAX` that one evaluation step (a morph sum,
+  one deformer) cannot overflow. Chains still compound (nested deformers,
+  many scale keys multiplied), so the engine bounds what each step hands on
+  (2.4).
 - Ids non-blank and unique per kind (parameters, parts, deformers, physics
   rigs, expressions).
 - Parameters: `min < max`, `default` in range.
-- Textures: at least 1 × 1 px, PNG signature, IHDR size equals the declared
-  size.
+- Textures: `1..=16384` px per side, PNG signature, IHDR size equals the
+  declared size.
 - Meshes: texture index in range; ≥ 3 vertices, ≤ 65 536; one UV per vertex,
   UVs in `0..=1`; indices non-empty, length a multiple of 3, each below the
   vertex count.
@@ -259,13 +273,19 @@ collected in document order (at most 64) as `path: message`, e.g.
 - Physics and expressions as in 1.9; expression fades ≥ 0, at least one
   parameter.
 
-A model that validates cannot make the engine panic.
+A model that validates cannot make the engine panic or produce a non-finite
+position.
 
 ## 2. Engine semantics (`vts-engine`)
 
 The engine is pure CPU, host-agnostic and deterministic: no wall clock, no
 threads, no I/O, no global state. Time enters only as a caller-supplied `dt`
-in seconds; randomness only from a seed.
+in seconds; randomness only from a seed. Determinism is per target: `sin` and
+`cos` (rotation affines, the ambient sway) come from the platform's math
+library, and glibc, macOS, MSVC and wasm's bundled libm differ in the last
+bits, so frames on different targets agree to rounding but not bit for bit.
+Switch to the `libm` crate if cross-platform replays or golden frames ever
+need bit-identical output.
 
 ### 2.1 Types
 
@@ -273,7 +293,7 @@ in seconds; randomness only from a seed.
 |---|---|
 | `Rig` | a validated `Model`, ids resolved to indices; static data for the renderer |
 | `ParamStore` | live parameter values, clamped; cheap to clone |
-| `Frame` | per part: deformed positions and opacity; reused every frame |
+| `Frame` | every part's deformed positions in one array (part `i` at `Rig::vertex_range(i)`) and opacities; reused every frame |
 | `Physics` | spring state; `step(&mut ParamStore, dt)` |
 | `Idle` | blink, breath, gaze, head drift, ambient sway; `update(dt)` + `apply(&mut ParamStore)` |
 | `Expressions` | expression fades; `play(id)`, `stop()`, `update(dt)`, `apply(..)` |
@@ -310,8 +330,9 @@ blended with the same weights.
 Per frame, each deformer is resolved once, in array order:
 
 - **warp**: control points `= rest lattice + Σ morph offsets`;
-- **rotation**: `angle = Σ`, `offset = Σ`, `scale = Π` over its morphs; the
-  affine is `p ↦ pivot + offset + scale · R(angle) · (p − pivot)` with
+- **rotation**: `angle = Σ`, `offset = Σ`, `scale = Π` over its morphs, the
+  product saturating at `MAX_MAGNITUDE`; the affine is
+  `p ↦ pivot + offset + scale · R(angle) · (p − pivot)` with
   `R(θ) = [[cos θ, −sin θ], [sin θ, cos θ]]` (clockwise on a `y`-down screen).
 
 Each part then:
@@ -321,6 +342,15 @@ Each part then:
    morph's blended opacity factor (result clamped to `0..=1`);
 3. passes each vertex up its deformer chain, **innermost first**: through
    `parent`, then that deformer's parent, and so on to the root.
+
+Every point is clamped to `±MAX_POSITION` (1e7 px) after its morphs and after
+each deformer. Real models stay far inside it; it exists because validation
+bounds each number, not chains (review finding): seven scale keys of 1e6
+multiply to infinity, and nested warps extrapolating far outside multiply
+their gradients level by level. With the saturating scale and the clamp,
+every input of every step is bounded, so no step overflows and a `Frame` is
+always finite: no NaN reaches the GPU or the fold check (3.9), whose
+signed-area comparisons a NaN triangle would pass silently.
 
 Through a warp, a point keeps its bilinear coordinates in its **rest** cell:
 `u = (x − rect.x)/rect.width · cols`, `col = clamp(⌊u⌋, 0, cols−1)`,
@@ -337,15 +367,30 @@ net, not a modelling tool.
 Through a rotation, a point is mapped by the affine. Because composition is
 per point, a warp under a rotation bends in the rotation's rest frame and then
 turns with it — curvature stays attached to the head instead of world axes.
+The converse is a limit (raised in review): a rotation under a warp is per
+point too, so its pivot does not ride the lattice as a rigid frame (as in
+Iki's `warpRigidFrame` for matrix children of warps) and whatever hangs from
+it shears with the lattice's gradient. v1 hangs no rotation under a warp
+(3.4); arm rotations under `body_warp` need a rigid-frame mode first (6).
 
 ### 2.5 What the renderer gets
 
 Static (upload once): `Rig::mesh(i)` (indices, UVs, texture page),
-`Rig::model().textures`, `Rig::clip_masks(i)`, `Rig::is_mask(i)`,
-`Rig::draw_order()` (`0..parts`). Per frame: `Frame::part(i).positions`
-(canvas px) and `.opacity`. Evaluating into a reused `Frame` allocates
-nothing. A part with opacity 0 can be skipped (as a mask it would cover
-nothing either).
+`Rig::vertex_range(i)` and `Rig::vertex_count()` (where each part's vertices
+sit in the shared vertex buffers), `Rig::model().textures`,
+`Rig::clip_masks(i)`, `Rig::is_mask(i)`, `Rig::draw_order()` (`0..parts`).
+Per frame: `Frame::positions()` (canvas px, every part in one array, so one
+buffer write uploads them) and `Frame::opacities()`; `Frame::part(i)`
+borrows one part's slice and opacity. Evaluating into a reused `Frame`
+allocates nothing. *(Revised after review: positions were one `Vec` per
+part, which would have cost a gather or one write per part every frame.)*
+A part with opacity 0 can be skipped (as a mask it would cover nothing
+either).
+
+`Rig::evaluate_into` rebuilds a frame some other rig made (after a viewer
+swaps models) instead of indexing past it, and panics with a clear message
+on a `ParamStore` of another rig. The rig shares its model (`Arc`), so
+cloning a `Rig` or a `Puppet` does not copy the texture pages.
 
 ### 2.6 Physics
 
@@ -410,7 +455,15 @@ Each active expression is a layer with a weight `w` that moves linearly.
 its weight instead. Once the newest layer is fully in, the layers under it are
 dropped. `stop()` fades every layer out over the newest one's `fade_out`, each
 at a speed proportional to its weight so all reach zero together and no older
-layer shows through. A zero fade is instant, even before the next `update`.
+layer shows through; calling it again while they fade out changes nothing (a
+host may call it every frame). A zero fade is instant, even before the next
+`update`.
+
+At most 8 layers are kept. Only switching expressions faster than they fade
+in stacks more, and then `play()` drops, never the newest, the layer that
+moves the result least: its `smoothstep(w)` times what the layers above it
+let through, `Π (1 − smoothstep(wⱼ))`. A fully-in expression under a burst of
+switches therefore stays, and the dropped layers were barely visible.
 
 `apply` starts each parameter at its frame value `base` and visits the layers
 oldest first; each moves it toward its target by `smoothstep(w)`:
@@ -437,11 +490,13 @@ back to the frame's value.
 
 ## 3. Auto-rigger plan (`vts-rig`)
 
-`vts_rig::rig(&LayerSet, &Options) -> Result<Model, RigError>` (plus a report
-for the user's "check motion" step). Geometry only, no ML. Everything below is
-in canvas pixels, `y` down. Constants are Iki's tuned values (its
-`profile.ts`), converted to our axes; keep them in one `profile.rs` so they can
-be retuned by eye.
+`vts_rig::rig(&LayerSet, &Options) -> Result<Rigged, RigError>`, where
+`Rigged { model, report }` carries the `Report` (3.9) for the user's "check
+motion" step; the signature is fixed now so the CLI does not change when the
+rigger lands. Geometry only, no ML. Everything below is in canvas pixels, `y`
+down. Constants are Iki's tuned values (its `profile.ts`), converted to our
+axes, except where marked as this design's own; keep them in one `profile.rs`
+so they can be retuned by eye.
 
 ### 3.1 Input
 
@@ -634,7 +689,10 @@ vertex at `(x, y)`. Per eye, `crease = eye.y0 + 0.6·eye_h` (the lid travels
   If every brow pixel with alpha ≥ 128 lies on a face pixel with alpha ≥ 128,
   add `clip: [face]` so a turned brow never shows over the hair beside the face.
 - **mouth** (a closed drawing opens in two parts; `H = 0.6·mouth_w` is the open
-  height, `L = mouth_c.y` the lip line):
+  height, `L = mouth_c.y` the lip line). `H` and the widening
+  `dx = 0.1·(x − mouth_c.x)` below are this design's own values, not Iki's
+  (Iki opens a single drawing to `0.8·width` and widens it 1.2×, i.e.
+  `dx = 0.2·(x − c)`); tune them by eye:
   - `mouth_inner`, synthesized: an ellipse `0.9·mouth_w` wide and `H` tall in
     the darkest mouth colour (lowest `0.299R + 0.587G + 0.114B` among mouth
     pixels with alpha ≥ 128) mixed 50 % with `#7a2a35`, alpha ramping to 0
@@ -688,6 +746,14 @@ Rows at `w = 1` move exactly as `upper_body` moves the head, so the neck and
 the chin stay together (the breath excepted: the neck shortens a little, as
 in Iki). Iki also narrows the turning torso by 5 %; left out for now.
 
+*(Revised after review.)* The two columns state one motion twice, which a
+rigger would have to keep in step by hand. So `profile.rs` states each body
+motion once, as the rigid motion of the `w = 1` rows (offset and angle per
+parameter key, plus the breath's head share of ⅔), and the rigger derives
+both the `body_warp` keys (scaled by `w`) and the `upper_body` keys from it.
+A test evaluates every key and checks that a control point at `w = 1` and a
+point riding `upper_body` move alike (the breath by its share).
+
 Physics rigs (normalized: output `±1` is the full sway of 3.6, so Iki's scales
 divide by its ±20 sway range):
 
@@ -720,9 +786,13 @@ left empty is dropped. `L/R` means both sides.
   angles × body angles × eyes × mouth) and report triangles whose signed area
   flips or falls below 10 % of rest. Skip the intended closures (eye whites,
   lower lashes, `mouth_inner`) and triangles of zero rest area.
-- Report the measurements, the warps and every dropped role or motion, so the
-  CLI can print them and write `rig.json` beside the model for the user's
-  check.
+- Fill the `Report` (`vts_rig::Report`): the measurements, the warps, every
+  dropped role or motion and the folds. `vts rig` prints it and writes it as
+  JSON beside the model, `mika.vts.json` → `mika.rig.json`, so models written
+  to one directory (e.g. a desktop and a half-scale web build) keep their own
+  reports.
+- Key no mask part's opacity (1.8): parts that something clips to (the eye
+  whites, the face) keep their base opacity.
 - Tests: synthetic layer sets (rectangles, as in `vts-layers`'s See-through
   tests) for each rule above (the white collapses at `EyeOpen 0`; the nose
   moves more than the plate at `AngleX 30`; physics outputs exist; every child
@@ -748,15 +818,21 @@ code runs on native and wasm; only device creation and readback differ.
   averaged in; the sampler's `lod_max_clamp` is 3, matching the atlas's 8 px
   sprite gaps) and uploaded as `Rgba8Unorm`; one index buffer, one UV buffer
   and one position buffer for all parts, drawn per part by binding that
-  part's slices of the vertex buffers (`set_vertex_buffer(.., slice)`) with
-  the part's own `u16` indices and `base_vertex = 0` — WebGL2 has no base
-  vertex, and offsetting the indices would overflow `u16` past 65 536 model
-  vertices. Bind
+  part's slices of the vertex buffers (`set_vertex_buffer(.., slice)`, the
+  slice from `Rig::vertex_range(i)`) with the part's own `u16` indices and
+  `base_vertex = 0` — WebGL2 has no base vertex, and offsetting the indices
+  would overflow `u16` past 65 536 model vertices. `Renderer::new` returns
+  an error, not a panic, for a page that fails to decode or exceeds the
+  device's `max_texture_dimension_2d` (validation reads only the PNG header,
+  1.4). Bind
   groups: per page `{texture, sampler (linear, mipmapped, clamp to edge)}`;
   shared `{view uniform, per-part uniform with dynamic offset}`. A model with
   no parts allocates and draws nothing.
 - **Per frame** (`prepare(queue, &Frame, view)`): write all positions in one
-  `write_buffer`; per-part uniforms (opacity, padded to `vec4<f32>`, each slot
+  `write_buffer(.., cast_slice(frame.positions()))`, after checking that
+  `frame.positions().len()` is the vertex count uploaded (a frame of another
+  model is refused; after a model swap the viewer builds a new renderer);
+  per-part uniforms (opacity, padded to `vec4<f32>`, each slot
   aligned to `min_uniform_buffer_offset_alignment`, 256 B on WebGL2) in one
   dynamic-offset buffer — WebGL2 has no storage buffers; the view uniform maps
   a model rect (the canvas by default) to the target with aspect-preserving
@@ -788,7 +864,11 @@ code runs on native and wasm; only device creation and readback differ.
   overlapping translucent quads) compared pixel by pixel with tolerance against
   a CPU reference; skipped with a message when no adapter exists (CI without
   a GPU or software Vulkan).
-- Later: 4× MSAA for clip edges, per-part tint and blend modes.
+- Later: per-part tint and blend modes. Soft clip edges (raised in review,
+  1.8): the stencil test is binary, so feathered mask edges alias; before the
+  visual check step relies on clipping, try alpha-to-coverage under 4× MSAA,
+  or render the masks' coverage into an offscreen alpha texture and multiply
+  the clipped part by it.
 
 ## 5. Viewer plan (`vts-studio`)
 
@@ -836,5 +916,5 @@ on a canvas for wasm).
 
 Keyframed motions (nod, shake, wave), occlusion parts, draw-order keyforms,
 per-part tint and blend modes, multi-segment pendulum physics, arm roles and
-poses, `mouth_open` / lip-set roles, eyewear, vowel mouth shapes, a binary
-container format.
+poses (with rigid-frame rotations under warps, 2.4), `mouth_open` / lip-set
+roles, eyewear, vowel mouth shapes, a binary container format.
