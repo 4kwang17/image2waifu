@@ -150,7 +150,7 @@ pub fn run(args: ProjectArgs) -> Result<()> {
         ProjectCommand::Voice { dir, seed, text, lang, base, models } => {
             let mut project = open(&dir)?;
             let input = project.voice_input()?;
-            let card = Card::load(&input.card)?;
+            let card = persona::load_for_use(&input.card)?;
             let language = match lang {
                 Some(code) => persona::language(&code)?,
                 None => card.default_language,

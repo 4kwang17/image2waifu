@@ -37,7 +37,14 @@ One JSON file, `*.persona.json`, indented so people can read and edit it.
 `Card::to_json` validate before writing. A card that still breaks rules (a
 draft written to `*.invalid.json`, being finished) is read and written with
 `Card::load_unchecked` / `save_unchecked`, which check the header and the
-shape but not the rules. The fields, in file order:
+shape but not the rules.
+
+Rules judge a card when it is made (a draft, a refine, a save, `vts persona
+check`), not when it is used. Places that use an approved card (the system
+prompt and chat, the voice stage, refine) read it unchecked and show the
+rules it breaks as warnings, so a card the user approved keeps working when a
+later version adds a rule it breaks; refining that part fixes it. The CLI's
+`load_for_use` does this. The fields, in file order:
 
 | Field | Content |
 |---|---|

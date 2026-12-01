@@ -272,7 +272,7 @@ impl Open {
         if self.drafts.voice.filled {
             return;
         }
-        let Ok(card) = vts_persona::Card::load(&self.dir.layout().persona()) else { return };
+        let Ok(card) = vts_persona::Card::load_unchecked(&self.dir.layout().persona()) else { return };
         let drafts = &mut self.drafts.voice;
         drafts.language = card.default_language;
         let (own, other, other_language) = match card.default_language {

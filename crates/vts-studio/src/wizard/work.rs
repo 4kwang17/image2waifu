@@ -451,7 +451,9 @@ pub fn refine_card(
     progress: &Progress,
 ) -> anyhow::Result<Done> {
     let client = llm.client()?;
-    let card = Card::load(&layout.persona())?;
+    // Refining is how a card that breaks a rule gets fixed, including an
+    // approved card that a later rule catches, so it reads the card as it is.
+    let card = Card::load_unchecked(&layout.persona())?;
     let image = match picture {
         Some(path) => Some(vts_persona::prepare_image(&std::fs::read(&path)?, vts_persona::DEFAULT_MAX_SIDE)?),
         None => None,

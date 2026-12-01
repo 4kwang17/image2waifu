@@ -136,13 +136,13 @@ pub fn run(args: PersonaArgs) -> Result<()> {
             println!("voice: {}", card.voice.instruction());
         }
         PersonaCommand::Prompt { card, lang } => {
-            let card = Card::load(&card)?;
+            let card = load_for_use(&card)?;
             let lang = lang.as_deref().map(language).transpose()?.unwrap_or(card.default_language);
             println!("{}", system_prompt(&card, lang, &Default::default()));
         }
         PersonaCommand::Chat { card, lang } => {
             let client = client(endpoint, true)?;
-            chat(&client, &Card::load(&card)?, lang.as_deref())?;
+            chat(&client, &load_for_use(&card)?, lang.as_deref())?;
         }
         PersonaCommand::Models => {
             for model in client(endpoint, false)?.list_models()? {
@@ -151,6 +151,26 @@ pub fn run(args: PersonaArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Reads a card to use it (prompt, chat, voice), not to judge it: an
+/// approved card keeps working when a later version adds a rule it breaks.
+/// The rules it breaks are printed as warnings; `vts persona check` is the
+/// strict reader.
+pub fn load_for_use(path: &Path) -> Result<Card> {
+    let card = Card::load_unchecked(path)?;
+    let issues = card.issues();
+    if !issues.is_empty() {
+        eprintln!(
+            "warning: {} breaks {} of the card's rules (vts persona check lists them):",
+            path.display(),
+            issues.len()
+        );
+        for issue in &issues {
+            eprintln!("  {issue}");
+        }
+    }
+    Ok(card)
 }
 
 pub fn language(code: &str) -> Result<Language> {
@@ -366,6 +386,20 @@ mod tests {
         assert_eq!(base_url(&flag, ollama, from_env.clone()).as_deref(), Some("http://here:1/v1"));
         assert_eq!(base_url(&none, None, from_env).as_deref(), Some("http://elsewhere:9/v1"));
         assert_eq!(base_url(&none, None, Some(String::new())), None);
+    }
+
+    #[test]
+    fn a_card_that_breaks_a_later_rule_still_reads_for_use() {
+        let dir = std::env::temp_dir().join(format!("vts-cli-persona-use-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut card = Card::from_json(include_str!("../../vts-persona/tests/data/card_ko.json")).unwrap();
+        // Saved before the endings rule existed: an ending with its punctuation.
+        card.speech_ko.endings[0] = "야!".into();
+        let path = dir.join("old.persona.json");
+        card.save_unchecked(&path).unwrap();
+        assert!(Card::load(&path).is_err(), "the strict reader judges it");
+        assert_eq!(load_for_use(&path).unwrap(), card, "using it is not judging it");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

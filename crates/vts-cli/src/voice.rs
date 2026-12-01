@@ -19,6 +19,8 @@ use vts_voice::{
     VoiceDesigner, VoiceProfile, describe_device,
 };
 
+use crate::persona;
+
 /// Where the checkpoints are, where they run and how they load.
 #[derive(Args, Debug, Clone, Default)]
 pub struct ModelArgs {
@@ -201,7 +203,7 @@ pub fn run(args: VoiceArgs) -> Result<()> {
         VoiceCommand::Design { description, card, text, lang, out, name, seed, prepare, no_prepare } => {
             let request = match &card {
                 Some(path) => {
-                    let card = Card::load(path)?;
+                    let card = persona::load_for_use(path)?;
                     let language = lang.as_deref().map(card_language).transpose()?.unwrap_or(card.default_language);
                     from_card(&card, language, text)?
                 }
