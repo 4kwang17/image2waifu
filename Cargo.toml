@@ -27,3 +27,8 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Image decoding, wgpu and model inference (candle) are far too slow
+# unoptimised; our own crates keep fast, debuggable dev builds.
+[profile.dev.package."*"]
+opt-level = 2
