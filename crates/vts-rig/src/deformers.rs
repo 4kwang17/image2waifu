@@ -5,19 +5,20 @@
 //! ever outside its lattice.
 //!
 //! The rect rule follows Iki's `motionReach`
-//! (`packages/editor/src/auto-rig/drivers.ts`); the lattice sizing its
-//! `lattice` (`grid.ts`).
+//! (`packages/editor/src/auto-rig/drivers.ts`). Lattices lie on fixed
+//! grids (`geom::Grid`; this design's own), so the fields the engine
+//! evaluates are known before the rects.
 
 use vts_model::{Deformer, Morph, RotationDeformer, RotationKey, RotationMorph, WarpDeformer, param};
 
-use crate::body;
-use crate::geom::{Bounds, cells_for};
+use crate::body::{self, Torso};
+use crate::geom::{Bounds, Grid};
 use crate::measure::Measure;
 use crate::motions::axis;
 use crate::parts::{PartBuild, WarpId};
-use crate::profile::{BODY_WARP, HEAD_STOPS, Lattice, WARP_GROW, head_roll};
+use crate::profile::{HEAD_STOPS, WARP_GROW, head_roll};
 use crate::report::WarpSummary;
-use crate::turn::{Grid, Turn};
+use crate::turn::Turn;
 
 pub(crate) const UPPER_BODY: &str = "upper_body";
 pub(crate) const HEAD: &str = "head";
@@ -56,18 +57,16 @@ pub(crate) struct Tree {
 
 /// Builds the tree; `parts` are told nothing, the caller sets each part's
 /// parent to its `warp`'s id.
-pub(crate) fn build(parts: &[PartBuild], m: &Measure, turn: &Turn, has_body: bool) -> Tree {
+pub(crate) fn build(parts: &[PartBuild], m: &Measure, turn: &Turn, torso: &Torso<'_>, has_body: bool) -> Tree {
     let mut tree = Tree { deformers: Vec::new(), warps: Vec::new() };
     if has_body {
-        tree.warp(WarpId::BodyWarp, None, parts, m, Layout::Cells(BODY_WARP), |points| {
-            body::body_warp_morphs(m, points)
-        });
+        tree.warp(WarpId::BodyWarp, None, parts, m, torso.grid(), |points| torso.morphs(points));
     }
     tree.deformers.push(Deformer::Rotation(RotationDeformer {
         id: UPPER_BODY.to_owned(),
         parent: None,
         pivot: body::body_pivot(m),
-        morphs: body::upper_body_morphs(m, has_body),
+        morphs: body::upper_body_morphs(torso, has_body),
     }));
     let roll = head_roll(has_body);
     tree.deformers.push(Deformer::Rotation(RotationDeformer {
@@ -84,16 +83,9 @@ pub(crate) fn build(parts: &[PartBuild], m: &Measure, turn: &Turn, has_body: boo
     }));
     for id in WarpId::TURNS {
         let family = id.family().expect("head warps have a family");
-        tree.warp(id, Some(HEAD), parts, m, Layout::Grid(turn.grid(family)), |points| vec![turn.morph(family, points)]);
+        tree.warp(id, Some(HEAD), parts, m, turn.grid(family), |points| vec![turn.morph(family, points)]);
     }
     tree
-}
-
-/// How a warp's lattice is cut: about so many cells per `hh` over its rect,
-/// or on a fixed grid (its rect grown to whole cells of it).
-enum Layout {
-    Cells(Lattice),
-    Grid(Grid),
 }
 
 impl Tree {
@@ -104,27 +96,17 @@ impl Tree {
         parent: Option<&str>,
         parts: &[PartBuild],
         m: &Measure,
-        layout: Layout,
+        grid: Grid,
         morphs: impl FnOnce(&[[f32; 2]]) -> Vec<Morph>,
     ) {
         let Some(rect) = parts.iter().filter(|p| p.warp == id).map(reach).reduce(Bounds::union) else {
             return;
         };
-        let mut rect = rect.grow(WARP_GROW * m.hh);
-        let (cols, rows) = match layout {
-            Layout::Cells(Lattice::Fixed(c, r)) => (c, r),
-            Layout::Cells(Lattice::ByHead(cells)) => {
-                let cell = m.hh / cells.per_hh;
-                (cells_for(rect.w(), cell, cells.min, cells.max), cells_for(rect.h(), cell, cells.min, cells.max))
-            }
-            Layout::Grid(grid) => {
-                // Whole cells of the grid, so the control points sit on it.
-                let (x0, cols) = grid.span(0, rect.x0, rect.x1);
-                let (y0, rows) = grid.span(1, rect.y0, rect.y1);
-                rect = Bounds::new(x0, y0, x0 + f32::from(cols) * grid.cell, y0 + f32::from(rows) * grid.cell);
-                (cols, rows)
-            }
-        };
+        let rect = rect.grow(WARP_GROW * m.hh);
+        // Whole cells of the grid, so the control points sit on it.
+        let (x0, cols) = grid.span(0, rect.x0, rect.x1);
+        let (y0, rows) = grid.span(1, rect.y0, rect.y1);
+        let rect = Bounds::new(x0, y0, x0 + f32::from(cols) * grid.cell, y0 + f32::from(rows) * grid.cell);
         let mut warp = WarpDeformer {
             id: id.id().to_owned(),
             parent: parent.map(str::to_owned),

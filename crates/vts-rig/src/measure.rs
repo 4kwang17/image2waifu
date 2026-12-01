@@ -157,6 +157,9 @@ pub(crate) struct Measure {
     pub root_y: [Option<f32>; 2],
     /// Half the face's widest row above the ears.
     pub head_half_w: f32,
+    /// Half the body's opaque span on the shoulders' row (half the face's
+    /// width without a body).
+    pub torso_half_w: f32,
     pub head: Head,
 }
 
@@ -197,6 +200,10 @@ impl Measure {
         };
         let shoulder_y =
             layers.get(Role::Body).and_then(|l| shoulder(l.img, l.crop, SHOULDER_SPAN * face_w)).unwrap_or(fallback);
+        let torso_half_w = layers
+            .get(Role::Body)
+            .and_then(|l| widest_row(l.img, l.crop, shoulder_y, shoulder_y + 1.0))
+            .map_or(face_w / 2.0, |w| w / 2.0);
         // The head: the face's widest row above the ears (a face too short
         // for that band falls back to most of its box), centred between its
         // top and the chin.
@@ -237,6 +244,7 @@ impl Measure {
             shoulder_y,
             root_y,
             head_half_w,
+            torso_half_w,
             head,
         })
     }
@@ -279,6 +287,7 @@ impl Measure {
         }
         if self.body.is_some() {
             out.push(("shoulder_y", self.shoulder_y));
+            out.push(("torso_half_w", self.torso_half_w));
         }
         for (name, root) in [("root_y_L", self.root_y[0]), ("root_y_R", self.root_y[1])] {
             if let Some(y) = root {
@@ -423,10 +432,10 @@ fn chin(img: &RgbaImage, face: Bounds, axis_x: f32, band: f32) -> Option<f32> {
 }
 
 /// The widest span, leftmost to rightmost opaque pixel, of the rows of
-/// `img` from `top` to `bottom` within `face`'s columns; `None` when no row
+/// `img` from `top` to `bottom` within `cols`' columns; `None` when no row
 /// there has one.
-fn widest_row(img: &RgbaImage, face: Bounds, top: f32, bottom: f32) -> Option<f32> {
-    let (x0, x1) = (face.x0 as u32, (face.x1 as u32).min(img.width()));
+fn widest_row(img: &RgbaImage, cols: Bounds, top: f32, bottom: f32) -> Option<f32> {
+    let (x0, x1) = (cols.x0 as u32, (cols.x1 as u32).min(img.width()));
     let rows = top.max(0.0) as u32..(bottom.min(img.height() as f32).max(0.0) as u32);
     rows.filter_map(|y| {
         let left = (x0..x1).find(|&x| opaque(img, x, y))?;

@@ -7,7 +7,7 @@ use vts_layers::{LayerSet, Role, Side};
 use vts_model::{Deformer, Model, Morph, param};
 
 use super::*;
-use crate::profile::{BODY_MOTIONS, BREATH_HEAD_SHARE};
+use crate::profile::{BODY_FOLLOW_ROLL, BODY_MOTIONS, BODY_ROLL_DEG, BREATH_HEAD_SHARE, head_roll};
 
 pub(crate) const W: u32 = 400;
 pub(crate) const H: u32 = 480;
@@ -248,14 +248,15 @@ fn the_head_rolls_about_the_chin() {
 }
 
 /// Where a 14° world roll at `AngleZ` 30 takes `p` that first hangs back
-/// by `g` of it about `hang`: with a body the head turns 12.8° about the
-/// chin and the upper body 1.2° about the canvas bottom; without, the head
+/// by `g` of it about `hang`: with a body the head turns 12.5° about the
+/// chin and the upper body 1.5° about the canvas bottom; without, the head
 /// all 14°.
 fn rolled(p: [f32; 2], chin: [f32; 2], body: bool, hang: [f32; 2], g: f32) -> [f32; 2] {
     let p = vts_engine::Affine::about(hang, -14.0 * g, [0.0, 0.0], 1.0).apply(p);
-    let head = if body { 12.8 } else { 14.0 };
-    let p = vts_engine::Affine::about(chin, head, [0.0, 0.0], 1.0).apply(p);
-    if body { vts_engine::Affine::about([chin[0], H as f32], 1.2, [0.0, 0.0], 1.0).apply(p) } else { p }
+    let follow = BODY_FOLLOW_ROLL * BODY_ROLL_DEG;
+    assert!((head_roll(body) + if body { follow } else { 0.0 } - 14.0).abs() < 1e-5);
+    let p = vts_engine::Affine::about(chin, head_roll(body), [0.0, 0.0], 1.0).apply(p);
+    if body { vts_engine::Affine::about([chin[0], H as f32], follow, [0.0, 0.0], 1.0).apply(p) } else { p }
 }
 
 #[test]
@@ -598,22 +599,30 @@ fn every_child_point_lies_inside_its_warp_at_every_key() {
 
 #[test]
 fn the_body_warp_top_rows_move_with_the_upper_body() {
+    // On the axis at or above the shoulders (w = 1) the body's field is the
+    // neck's motion, which upper_body (the head) takes rigidly: the neck and
+    // the chin move together. Off the axis the twist turns the torso on its
+    // cylinder, so the rows are not rigid there.
     let Rigged { model, report } = rigged(&full_set());
     let Some(Deformer::Warp(body)) = model.deformer("body_warp") else { panic!("no body_warp") };
     let Some(Deformer::Rotation(upper)) = model.deformer("upper_body") else { panic!("no upper_body") };
-    let shoulder = report.measurements["shoulder_y"];
-    // Control points at or above the shoulders have w = 1.
+    let (shoulder, axis_x) = (report.measurements["shoulder_y"], report.measurements["axis_x"]);
+    let cols = usize::from(body.cols) + 1;
     let top: Vec<usize> = (0..body.point_count())
-        .filter(|&i| body.rest_point(0, (i / (usize::from(body.cols) + 1)) as u16)[1] <= shoulder)
+        .filter(|&i| {
+            let p = body.rest_point((i % cols) as u16, (i / cols) as u16);
+            p[1] <= shoulder && (p[0] - axis_x).abs() < 1e-3
+        })
         .collect();
-    assert!(!top.is_empty());
-    assert_eq!(body.morphs.len(), BODY_MOTIONS.len());
+    assert!(top.len() >= 2, "the lattice has a column on the axis");
+    // One morph per motion, then the neck's follow of the head.
+    assert_eq!(body.morphs.len(), BODY_MOTIONS.len() + 1);
+    assert_eq!(upper.morphs.len(), BODY_MOTIONS.len());
     for (bm, um) in body.morphs.iter().zip(&upper.morphs) {
         assert_eq!(bm.axes, um.axes);
         let share = if bm.axes[0].param == param::BREATH { BREATH_HEAD_SHARE } else { 1.0 };
         for (bk, uk) in bm.keys.iter().zip(&um.keys) {
             for &i in &top {
-                let cols = usize::from(body.cols) + 1;
                 let p = body.rest_point((i % cols) as u16, (i / cols) as u16);
                 let affine = vts_engine::Affine::about(upper.pivot, uk.angle, uk.offset, uk.scale);
                 let q = affine.apply(p);
@@ -623,6 +632,74 @@ fn the_body_warp_top_rows_move_with_the_upper_body() {
                     assert!((head[k] - warp[k] * share).abs() < 0.02, "{}: {head:?} vs {warp:?}", bm.axes[0].param);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn the_body_twists_leans_and_breathes_visibly_and_its_cut_bottom_stays() {
+    // Regression: the body barely moved (a 0.10 hh slide at BodyAngleX 10,
+    // 6 px of breath). Now the chest turns on a cylinder, the lean rolls it
+    // about the canvas bottom, and the cut bottom stays on the frame.
+    let Rigged { model, report } = rigged(&full_set());
+    let rig = Rig::new(model).unwrap();
+    let hh = report.measurements["hh"];
+    let rest = pose(&rig, &[]);
+    let body = |f: &Frame| part_points(&rig, f, "body").to_vec();
+    let base = body(&rest);
+    let top = base.iter().enumerate().min_by(|a, b| a.1[1].total_cmp(&b.1[1])).unwrap().0;
+    for (id, v, least) in
+        [(param::BODY_ANGLE_X, 10.0, 0.1), (param::BODY_ANGLE_Z, -10.0, 0.1), (param::BODY_ANGLE_Y, -10.0, 0.07)]
+    {
+        let moved = body(&pose(&rig, &[(id, v)]));
+        let d = [moved[top][0] - base[top][0], moved[top][1] - base[top][1]];
+        assert!(d[0].hypot(d[1]) > least * hh, "{id} {v}: the neck moved {d:?}");
+        for (r, q) in base.iter().zip(&moved) {
+            if r[1] >= H as f32 - 0.01 {
+                assert!((q[1] - r[1]).abs() < 0.01 && (q[0] - r[0]).abs() < 0.01, "{id}: cut bottom {r:?} -> {q:?}");
+            }
+        }
+    }
+    // The twist turns the chest more than the shoulders' ends move.
+    let twisted = body(&pose(&rig, &[(param::BODY_ANGLE_X, 10.0)]));
+    let dx = |i: usize| twisted[i][0] - base[i][0];
+    let row: Vec<usize> = (0..base.len()).filter(|&i| (base[i][1] - base[top][1]).abs() < 1.0).collect();
+    let middle = row.iter().copied().min_by(|&a, &b| (base[a][0] - 200.0).abs().total_cmp(&(base[b][0] - 200.0).abs()));
+    assert!(dx(middle.unwrap()) > 0.0);
+    let breath = body(&pose(&rig, &[(param::BREATH, 1.0)]));
+    assert!(base[top][1] - breath[top][1] > 0.025 * hh, "the breath lifts the neck");
+}
+
+#[test]
+fn a_body_cut_by_a_side_of_the_frame_stays_on_it() {
+    // Regression (rig.md 6 had it deferred): silver's hand and lantern, cut
+    // by the right edge, moved in from it on a lean or a twist.
+    let mut set = full_set();
+    set.insert(
+        Role::Body,
+        layer(|i| {
+            rect(i, 175, 290, 225, 370, SKIN);
+            rect(i, 40, 360, W, H, [40, 40, 60, 255]);
+        }),
+    )
+    .unwrap();
+    let Rigged { model, .. } = rigged(&set);
+    let rig = Rig::new(model).unwrap();
+    let rest = pose(&rig, &[]);
+    let edge: Vec<usize> = (0..part_points(&rig, &rest, "body").len())
+        .filter(|&i| part_points(&rig, &rest, "body")[i][0] >= W as f32 - 0.01)
+        .collect();
+    assert!(!edge.is_empty());
+    for values in [
+        vec![(param::BODY_ANGLE_Z, 10.0)],
+        vec![(param::BODY_ANGLE_Z, -10.0)],
+        vec![(param::BODY_ANGLE_X, -10.0), (param::ANGLE_X, -30.0)],
+        vec![(param::BODY_ANGLE_X, 10.0), (param::BODY_ANGLE_Z, 10.0), (param::BREATH, 1.0)],
+    ] {
+        let moved = pose(&rig, &values);
+        for &i in &edge {
+            let (r, q) = (part_points(&rig, &rest, "body")[i], part_points(&rig, &moved, "body")[i]);
+            assert!((q[0] - r[0]).abs() < 0.02, "{values:?}: {r:?} -> {q:?}");
         }
     }
 }

@@ -18,13 +18,11 @@
 
 use vts_model::{Morph, MorphKey, param};
 
-use crate::body::{body_pivot, weight};
+use crate::body::{Torso, body_pivot, motions};
 use crate::geom::{rotate_about, rotation_offset};
 use crate::measure::Measure;
 use crate::motions::axis;
-use crate::profile::{
-    BODY_MOTIONS, HEAD_STOPS, PIN_BODY_ROLL_STOPS, PIN_PAIR_MIN, PIN_ROLL_STOPS, ROLL_DEG, head_roll,
-};
+use crate::profile::{HEAD_STOPS, PIN_BODY_ROLL_STOPS, PIN_PAIR_MIN, PIN_ROLL_STOPS, ROLL_DEG, head_roll};
 use crate::turn::{Family, Turn};
 
 /// The turn warp is inverted by fixed-point iteration until a step moves
@@ -38,6 +36,7 @@ const UNHEAD_MAX_STEPS: usize = 64;
 pub(crate) struct Pin<'a> {
     pub m: &'a Measure,
     pub turn: &'a Turn,
+    pub torso: &'a Torso<'a>,
     pub family: Family,
     pub has_body: bool,
 }
@@ -94,36 +93,28 @@ struct Channel {
 
 impl Pin<'_> {
     fn motions(&self) -> impl Iterator<Item = &'static crate::profile::BodyMotion> + '_ {
-        BODY_MOTIONS.iter().filter(|b| self.has_body || b.without_body)
+        motions(self.has_body)
     }
 
     /// `upper_body`'s angle and offset at `pose`.
     fn upper(&self, pose: &Pose) -> (f32, [f32; 2]) {
         let (mut angle, mut offset) = (0.0, [0.0f32; 2]);
         for b in self.motions() {
-            let r = (b.at)(pose.get(b.param));
-            angle += r.angle * b.head_share;
-            offset[0] += r.offset[0] * self.m.hh * b.head_share;
-            offset[1] += r.offset[1] * self.m.hh * b.head_share;
+            let k = self.torso.upper_key(&(b.at)(pose.get(b.param)), b.head_share);
+            angle += k.angle;
+            offset = [offset[0] + k.offset[0], offset[1] + k.offset[1]];
         }
         (angle, offset)
     }
 
-    /// Where the body (`body_warp`, by its row weight) takes `p` at `pose`;
-    /// without a body nothing below moves, so `p` stays.
+    /// Where the body (`body_warp`, as the engine evaluates it) takes `p` at
+    /// `pose`; without a body nothing below moves, so `p` stays.
     fn body(&self, p: [f32; 2], pose: &Pose) -> [f32; 2] {
         if !self.has_body {
             return p;
         }
-        let w = weight(self.m, p[1]);
-        let mut q = p;
-        for b in self.motions() {
-            let r = (b.at)(pose.get(b.param));
-            let turn = rotation_offset(p, body_pivot(self.m), r.angle * w);
-            q[0] += w * r.offset[0] * self.m.hh + turn[0];
-            q[1] += w * r.offset[1] * self.m.hh + turn[1];
-        }
-        q
+        let d = self.torso.field(p, true, |id| pose.get(id));
+        [p[0] + d[0], p[1] + d[1]]
     }
 
     /// The point the head chain maps onto `q` at `pose`.
@@ -212,7 +203,7 @@ impl Pin<'_> {
             channel(param::ANGLE_Y, &HEAD_STOPS[..]),
             channel(param::ANGLE_Z, &HEAD_STOPS[..]),
         ];
-        for b in self.motions().filter(|b| b.param != param::ANGLE_X && b.param != param::ANGLE_Z) {
+        for b in self.motions().filter(|b| !is_head(b.param)) {
             out.push(channel(b.param, b.stops));
         }
         if !own.sway_at_one.is_empty() {
@@ -274,7 +265,7 @@ impl Pin<'_> {
             keys: stops.iter().map(|&v| key(at(&Pose::of(&[(id, v)]), true))).collect(),
         };
         out.push(single(param::ANGLE_Z, &PIN_ROLL_STOPS));
-        for b in self.motions().filter(|b| b.param != param::ANGLE_X && b.param != param::ANGLE_Z) {
+        for b in self.motions().filter(|b| !is_head(b.param)) {
             let stops = if b.param == param::BODY_ANGLE_Z { &PIN_BODY_ROLL_STOPS[..] } else { b.stops };
             out.push(single(b.param, stops));
         }
@@ -329,6 +320,12 @@ impl Pin<'_> {
     }
 }
 
+/// The head's angles: the pin answers them with its own morphs (the body
+/// follows them too, but they are not body parameters).
+fn is_head(id: &str) -> bool {
+    id == param::ANGLE_X || id == param::ANGLE_Y || id == param::ANGLE_Z
+}
+
 #[cfg(test)]
 mod tests {
     use vts_layers::Role;
@@ -348,7 +345,8 @@ mod tests {
         let layers = Layers::collect(&set, &mut dropped).unwrap();
         let m = Measure::new(&layers).unwrap();
         let turn = Turn::new(&m);
-        let pin = Pin { m: &m, turn: &turn, family: Family::HairFront, has_body: true };
+        let torso = Torso::new(&m, &turn, [false, false]);
+        let pin = Pin { m: &m, turn: &turn, torso: &torso, family: Family::HairFront, has_body: true };
         let mut worst = 0.0f32;
         for ax in [-30.0, 30.0] {
             for ay in [-30.0, 0.0, 30.0] {

@@ -137,6 +137,7 @@ pub(crate) struct Context<'a> {
     pub layers: &'a Layers<'a>,
     pub m: &'a Measure,
     pub turn: &'a Turn,
+    pub torso: &'a crate::body::Torso<'a>,
     pub has_body: bool,
 }
 
@@ -202,7 +203,7 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
     // the bottom would turn the ramp over, so it stays above it).
     let pin = |part: &mut PartBuild, pin_top: f32, own: Own<'_>| {
         let family = part.warp.family().expect("hair hangs from a head warp");
-        let pin = Pin { m, turn: cx.turn, family, has_body: cx.has_body };
+        let pin = Pin { m, turn: cx.turn, torso: cx.torso, family, has_body: cx.has_body };
         let top = pin_top.min(m.height - 1.0);
         let share = |y: f32| if bottom_cut { smoothstep(top, m.height, y) } else { 0.0 };
         let morphs = pin.morphs(&part.pos, &own, share, side);

@@ -646,7 +646,7 @@ with brows; cheek with blush; body angles with a body; `HairFront` with
 Deformers, parents first:
 
 ```
-body_warp       warp      root        members: body, arm_L/R          body motion (3.7)                     [body]
+body_warp       warp      root        members: body, arm_L/R          body motion (3.7), grid hh/8          [body]
 upper_body      rotation  root        pivot (axis_x, H)               carries everything above the neck (3.7)
 └ head          rotation  upper_body  pivot (axis_x, chin_y)          AngleZ roll (3.5)
   ├ face_turn        warp  head       members: face, blush_L/R                grid hh/10
@@ -664,7 +664,8 @@ upper_body      rotation  root        pivot (axis_x, H)               carries ev
 engine sends every point through every ancestor (2.4), so a head inside the
 body's lattice would be bent by the body's vertical gradient (the breath, the
 shoulders' fade). Instead `upper_body` repeats, as one rigid transform, what
-`body_warp` does at its top rows, and the head hangs from that. Without a body
+`body_warp` does at the neck (the axis on its top rows, 3.7), and the head
+hangs from that. Without a body
 there is no `body_warp`, and `upper_body` keeps only the breath. Without
 `hair_front`, side locks hang from `face_turn`.
 
@@ -934,35 +935,73 @@ hair's turn as per-vertex morphs; switch to that if it shows.
 
 ### 3.7 Body, breath and physics
 
+*(Revised after the first visual review: the body barely moved, a
+`0.10·hh` slide at `BodyAngleX ±10`, `0.03·hh` of breath, and nothing in
+the idle drove it.)*
+
 `body_warp` follows 3.4 (its members have no morphs, so its rect is their
-crops plus `0.05·hh`); cells `hh/4` (2..8). Control-point weight `w(y) = 1` at or above `shoulder_y`, else
+crops plus `0.05·hh`), on a grid of cells `hh/8` through `(axis_x, H)`, so
+a cut bottom lies on a grid row and the field the engine evaluates is known
+in advance (`Torso::field`, which the frame pin rests hair on). Row weight
+`w(y) = 1` at or above `shoulder_y`, else
 `1 − smoothstep(shoulder_y, body_bottom, y)`, 0 from `body_bottom` down, so a
-waist cut at the canvas edge stays put. `body_bottom` is the last lattice row
+waist cut at the canvas edge stays put. `body_bottom` is the last grid row
 at or above the crop's bottom, not the bottom itself: a vertex on the cut
 lies in the cell below that row and blends it, so a moving row there lifted
-the cut half a pixel. (The frame pin's `B` eases to the crop's bottom; both
-are 0 on the cut.) Morphs, key at `v`:
+the cut half a pixel.
 
-| parameter, stops | `body_warp` control point `p` | `upper_body` key |
+Each body motion is stated once (`BODY_MOTIONS`) as a pose at a key: a
+slide (hh), a lean (degrees about `(axis_x, H)`), a twist and a chest
+widening. At control point `p` it moves `body_warp` by `w(y)` of it:
+
+- **twist** by `ψ` degrees: the torso is a cylinder about the axis, of
+  half-width `torso_half_w` (half the body's opaque span on the shoulders'
+  row) and depth `0.5·torso_half_w`, its depth across the head's surface
+  profile `g` (3.5); `dx = (x − axis_x)·(cos ψ − 1) + depth·g(|x − axis_x|/half)·sin ψ`,
+  past `1.3` half-widths as the edge (bounded). The chest turns, the
+  shoulders' ends barely move.
+- **lean**: the rotation of `p` about `(axis_x, H)` by `w·angle`.
+- **slide** `w·offset·hh`; **widen** `w·k·(x − axis_x)`.
+- A body cut by the canvas's left or right edge (any of `body`, `arm_*`
+  reaching it) is held there *(was deferred: silver's hand and lantern moved
+  in from its right edge by 20 px at `BodyAngleX ±10` and 49 px with every
+  angle at its extreme)*: `dx` is scaled by `1 − side(x)`, `side` rising
+  from 0 at `FRAME_SIDE_BAND` hh in to 1 one grid cell in from the edge (a
+  vertex on the edge then blends two held control points). Moving along
+  the edge shows no gap and is kept. Silver's cut side now stays within
+  2.4 px at every corner of the head, body, eye and mouth parameters.
+
+`upper_body`, which carries the head, takes at each key the motion of the
+neck, the axis on the shoulders' row, where `w = 1`: the slide plus the
+twist's `depth·sin ψ`, and the lean as its angle, at the head's share. So
+the neck and the chin always move together.
+
+| parameter, stops | pose at `v` | head share |
 |---|---|---|
-| `Breath [0, 1]` | `dy = −v·0.03·hh·w` | offset `(0, −v·0.02·hh)` (the head lifts ⅔ as much) |
-| `BodyAngleX [-10, 0, 10]` | `dx = (v/10)·0.10·hh·w` | offset `((v/10)·0.10·hh, 0)` |
-| `BodyAngleY [-10, 0, 10]` | `dy = −(v/10)·0.06·hh·w` | offset `(0, −(v/10)·0.06·hh)` |
-| `BodyAngleZ [-10, 0, 10]` | rotate `p` about `(axis_x, H)` by `(v/10)·4°·w` | angle `(v/10)·4°` |
-| `AngleX [-30, 0, 30]` | `dx = (v/30)·0.03·hh·w` (the body follows the head) | offset `((v/30)·0.03·hh, 0)` |
-| `AngleZ [-30, 0, 30]` | rotate by `(v/30)·1.2°·w` about `(axis_x, H)` | angle `(v/30)·1.2°` |
+| `Breath [0, 1]` | slide `(0, −0.03·v)`, widen `0.015·v` | ⅔ |
+| `BodyAngleX [-10, 0, 10]` | twist `(v/10)·10°` | 1 |
+| `BodyAngleY [-10, 0, 10]` | slide `(0, −(v/10)·0.08)` (− bows) | 1 |
+| `BodyAngleZ [-10, 0, 10]` | lean `(v/10)·5°` | 1 |
+| `AngleX [-30, 0, 30]` | twist `(v/30)·0.35·10°` (the body follows the head) | 1 |
+| `AngleY [-30, 0, 30]` | slide `(0, −(v/30)·0.25·0.08)` | 1 |
+| `AngleZ [-30, 0, 30]` | lean `(v/30)·0.3·5°` | 1 |
 
-Rows at `w = 1` move exactly as `upper_body` moves the head, so the neck and
-the chin stay together (the breath excepted: the neck shortens a little, as
-in Iki). Iki also narrows the turning torso by 5 %; left out for now.
+The head's own roll is then `14° − 1.5° = 12.5°` (3.5). Following the
+head's angles, the body sways with the idle's head drift (2.7); the idle has
+no body channel of its own (6).
 
-*(Revised after review.)* The two columns state one motion twice, which a
-rigger would have to keep in step by hand. So `profile.rs` states each body
-motion once, as the rigid motion of the `w = 1` rows (offset and angle per
-parameter key, plus the breath's head share of ⅔), and the rigger derives
-both the `body_warp` keys (scaled by `w`) and the `upper_body` keys from it.
-A test evaluates every key and checks that a control point at `w = 1` and a
-point riding `upper_body` move alike (the breath by its share).
+**Neck.** The neck's top follows the head: one more `body_warp` morph on
+`AngleX × AngleY` (keyed like the turn warps) moves a point by
+`0.5·smoothstep(shoulder_y, chin_y, y)` of the face's turn offset at the
+chin `(axis_x, chin_y)` (3.5), held at a cut side like the rest, so the
+neck bends under a turned or nodding chin instead of standing still under
+it. *(Iki also narrows the turning torso by 5 %; the cylinder does that.)*
+
+A test evaluates every key and checks that a control point on the axis at
+`w = 1` and a point riding `upper_body` move alike (the breath by its
+share); others check that each body motion moves the neck by at least
+`0.07`–`0.1·hh`, keeps the cut bottom on the frame, and holds a body cut by
+a side.
 
 Physics rigs (normalized: output `±1` is the full sway of 3.6, so Iki's scales
 divide by its ±20 sway range):
@@ -1065,7 +1104,7 @@ sides.
   body, eye and mouth parameters crossed with every other parameter at its
   min, default and max (1536 poses), assert finite output, no folds at any
   of those poses (the fold check's triangle test, not just its own poses),
-  hair cut by the frame within 1 px of the bottom and 4 px of a side there,
+  hair and the body cut by the frame within 1 px of the bottom and 4 px of a side there,
   and within 0.5 px of the bottom and 1 px of a side between the rolls'
   keys and at every pair of pin parameters at their ends; exactly the
   expected warnings (none for the sample, the nose box for silver, from
@@ -1432,11 +1471,13 @@ per-part tint and blend modes, multi-segment pendulum physics, arm roles and
 poses (with rigid-frame rotations under warps, 2.4), `mouth_open` / lip-set
 roles, eyewear, vowel mouth shapes, a binary container format.
 
-Frame cuts beyond hair (3.5): a side hold for a body and arms cut by a side
-of the frame (silver's body moves in from its right edge by about 20 px at
-`BodyAngleX ±10` and 49 px with every angle at its extreme), and a hold for
-parts cut by the canvas top (tall hair, an ahoge or a hat; looking down
-moves the plate 0.18 hh).
+Frame cuts beyond hair and the body (3.5, 3.7): a hold for parts cut by the
+canvas top (tall hair, an ahoge or a hat; looking down moves the plate
+about 0.15 hh). A body channel in the idle (2.7): the body follows the
+head's drift through the rig (3.7), but a sway of its own needs a field in
+`IdleChannels`, which hosts construct and match exhaustively (the viewer
+does), so adding one is a breaking change for them; left for the viewer's
+next change.
 
 Layer mapping (3.1): nose or mouth shading that See-through also left baked
 into `face.png` makes the matte fade the feature there, so the shading stays

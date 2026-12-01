@@ -141,7 +141,13 @@ pub fn rig(layers: &LayerSet, options: &Options) -> Result<Rigged, RigError> {
     let turn = turn::Turn::new(&m);
     // A body layer always meshes: its crop box holds paint.
     let has_body = set.has(Role::Body);
-    let context = parts::Context { layers: &set, m: &m, turn: &turn, has_body };
+    let body_crops: Vec<geom::Bounds> = [Role::Body, Role::Arm(Side::Left), Role::Arm(Side::Right)]
+        .iter()
+        .filter_map(|&r| set.get(r).map(|l| l.crop))
+        .collect();
+    let cut = [body_crops.iter().any(|c| c.x0 <= 0.5), body_crops.iter().any(|c| c.x1 >= m.width - 0.5)];
+    let torso = body::Torso::new(&m, &turn, cut);
+    let context = parts::Context { layers: &set, m: &m, turn: &turn, torso: &torso, has_body };
     let mut built = parts::build(&context, &mut report.dropped);
     // A clip mask whose layer was skipped would dangle.
     let ids: BTreeSet<String> = built.iter().map(|p| p.id.clone()).collect();
@@ -152,7 +158,7 @@ pub fn rig(layers: &LayerSet, options: &Options) -> Result<Rigged, RigError> {
 
     let sprites: Vec<atlas::Sprite> = built.iter().map(|p| p.sprite.clone()).collect();
     let atlas = atlas::pack(&sprites, scale);
-    let tree = deformers::build(&built, &m, &turn, has_body);
+    let tree = deformers::build(&built, &m, &turn, &torso, has_body);
 
     let mut model = Model::new(options.name.clone(), layers.width(), layers.height());
     model.generator = Some(format!("vts-rig {}", env!("CARGO_PKG_VERSION")));

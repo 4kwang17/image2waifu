@@ -26,7 +26,7 @@
 
 use vts_model::{Morph, MorphKey, param};
 
-use crate::geom::smoothstep;
+use crate::geom::{Grid, smoothstep};
 use crate::measure::{Head, Measure};
 use crate::motions::axis;
 use crate::profile::{
@@ -105,24 +105,6 @@ fn rotate(rel: [f32; 2], z: f32, yaw: f32, pitch: f32) -> [f32; 2] {
     let y1 = rel[1] * cp - z * sp;
     let z1 = rel[1] * sp + z * cp;
     [rel[0] * cy + z1 * sy, y1]
-}
-
-/// A turn warp's lattice: control points on `origin + cell · (i, j)`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Grid {
-    pub origin: [f32; 2],
-    pub cell: f32,
-}
-
-impl Grid {
-    /// The smallest whole-cell span of the grid holding `lo..=hi` along
-    /// axis `k`: its first line and its number of cells (at least 1).
-    pub fn span(&self, k: usize, lo: f32, hi: f32) -> (f32, u16) {
-        let o = self.origin[k];
-        let first = ((lo - o) / self.cell).floor();
-        let last = ((hi - o) / self.cell).ceil().max(first + 1.0);
-        (o + first * self.cell, (last - first) as u16)
-    }
 }
 
 /// The turn and nod fields of one head.
@@ -225,19 +207,7 @@ impl Turn {
         if a == 0.0 && b == 0.0 {
             return [0.0, 0.0];
         }
-        let g = self.grid(fam);
-        let (fx, fy) = ((p[0] - g.origin[0]) / g.cell, (p[1] - g.origin[1]) / g.cell);
-        let (i, j) = (fx.floor(), fy.floor());
-        let (s, t) = (fx - i, fy - j);
-        let at = |di: f32, dj: f32| {
-            self.offset(fam, [g.origin[0] + (i + di) * g.cell, g.origin[1] + (j + dj) * g.cell], a, b)
-        };
-        let (o00, o10, o01, o11) = (at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0));
-        [0, 1].map(|k| {
-            let top = o00[k] + (o10[k] - o00[k]) * s;
-            let bottom = o01[k] + (o11[k] - o01[k]) * s;
-            top + (bottom - top) * t
-        })
+        self.grid(fam).bilinear(p, |q| self.offset(fam, q, a, b))
     }
 
     /// The warp's turn × nod morph over its control points.

@@ -85,8 +85,9 @@ fn areas(rig: &Rig, frame: &Frame, i: usize) -> Vec<f32> {
         .collect()
 }
 
-/// A hair part's vertices on the frame: on the canvas bottom, and on a side
-/// (with that side's x).
+/// A frame-cut part's vertices on the frame (hair, held by its pin; the body
+/// and arms, by their weight and side hold): on the canvas bottom, and on a
+/// side (with that side's x).
 struct CutHair {
     part: usize,
     bottom: Vec<usize>,
@@ -106,7 +107,8 @@ impl Edges {
     fn new(rig: &Rig) -> Self {
         let (w, h) = (rig.model().canvas.width as f32, rig.model().canvas.height as f32);
         let mut parts = Vec::new();
-        for (i, part) in rig.model().parts.iter().enumerate().filter(|(_, p)| p.id.starts_with("hair")) {
+        let held = |id: &str| id.starts_with("hair") || id == "body" || id.starts_with("arm");
+        for (i, part) in rig.model().parts.iter().enumerate().filter(|(_, p)| held(&p.id)) {
             let rest = &part.mesh.positions;
             let bottom = (0..rest.len()).filter(|&k| rest[k][1] >= h - 0.01).collect();
             let sides = (0..rest.len())

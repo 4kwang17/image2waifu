@@ -86,6 +86,42 @@ pub(crate) fn rotation_offset(p: [f32; 2], pivot: [f32; 2], deg: f32) -> [f32; 2
     [q[0] - p[0], q[1] - p[1]]
 }
 
+/// A lattice laid on fixed lines: control points on `origin + cell · (i, j)`.
+/// A warp whose rect is grown to whole cells of it has its control points
+/// on the grid, so the field the engine evaluates through it, bilinear
+/// between control points, is known before the rect is (`bilinear`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Grid {
+    pub origin: [f32; 2],
+    pub cell: f32,
+}
+
+impl Grid {
+    /// The smallest whole-cell span of the grid holding `lo..=hi` along
+    /// axis `k`: its first line and its number of cells (at least 1).
+    pub fn span(&self, k: usize, lo: f32, hi: f32) -> (f32, u16) {
+        let o = self.origin[k];
+        let first = ((lo - o) / self.cell).floor();
+        let last = ((hi - o) / self.cell).ceil().max(first + 1.0);
+        (o + first * self.cell, (last - first) as u16)
+    }
+
+    /// The bilinear blend at `p` of `f` at the corners of `p`'s cell: what
+    /// a lattice on this grid whose control points move by `f` does to `p`.
+    pub fn bilinear(&self, p: [f32; 2], f: impl Fn([f32; 2]) -> [f32; 2]) -> [f32; 2] {
+        let (fx, fy) = ((p[0] - self.origin[0]) / self.cell, (p[1] - self.origin[1]) / self.cell);
+        let (i, j) = (fx.floor(), fy.floor());
+        let (s, t) = (fx - i, fy - j);
+        let at = |di: f32, dj: f32| f([self.origin[0] + (i + di) * self.cell, self.origin[1] + (j + dj) * self.cell]);
+        let (o00, o10, o01, o11) = (at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0));
+        [0, 1].map(|k| {
+            let top = o00[k] + (o10[k] - o00[k]) * s;
+            let bottom = o01[k] + (o11[k] - o01[k]) * s;
+            top + (bottom - top) * t
+        })
+    }
+}
+
 /// Cells for a span of `size` pixels at about `cell` pixels each,
 /// `min..=max` of them.
 pub(crate) fn cells_for(size: f32, cell: f32, min: u16, max: u16) -> u16 {

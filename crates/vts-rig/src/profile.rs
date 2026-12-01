@@ -79,15 +79,6 @@ pub const LIP_SNAP: f32 = 0.25;
 /// Every warp's rect is grown by this much past what its members can reach.
 pub const WARP_GROW: f32 = 0.05;
 
-/// A warp lattice: cut by `hh` or fixed.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Lattice {
-    ByHead(Cells),
-    Fixed(u16, u16),
-}
-
-pub const BODY_WARP: Lattice = Lattice::ByHead(cells(4.0, 2, 8));
-
 // --- 3.5 head turn, nod and roll -------------------------------------------
 
 /// `AngleX` / `AngleY` / `AngleZ` stops of every turn, nod and roll morph.
@@ -237,13 +228,18 @@ pub const SWAY_CURVE: f32 = 1.4;
 
 // --- 3.7 body, breath and physics -------------------------------------------
 
-/// The rigid motion of the body's top rows (`w = 1`) at one key, which both
-/// `body_warp` (scaled by `w`) and `upper_body` take: an offset in hh and a
-/// roll about `(axis_x, canvas bottom)`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Rigid {
+/// One body motion at a key (`docs/design/rig.md` 3.7): a slide (hh), a
+/// roll about `(axis_x, canvas bottom)` (degrees), a twist of the torso on
+/// its cylinder (degrees, + carries the chest to the viewer's right) and a
+/// widening of the chest (a share of each point's distance from the axis),
+/// each scaled by the row weight `w` in `body_warp`; `upper_body` (the
+/// head) takes the motion of the neck, at the axis on the shoulders' row.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BodyPose {
     pub offset: [f32; 2],
-    pub angle: f32,
+    pub roll: f32,
+    pub twist: f32,
+    pub widen: f32,
 }
 
 /// One body motion: its parameter, stops, the motion at a value, and the
@@ -252,44 +248,56 @@ pub struct Rigid {
 pub struct BodyMotion {
     pub param: &'static str,
     pub stops: &'static [f32],
-    pub at: fn(f32) -> Rigid,
+    pub at: fn(f32) -> BodyPose,
     pub head_share: f32,
     /// Whether the motion exists without a body layer (only the breath).
     pub without_body: bool,
 }
 
-const fn slide(x: f32, y: f32) -> Rigid {
-    Rigid { offset: [x, y], angle: 0.0 }
-}
-
-const fn roll(angle: f32) -> Rigid {
-    Rigid { offset: [0.0, 0.0], angle }
-}
-
-/// A breath lifts the shoulders this far, hh; the head two thirds of it.
+/// A breath lifts the shoulders this far, hh, and widens the chest by
+/// `BREATH_WIDEN`; the head rises two thirds as much.
 pub const BREATH: f32 = 0.03;
+pub const BREATH_WIDEN: f32 = 0.015;
 pub const BREATH_HEAD_SHARE: f32 = 2.0 / 3.0;
-/// `BodyAngleX` ±10 slides the upper body this far, hh.
-pub const BODY_SLIDE: f32 = 0.10;
-/// `BodyAngleY` +10 raises it this far (−10 bows it), hh.
-pub const BODY_BOW: f32 = 0.06;
-/// `BodyAngleZ` ±10 rolls it this many degrees about the canvas bottom.
-pub const BODY_ROLL_DEG: f32 = 4.0;
-/// The body follows the head's turn and roll at this share of its own.
-pub const BODY_FOLLOW: f32 = 0.3;
+/// Own: `BodyAngleX` ±10 twists the torso this far on its cylinder (less
+/// than the head turns), ...
+pub const BODY_TWIST_DEG: f32 = 10.0;
+/// ... whose depth is this share of its half-width (measured on the
+/// shoulders' row).
+pub const TORSO_DEPTH: f32 = 0.5;
+/// `BodyAngleY` +10 raises the upper body this far (−10 bows it), hh.
+pub const BODY_BOW: f32 = 0.08;
+/// `BodyAngleZ` ±10 leans it this many degrees about the canvas bottom.
+pub const BODY_ROLL_DEG: f32 = 5.0;
+/// The body follows the head's turn, nod and roll at these shares of its
+/// own twist, bow and lean, so the head's idle drift sways it too.
+pub const BODY_FOLLOW_TWIST: f32 = 0.35;
+pub const BODY_FOLLOW_BOW: f32 = 0.25;
+pub const BODY_FOLLOW_ROLL: f32 = 0.3;
+/// Own: the neck's top follows this share of the chin's turn and nod,
+/// easing to none at the shoulders.
+pub const NECK_FOLLOW: f32 = 0.5;
+/// Own: `body_warp`'s lattice is a grid of cells `hh / BODY_GRID` wide
+/// through the axis and the canvas bottom (fine enough for the twist's
+/// curve).
+pub const BODY_GRID: f32 = 8.0;
 
-pub const BODY_MOTIONS: [BodyMotion; 6] = [
+const fn slide(x: f32, y: f32) -> BodyPose {
+    BodyPose { offset: [x, y], roll: 0.0, twist: 0.0, widen: 0.0 }
+}
+
+pub const BODY_MOTIONS: [BodyMotion; 7] = [
     BodyMotion {
         param: param::BREATH,
         stops: &[0.0, 1.0],
-        at: |v| slide(0.0, -v * BREATH),
+        at: |v| BodyPose { widen: v * BREATH_WIDEN, ..slide(0.0, -v * BREATH) },
         head_share: BREATH_HEAD_SHARE,
         without_body: true,
     },
     BodyMotion {
         param: param::BODY_ANGLE_X,
         stops: &[-10.0, 0.0, 10.0],
-        at: |v| slide(v / 10.0 * BODY_SLIDE, 0.0),
+        at: |v| BodyPose { twist: v / 10.0 * BODY_TWIST_DEG, ..BodyPose::default() },
         head_share: 1.0,
         without_body: false,
     },
@@ -303,21 +311,28 @@ pub const BODY_MOTIONS: [BodyMotion; 6] = [
     BodyMotion {
         param: param::BODY_ANGLE_Z,
         stops: &[-10.0, 0.0, 10.0],
-        at: |v| roll(v / 10.0 * BODY_ROLL_DEG),
+        at: |v| BodyPose { roll: v / 10.0 * BODY_ROLL_DEG, ..BodyPose::default() },
         head_share: 1.0,
         without_body: false,
     },
     BodyMotion {
         param: param::ANGLE_X,
         stops: &HEAD_STOPS,
-        at: |v| slide(v / 30.0 * BODY_FOLLOW * BODY_SLIDE, 0.0),
+        at: |v| BodyPose { twist: v / 30.0 * BODY_FOLLOW_TWIST * BODY_TWIST_DEG, ..BodyPose::default() },
+        head_share: 1.0,
+        without_body: false,
+    },
+    BodyMotion {
+        param: param::ANGLE_Y,
+        stops: &HEAD_STOPS,
+        at: |v| slide(0.0, -v / 30.0 * BODY_FOLLOW_BOW * BODY_BOW),
         head_share: 1.0,
         without_body: false,
     },
     BodyMotion {
         param: param::ANGLE_Z,
         stops: &HEAD_STOPS,
-        at: |v| roll(v / 30.0 * BODY_FOLLOW * BODY_ROLL_DEG),
+        at: |v| BodyPose { roll: v / 30.0 * BODY_FOLLOW_ROLL * BODY_ROLL_DEG, ..BodyPose::default() },
         head_share: 1.0,
         without_body: false,
     },
@@ -326,7 +341,7 @@ pub const BODY_MOTIONS: [BodyMotion; 6] = [
 /// The head's own roll at `AngleZ` ±30: the world roll less what the body's
 /// follow already gives it.
 pub fn head_roll(has_body: bool) -> f32 {
-    if has_body { ROLL_DEG - BODY_FOLLOW * BODY_ROLL_DEG } else { ROLL_DEG }
+    if has_body { ROLL_DEG - BODY_FOLLOW_ROLL * BODY_ROLL_DEG } else { ROLL_DEG }
 }
 
 /// A physics rig of 3.7 (outputs normalized: ±1 is the full sway of 3.6, so
