@@ -90,7 +90,7 @@ cargo build --release -p vts-cli -p vts-studio      # vts-studio는 Rust 1.95 �
 vts layers from-seethrough SEE_THROUGH_출력 layers/       # See-through 출력 변환
 vts rig layers/ -o mika.vts.json                          # 자동 리깅과 보고서
 vts render mika.vts.json --sheet -o sheet.png             # 검사 포즈; --motion demo -o 폴더/ 로 GIF
-export VTS_LLM_BASE_URL=http://localhost:11434/v1 VTS_LLM_MODEL=qwen2.5vl:7b   # 또는 --base-url, --model
+export VTS_LLM_BASE_URL=http://127.0.0.1:8080/v1 VTS_LLM_MODEL=qwen3-vl-8b    # llama-server. 또는 --base-url, --model
 vts persona draft picture.png -o mika.persona.json        # 비전 LLM이 카드 초안 작성
 vts persona refine mika.persona.json --field voice.pitch --feedback "더 낮게"
 vts persona chat mika.persona.json --lang ja
@@ -99,9 +99,11 @@ vts voice say --voice voices/mika.voice.json --lang ja --text "こんにちは�
 vts project new mika/ Mika                                # 프로젝트 폴더에서 전부
 ```
 
-성격 초안에는 비전 모델이 있는 OpenAI 호환 서버가 필요합니다. 로컬의 Ollama나
-LM Studio(Qwen2.5-VL-7B 같은 7B급 모델이 초안을 잘 씁니다. 2B 모델도 되지만 고칠
-곳이 많습니다), 또는 키를 환경 변수에 넣은 클라우드 서비스를 쓰면 됩니다.
+성격 초안에는 비전 모델이 있는 OpenAI 호환 서버가 필요합니다. 로컬의 llama.cpp
+`llama-server`, Ollama, LM Studio나 키를 환경 변수에 넣은 클라우드 서비스를 쓰면
+됩니다. 로컬 초안 모델로는 Qwen3-VL-8B-Instruct(`Q4_K_M`과 `Q8_0` mmproj, GPU
+메모리 약 7GB, 설정은 [persona.md 5.2](./docs/design/persona.md))를 권합니다. 2B
+모델도 되지만 고칠 곳이 많습니다.
 목소리에는 Hugging Face 캐시에 Qwen3-TTS 체크포인트가 있어야 합니다
 (`hf download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`, 그리고
 `Qwen/Qwen3-TTS-12Hz-0.6B-Base` 또는 `-1.7B-Base`).

@@ -94,7 +94,7 @@ cargo build --release -p vts-cli -p vts-studio      # vts-studio needs Rust 1.95
 vts layers from-seethrough SEE_THROUGH_OUTPUT layers/     # map See-through's output
 vts rig layers/ -o mika.vts.json                          # auto-rig, with a report
 vts render mika.vts.json --sheet -o sheet.png             # check poses; --motion demo -o dir/ for a GIF
-export VTS_LLM_BASE_URL=http://localhost:11434/v1 VTS_LLM_MODEL=qwen2.5vl:7b   # or --base-url, --model
+export VTS_LLM_BASE_URL=http://127.0.0.1:8080/v1 VTS_LLM_MODEL=qwen3-vl-8b    # llama-server; or --base-url, --model
 vts persona draft picture.png -o mika.persona.json        # a vision LLM drafts the card
 vts persona refine mika.persona.json --field voice.pitch --feedback "lower"
 vts persona chat mika.persona.json --lang ja
@@ -104,9 +104,11 @@ vts project new mika/ Mika                                # or all of it in a pr
 ```
 
 Persona drafting needs an OpenAI-compatible server with a vision model:
-Ollama or LM Studio locally (a 7B-class model such as Qwen2.5-VL-7B drafts
-well; 2B models work but need more fixing), or a cloud provider with its key
-in an environment variable. Voices need the Qwen3-TTS checkpoints in the
+llama.cpp's `llama-server`, Ollama or LM Studio locally, or a cloud provider
+with its key in an environment variable. The recommended local drafter is
+Qwen3-VL-8B-Instruct (`Q4_K_M` with its `Q8_0` mmproj, about 7 GB of GPU
+memory; setup in [persona.md 5.2](./docs/design/persona.md)); 2B models work
+but need more fixing. Voices need the Qwen3-TTS checkpoints in the
 Hugging Face cache (`hf download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`, and
 `Qwen/Qwen3-TTS-12Hz-0.6B-Base` or `-1.7B-Base`).
 

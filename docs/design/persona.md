@@ -47,8 +47,8 @@ shape but not the rules. The fields, in file order:
 | `personality` | `traits` (3 to 8), `likes` (1 to 8), `dislikes` (1 to 8) |
 | `backstory` | a few sentences the character can talk about |
 | `appearance` | `summary`, `hair`, `eyes`, `outfit`, `accessories` (0 to 8), `apparent_age`: what the picture shows, so the character describes itself the same way every time |
-| `speech_ko` | `level` (`banmal` 반말 / `jondaetmal` 존댓말 / `mixed`), `level_note` (when each is used; required for mixed), `first_person` (나, 저, ...), `endings` (1 to 8: ~거든, ~잖아), `catchphrases` (0 to 5), `never_says` (0 to 8), `examples` (3 to 5 lines) |
-| `speech_ja` | `politeness` (`desu_masu` です・ます / `tameguchi` タメ口 / `mixed`), `politeness_note`, `first_person` (一人称), `endings` (語尾), `catchphrases` (口癖), `never_says`, `examples` (3 to 5 lines) |
+| `speech_ko` | `level` (`banmal` 반말 / `jondaetmal` 존댓말 / `mixed`), `level_note` (when each is used; required for mixed), `first_person` (the pronoun alone: 나, 저, 우리, or the character's own name), `endings` (1 to 8 sentence-final forms: ~거든, ~잖아), `catchphrases` (0 to 5), `never_says` (0 to 8), `examples` (3 to 5 lines) |
+| `speech_ja` | `politeness` (`desu_masu` です・ます / `tameguchi` タメ口 / `mixed`), `politeness_note`, `first_person` (一人称 alone: わたし, 僕, or the own name), `endings` (語尾: 〜だよ, 〜なのです), `catchphrases` (口癖), `never_says`, `examples` (3 to 5 lines) |
 | `voice` | `gender`, `age`, `pitch`, `timbre`, `pace`, `emotion`, `extra`: short English phrases (1.4) |
 | `default_language` | `ko` or `ja`: what the character speaks unless the user picks the other |
 | `expressions` | `default` (the resting expression) and, per expression (`smile`, `laugh`, `sad`, `angry`, `surprised`, `shy`, `eyes_closed`), what brings it on; empty means rarely (`laugh` came with the rig's laughing expression and may be missing from older cards) |
@@ -95,6 +95,56 @@ repair it (3.3).
   `悪口` or an idiom such as `一期一会` may be kanji alone).
 - A `mixed` level or politeness has its note.
 - Voice phrases contain no Hangul or kana.
+
+The speech rules read Korean and Japanese (`card::speech`), because a
+model misreads these fields in ways the rules above let through
+(Qwen3-VL-8B's first cards, 5.2: `저는 에리나예요` and `私はエリナです` as
+the first person, `잘 자요!` as an ending, `banmal` over lines that all end
+in ~요):
+
+- **First person: the pronoun alone** (나, 저, 우리, 이 몸; わたし, あたし,
+  僕, うち) or the character's own name (`name.ko`; `name.ja` or
+  `ja_reading`), which may be of any length. Rejected: a particle after it
+  (`나는`, `내가`, `私は`, `ルナが`; 는 after any word, 은/을/를/의 after two
+  syllables or more, the others only after a known pronoun or the name,
+  since names end in them: 지은, 가을, 유이, 아오이, 베가, いろは, あやの), a
+  copula or sentence end (`저예요`, `루나입니다`, `ルナです`, `ぼくだよ`),
+  spaces (but `이 몸`, `이 언니`: 이 and one short word), sentence
+  punctuation, quotes, and more than 6 characters (`limits::
+  FIRST_PERSON_CHARS`: わたくし and それがし are four, 이 언니 four). A
+  `banmal` speaker says 나 (우리), not the humble 저 (저희) of 존댓말. The
+  message shows the fix (`write the pronoun alone, without a particle: 나,
+  not 나는`) only when it is a known pronoun or the name found in the
+  value; otherwise it names the usual ones (`such as 나 or 저 or the
+  character's own name`): a word taken out of a sentence and offered as
+  the fix (`오늘은`, `今日`) was copied back by the model, and passed.
+- **Endings are short sentence-final forms**, not sentences: no spaces, no
+  sentence punctuation (`! ? . 。！？ …`), at most 4 syllables after an
+  optional `~` in Korean (`ENDING_KO_CHARS`: ~더랍니다, ~사옵니다 and
+  ~더라고요 are four; five is a verb with its ending, ~하겠습니다) and 6
+  kana after `〜` in Japanese (`ENDING_JA_CHARS`: 〜でございます is six).
+  `おやすみです` is six kana with no mark, so punctuation is what gives such
+  a sentence away; the message asks for the form without spaces or
+  punctuation and does not offer the stripped value as the fix.
+- **The lines speak the level.** For `banmal` / `jondaetmal` and
+  `tameguchi` / `desu_masu`, most of the example lines, catchphrases and
+  endings must not speak the other one. A line is read by the last word of
+  its last sentence, after trailing punctuation, closing quotes and `ㅋㅋ`,
+  walking back over a vocative or interjection after a comma
+  (`안녕하세요, 여러분!` reads 안녕하세요). Polite: 해요체 and 하십시오체 (~요,
+  ~죠, ~ㅂ니다, ~ㅂ니까, ~십시오, ~ㅂ시다; 아니다 and 하니까 are plain); です,
+  ます, ました, ません, でしょう, ましょう, ください and their question forms,
+  with any sentence-final particle after them (ですね, ますわ, ですの). Plain:
+  an open ㅏ/ㅓ/ㅐ/ㅕ/ㅘ/ㅝ syllable (해체: 좋아, 해, 뭐) or a 반말 ending (지,
+  네, 거든, 다, 자, 니, 군, 걸, ...); a Japanese dictionary, past, adjective
+  or て form, だ, じゃん, or a sentence-final particle straight after a word.
+  What cannot be read counts for nothing: an interjection alone (응, 아,
+  はい, あの), laughter, a noun or name, a set phrase used in both
+  (おやすみなさい, ごめんなさい), `〜っす`. An issue needs at least two read
+  entries in the other register and more of them than in the card's own,
+  and is reported at the list (`speech_ko.examples`), so a repair rewrites
+  the lines to the level, which stays as the model chose it. `mixed` takes
+  anything.
 
 ### 1.3 Versioning
 
@@ -270,7 +320,10 @@ expressions. It is strict (every property required, no others), with list
 counts as `minItems`/`maxItems` and enum values for the levels and the
 resting expression; each property's description says what to write and in
 which language. Lengths and scripts are left to validation (strict mode
-does not take `maxLength`).
+does not take `maxLength`). The speech fields say what 1.2 checks, with a
+right and a wrong example: the pronoun alone (`나, not 나는 or 내가`),
+endings as short forms in the level (`~요, not 잘 자요!`), and what the
+lines end in at each level.
 
 ### 3.2 Tidying
 
@@ -297,7 +350,18 @@ those fields (`Schema::prune`), nested as in the card. The prompt shows the
 card with those fields replaced by `<to rewrite>` (a small model copies a
 broken value it can see), lists the issues, and restates the language of
 each section involved (Korean only, Japanese only with no Korean, English
-voice phrases). The picture goes along only when an `appearance` field is
+voice phrases). While one language's spoken fields (endings, catchphrases,
+examples) are rewritten, the other language's are shown as `<not shown>`:
+Qwen3-VL-8B translated them back, with their politeness (a `banmal`
+card's lines came back in the Japanese lines' です・ます, two rounds
+running) and their script (Korean endings `かな`, `ね`). A level issue asks
+for each line whole, with the rule and no words to copy ("rewrite each
+line as a full, natural line in 반말, as said to a close friend: drop the
+polite 요 and ~습니다 from every sentence, keep everything else"): told only
+to write 반말 the 8B gave the same polite lines back, and given word pairs
+(`준비했어요 → 준비했어`) it returned the pairs as the lines (`재밌었어`,
+`만나`). The polite catchphrases are rewritten in the same round, since the
+lines copied their level from them. The picture goes along only when an `appearance` field is
 broken. The new fields are tidied and put in place; everything else is
 untouched. A field the reply leaves out keeps its value and its issue (an
 unknown enum value was filled in with a valid one only so the card reads;
@@ -322,8 +386,9 @@ list entry gets its list's description and is tidied as the list's
 entries are (a spoken line loses emoji and wrapping quotes). The reply is
 tidied, spliced in at `path`, and checked: every issue within `path`, and
 every issue elsewhere that the card did not have before (a level set to
-`mixed` while its note is empty, a line that now repeats a later one), so
-a valid card stays valid. Rules an unfinished card already broke elsewhere
+`mixed` while its note is empty, a level the lines do not speak, a line
+that now repeats a later one), so a valid card stays valid: to change the
+level, rewrite the whole section. Rules an unfinished card already broke elsewhere
 are not this call's business. If it breaks rules, or is the old value
 handed back, the model gets one more turn with the reasons (an issue
 outside `path` is marked so, with the hint that rewriting the whole
@@ -534,9 +599,9 @@ a black-haired girl in glasses, drafted in Japanese):
   unchanged answer gets one retry, 3.4); it wrote `（笑）` in Japanese
   replies (so short asides are dropped, 4.4).
 - It misreads colours (silver hair as blonde or white, violet eyes as
-  teal) and its lines are plain: the review loop is needed, and refine
-  fixed the hair. A 7B-class vision model (Qwen2.5-VL-7B, Gemma 3 12B) or a
-  cloud model is the recommended drafter.
+  teal, the lantern as a "bronze net") and its lines are plain: the review
+  loop is needed, and refine fixed the hair. Qwen3-VL-8B-Instruct is the
+  recommended local drafter now (5.2), a cloud model the alternative.
 - Through `vts` (the integration run, same server and picture): `vts
   persona draft` gave a valid card in 21 s with no repair round (the eyes
   violet this time, the hair "white"); `refine --field speech_ko.examples`
@@ -549,6 +614,44 @@ a black-haired girl in glasses, drafted in Japanese):
   valid on the next try. The 2B model also wrote one card's `concept` in
   English although the card is Korean: descriptive text is not
   script-checked (6).
+
+### 5.2 Live check (Qwen3-VL-8B-Instruct): the recommended local drafter
+
+Qwen3-VL-8B-Instruct, the `Q4_K_M` weights and the `Q8_0` mmproj from the
+official `Qwen/Qwen3-VL-8B-Instruct-GGUF` repository, served by llama.cpp's
+`llama-server` (b12894):
+
+```sh
+llama-server -m Qwen3VL-8B-Instruct-Q4_K_M.gguf --mmproj mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf \
+  --alias qwen3-vl-8b -ngl 99 -c 8192 --jinja        # then --base-url http://127.0.0.1:8080/v1 --model qwen3-vl-8b
+```
+
+It takes about 7.1 GB of GPU memory with `-c 8192` on the RTX 5070 laptop
+(8 GB) and answers `json_schema` with constrained decoding. A draft took
+18 to 34 s including its repair rounds (24 to 31 s for most), on the same
+two pictures as 5.1.
+
+- It reads pictures far better than the 2B: the glowing lantern in most
+  drafts, and the hair as silver (or, for its lavender sheen, light purple
+  in about half the drafts; the 2B said blonde). It still calls the violet
+  eyes blue.
+- Its first cards broke the speech rules of 1.2, which did not exist yet:
+  the first person as a sentence or with its particle (`저는 에리나예요`,
+  `나는`, `私はエリナです`, `私は`), endings as whole sentences (`잘 자요!`,
+  `おやすみです！`), `banmal` over lines all in ~요 and ~습니다; and it writes
+  Japanese into the Korean section more than the 2B did (the script rules
+  catch it).
+- With those rules, the repair messages and the hidden lines of 3.3, the
+  last five drafts were all valid after one repair round, their lines in
+  the card's level (two `banmal` cards with every line in 반말, a
+  `jondaetmal` and a `desu_masu` one polite throughout). On the way there
+  the drafts showed what 3.3 now does: messages with word pairs and fixes
+  read out of a sentence were copied back, and a card whose Japanese lines
+  were polite ended invalid after two rounds.
+- The level rule reads by majority, so a card may keep one line in the
+  other level (one `banmal` draft had 3 lines in 반말 and 1 in ~요), and a
+  catchphrase or a name may still be odd (`별빛의 램프` as a name, `이거야`
+  as an ending): the review loop stays.
 
 ## 6. Deferred
 
