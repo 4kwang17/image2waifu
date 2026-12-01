@@ -3,10 +3,39 @@ name = "vts-studio"
 description = "vtuber-studio viewer and desktop companion."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# eframe 0.37 needs Rust 1.95, newer than the workspace's 1.88 (see
+# docs/design/rig.md, section 4).
+rust-version = "1.95"
 license.workspace = true
 
 [dependencies]
+anyhow = "1.0.105"
+# The default features: the wgpu renderer (WebGPU and WebGL2 on the web),
+# Wayland and X11, and system font fallback for Korean and Japanese text.
+eframe.workspace = true
+log = "0.4.35"
+vts-engine.workspace = true
+vts-model.workspace = true
+vts-render.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+env_logger = { version = "0.11.12", default-features = false, features = ["auto-color", "humantime"] }
+getrandom = "0.4.3"
+image = { version = "0.25.9", default-features = false, features = ["png"] }
+rfd = "0.18.0"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Browsers give randomness through `crypto.getRandomValues`; eframe already
+# depends on wasm-bindgen there, so the feature costs nothing extra.
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
+wasm-bindgen-futures = "0.4.80"
+
+[dev-dependencies]
+# Drives the whole app headlessly on wgpu: clicks, menus, rendered frames.
+egui_kittest = { version = "0.37.0", features = ["eframe", "wgpu"] }
+image = { version = "0.25.9", default-features = false, features = ["png"] }
+pollster.workspace = true
 
 [lints]
 workspace = true

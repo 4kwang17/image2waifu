@@ -1,8 +1,8 @@
 # The 2D rig pipeline
 
-Status: v1 design. `vts-model`, `vts-engine`, `vts-rig` and `vts-render`
-implement the format, the engine, the auto-rigger and the renderer described
-here; `vts-studio` is a skeleton that implements the plan in section 5.
+Status: v1 design. `vts-model`, `vts-engine`, `vts-rig`, `vts-render` and
+`vts-studio` implement the format, the engine, the auto-rigger, the renderer
+and the viewer described here.
 
 ```
 LayerSet ──► vts-rig ──► Model (.vts.json) ──► vts-engine ──► Frame ──► vts-render ──► pixels
@@ -988,47 +988,127 @@ aspect-preserving view fit are ported from Iki's `player.ts` and `view.ts`.
   or render the masks' coverage into an offscreen alpha texture and multiply
   the clipped part by it.
 
-## 5. Viewer plan (`vts-studio`)
+## 5. Viewer (`vts-studio`)
 
-`eframe` on the **wgpu** backend, one app for desktop and the browser
-(`wgpu`'s `webgl` and `webgpu` features; an `eframe::WebRunner` entry point
-on a canvas for wasm).
+`eframe` 0.37 on the **wgpu** backend (its default features: wgpu with
+WebGPU and WebGL2 on the web, Wayland and X11, system font fallback for
+Korean and Japanese text), one app for desktop and the browser; an
+`eframe::WebRunner` entry point runs it on `<canvas id="vts-studio">` for
+wasm (packaging, an `index.html` and a trunk build, comes with the web
+build). eframe is a workspace dependency next to wgpu, bumped together.
+Modules: `state` (the puppet and how the host drives it; no GPU, no egui),
+`panels` (the side panel), `render` (the GPU glue), `companion`, `app`
+(the eframe app), `native` / `screenshot` and `web` (entry points).
 
-- The puppet renders through `vts-render` into an offscreen colour texture
-  (`RENDER_ATTACHMENT | TEXTURE_BINDING`) plus its own depth-stencil, sized to
-  the view in physical pixels clamped to `1..=max_texture_dimension_2d` (a
-  minimized window is 0 × 0) and recreated on resize or DPI change. It reaches
-  the screen through an `egui_wgpu` paint callback with a small blit shader,
-  not as an egui image: egui treats texture values as linear, while ours are
-  sRGB-encoded, so the blit passes pixels through on a `Unorm` target and, on
-  an `*Srgb` target, un-premultiplies, converts sRGB to linear and
-  re-premultiplies so the hardware's encode restores them. (Check this
-  against the egui version in use.)
-- Each frame: `dt = ctx.input(|i| i.stable_dt)`, `puppet.update(dt)`, render,
-  `ctx.request_repaint()`: a puppet is always moving while idle runs; with idle
-  off, repaint on input and for 2 s after the last change so fades and springs
-  settle.
-- Side panel: open a model (native file dialog or drag-and-drop; on the web
-  drag-and-drop bytes or a fetched URL, loaded with `Model::from_slice`, not
-  `Model::load`); parameter sliders grouped head / eyes / mouth / brows / body,
-  physics outputs (`Puppet::physics().outputs()`) shown read-only; idle toggle
-  and per-channel checkboxes; expression buttons; a lip-sync test (slider and
-  a "talk" oscillator); "follow mouse", which maps the pointer to the gaze
-  target with `y` negated (`EyeBallY` + is up) and clears it when switched
-  off. Seed the idle from a counter or `getrandom`, not `SystemTime` (it panics
-  on wasm).
-- **Desktop companion mode**: a window created with
-  `ViewportBuilder::with_transparent(true)`, `with_decorations(false)`,
-  `with_always_on_top()` and a size fitted to the puppet (transparency cannot
-  be switched on an existing window on every platform, so companion mode opens
-  its own viewport or starts with a flag); `App::clear_color` returns
-  `[0.0; 4]` and the central panel uses `egui::Frame::NONE`; panels hidden;
-  dragging the puppet sends `ViewportCommand::StartDrag`; a right-click menu
-  resizes, returns to the editor or quits. Later: click-through on transparent
-  pixels with `ViewportCommand::MousePassthrough`, hit-tested on the CPU
-  against the frame's triangles. Platform notes: transparency needs a
-  compositor on X11; Wayland compositors may ignore always-on-top (the
-  protocol has no such request).
+- **Drawing.** The puppet renders through `vts-render` into an offscreen
+  `Rgba8Unorm` colour texture (`RENDER_ATTACHMENT | TEXTURE_BINDING`) plus its
+  own depth-stencil (egui's pass has none), sized to the paint callback's
+  viewport in physical pixels: the rect's corners rounded as egui rounds
+  them (`epaint::ViewportInPixels`), so texels map 1:1, scaled down with the
+  aspect kept to `max_texture_dimension_2d` (a minimized window, 0 × 0,
+  draws nothing), recreated on resize or DPI change. An `egui_wgpu` paint
+  callback renders it in `prepare` (recorded into egui's encoder, before
+  egui's pass) and copies it into egui's pass in `paint` with a full-screen
+  triangle and premultiplied blending (`blit.wgsl`). The callback carries a
+  model generation, bumped on every load, so a frame is never drawn with
+  another model's renderer. One puppet view is drawn per frame.
+- **sRGB, checked against egui 0.37** (this corrects the plan, which said
+  egui treats texture values as linear): egui 0.37 treats texture and vertex
+  colours as sRGB-encoded, like ours, and blends them as they are on a
+  `Unorm` framebuffer, which egui prefers and eframe picks whenever the
+  surface offers one (`egui_wgpu::preferred_framebuffer_format`; Vulkan on
+  NVIDIA here gives `Bgra8Unorm`, the GL backend on Mesa `Rgba8Unorm`). There
+  the blit passes texels through. On an `*Srgb` framebuffer egui decodes
+  premultiplied colour without un-premultiplying, which would darken
+  translucent edges (hair tips) if the puppet were an egui image; the blit
+  instead un-premultiplies, decodes sRGB to linear and premultiplies again,
+  so the hardware's encode stores the puppet's own bytes for opaque pixels
+  and translucent ones blend in linear space, as egui's own drawing does
+  there. A test draws through the blit onto both framebuffer kinds and
+  checks exactly that.
+- **Each frame**: `dt = stable_dt`, then lip-sync and gaze inputs,
+  `Puppet::update(dt)`, render; `ctx.request_repaint()` while the puppet
+  moves on its own (idle on, or the talk oscillator), otherwise for 2 s
+  after the last change (any input event, a load) so fades and springs
+  settle, then the app sleeps until input.
+- **Framing**: the view shows the rest pose's bounding box (visible parts)
+  with a margin of 6 % of its larger side, kept inside the canvas, so art
+  cut off at the canvas edge (a bust's bottom) ends at the view's edge
+  rather than floating; the canvas when nothing is visible. Both modes use
+  it; companion windows take its aspect.
+- **Side panel**: model name and counts; open a model with the native file
+  dialog (`rfd`, also Ctrl+O) or drag-and-drop (natively by path with
+  `Model::load`; on the web the browser reads the dropped file's bytes
+  asynchronously, `DroppedFile::bytes_async`, loaded with
+  `Model::from_slice`; a fetched URL comes with the web build); a failed load
+  shows its error and keeps the running model. Parameter sliders grouped
+  head / eyes / mouth / brows / body / other (the standard ids by what they
+  move; `Breath` and `AmbientSway` under body; non-standard ids under
+  other), each driving the base value and showing the live value next to
+  it; physics outputs (`Puppet::physics().outputs()`) as disabled sliders of
+  the live value, and left out of the groups; idle toggle and per-channel
+  checkboxes; expression buttons (descriptions as tooltips, the current one
+  highlighted) and Stop; a lip-sync test, Off / Slider / Talk, the talk
+  oscillator a deterministic speech-like envelope (one opening per syllable
+  at 1–10 syllables per second, varying loudness, a 0.7 s pause after each
+  2.6 s phrase); "follow mouse", which maps the pointer anywhere over the
+  window to the idle gaze target, measured from between the eye parts
+  (`eye_L` / `eye_R`, else `face`, else the framing's upper third) and
+  reaching ±1 half a view away, `y` negated (`EyeBallY` + is up); `None` when
+  the pointer leaves the window or the box is unticked, which hands the
+  gaze back to the idle schedule. It drives the idle gaze, so it needs idle
+  and its gaze channel on (the panel says so). The idle seed comes from
+  `getrandom` (its `wasm_js` feature on the web), mixed with a load counter
+  so each model gets its own sequence, never from `SystemTime` (it panics
+  on wasm); `--seed` fixes it.
+- **Desktop companion mode** (this changes the plan, which opened its own
+  viewport): eframe 0.37 decides once, for every window, whether surfaces
+  get a transparent alpha mode, from the root viewport's `transparent` flag
+  (`egui_wgpu::winit::Painter::new(.., support_transparent_backbuffer)`), so a
+  separate companion viewport could only be transparent if the root window
+  were too. The root window is therefore always created with
+  `with_transparent(true)`; the editor paints it opaque (`clear_color` is the
+  panel fill), and companion mode switches that same window:
+  `Decorations(false)`, `WindowLevel(AlwaysOnTop)` and an `InnerSize` fitted
+  to the framing (small / medium / large: 320 / 480 / 720 points tall, kept
+  inside the monitor); `--companion` starts the window that way. In it
+  `App::clear_color` returns `[0.0; 4]`, the central panel uses
+  `egui::Frame::NONE` and the side panel is hidden; dragging the puppet
+  sends `ViewportCommand::StartDrag`; a right-click menu resizes, returns to
+  the editor or quits; Esc returns to the editor, which restores
+  decorations, the normal level and the editor's size (its content rect:
+  Wayland reports no inner rect). Neither a minimum size nor a resizable
+  switch is set, since either would hold back the size changes. Without a
+  model the window shows a translucent card saying to drop one. Later:
+  click-through on transparent pixels with `ViewportCommand::MousePassthrough`,
+  hit-tested on the CPU against the frame's triangles. Platform notes:
+  transparency needs a compositor on X11; Wayland compositors may ignore
+  always-on-top (the protocol has no such request). On GNOME (Mutter,
+  Wayland) the Vulkan surface offers a transparent alpha mode, but wgpu's GL
+  backend surface does not (egui-wgpu warns), so a companion window there
+  would show an opaque background; and Mutter opens a new window it finds
+  too big for the screen smaller (the 1024 × 640 editor opened at 960 × 540
+  points on a 1536 × 864 one).
+- **Headless verification** (`--screenshot <PNG> [--frames N]`, default 30):
+  after N frames the app sends `ViewportCommand::Screenshot`, writes the
+  capture as a straight-alpha PNG, prints its size and its share of fully
+  transparent pixels, and closes; a watchdog ends the run after 60 s (a
+  window the compositor never shows). The capture is what the app rendered
+  into the surface before compositing, so in companion mode the pixels
+  around the puppet are alpha 0 whatever the compositor does with them.
+  `--seed N` and `--no-idle` make runs repeatable, and a hidden
+  `--toggle-companion-at N` switches modes during the run to check the
+  switch in a real window. `RUST_LOG` sets the log level (`vts_studio=info`
+  reports the adapter, the framebuffer format and the window at capture).
+- **Tests**: the state logic (grouping, framing, gaze mapping, the talk
+  envelope, the lip-sync modes, the repaint policy, seeds, loads that fail),
+  the blit's sRGB handling on `Unorm` and `*Srgb` framebuffers, and the
+  whole app driven headlessly on wgpu with `egui_kittest`: the puppet drawn
+  through the paint callback in the editor, companion mode fitted to the
+  puppet with nothing else drawn, the menu and Esc back to the editor, and
+  the side panel's controls (and, with the rigger's sample model present in
+  `workspace/out`, that an expression and the lip-sync slider visibly move
+  it). GPU tests skip when no adapter exists.
 
 ## 6. Deferred
 
