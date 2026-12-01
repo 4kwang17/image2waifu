@@ -741,9 +741,12 @@ the band where the hold eases off.
 ### 3.6 Per-role motions (part morphs, before the turn)
 
 `v` is the morph's parameter value at a key; offsets are `(dx, dy)` per
-vertex at `(x, y)`. Per eye, `crease = eye.y0 + 0.6·eye_h` (the lid travels
-0.6 of the eye's height); `EyeOpen` is that side's `ParamEyeLOpen` or
-`ParamEyeROpen`, likewise for the brow parameters.
+vertex at `(x, y)`. Per eye, `crease = eye.y0 + 0.72·eye_h` (the lid travels
+0.72 of the eye's height; own, Iki uses 0.6: the white folds onto the crease
+from both sides, and with 0.6 its lower edge rose 0.4 of the eye, cutting
+the iris flat at the bottom in half-closed and smiling eyes at `EyeOpen`
+0.85); `EyeOpen` is that side's `ParamEyeLOpen` or `ParamEyeROpen`,
+likewise for the brow parameters.
 
 - **eye white**: `EyeOpen` stops `[0, 1]`; key 0: `dy = crease − y` (the white
   folds flat onto the crease); key 1: none.

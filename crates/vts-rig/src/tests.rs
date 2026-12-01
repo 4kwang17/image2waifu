@@ -166,9 +166,9 @@ fn the_eye_white_folds_onto_the_crease_and_the_lash_follows() {
     let Rigged { model, .. } = rigged(&full_set());
     let rig = Rig::new(model).unwrap();
     let shut = pose(&rig, &[(param::EYE_L_OPEN, 0.0)]);
-    // crease = eye top + 0.6 of its height = 180 + 12.
+    // crease = eye top + 0.72 of its height = 180 + 14.4.
     for p in part_points(&rig, &shut, "eye_L").iter().chain(part_points(&rig, &shut, "lash_lower_L")) {
-        assert!((p[1] - 192.0).abs() < 0.02, "{p:?}");
+        assert!((p[1] - 194.4).abs() < 0.02, "{p:?}");
     }
     // The upper lash (y 176..182) comes down: its bottom edge just under the
     // crease (+0.04 of the eye's height) and sagging in the middle, its top
@@ -177,11 +177,18 @@ fn the_eye_white_folds_onto_the_crease_and_the_lash_follows() {
     let rest_lash = rig.mesh(rig.part_index("lash_L").unwrap()).positions.clone();
     for (p, r) in lash.iter().zip(&rest_lash) {
         let u = (r[0] - 245.0) / 23.0;
-        let expected = 192.8 - 0.5 * (182.0 - r[1]) + 0.3 * 6.0 * (1.0 - u * u);
+        let expected = 195.2 - 0.5 * (182.0 - r[1]) + 0.3 * 6.0 * (1.0 - u * u);
         assert!((p[1] - expected).abs() < 0.02, "{r:?} -> {p:?}, expected y {expected}");
     }
     let rest = pose(&rig, &[]);
     assert_eq!(part_points(&rig, &shut, "eye_R"), part_points(&rig, &rest, "eye_R"), "the other eye stays open");
+    // Smiling eyes (EyeOpen 0.85): the lid comes down, the white's lower edge
+    // hardly rises, so the iris is not cut flat at the bottom.
+    let soft = pose(&rig, &[(param::EYE_L_OPEN, 0.85)]);
+    let bottom = |f: &Frame| part_points(&rig, f, "eye_L").iter().map(|p| p[1]).fold(f32::MIN, f32::max);
+    let top = |f: &Frame| part_points(&rig, f, "eye_L").iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+    assert!(bottom(&rest) - bottom(&soft) < 0.05 * 20.0, "the lower edge rose {}", bottom(&rest) - bottom(&soft));
+    assert!(top(&soft) - top(&rest) > 0.1 * 20.0, "the lid came down {}", top(&soft) - top(&rest));
 }
 
 #[test]

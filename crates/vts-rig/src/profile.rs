@@ -160,9 +160,11 @@ pub const FRAME_SIDE_BAND: f32 = 0.5;
 
 // --- 3.6 per-role motions ---------------------------------------------------
 
-/// The lid comes down this share of the eye's height: the crease.
-pub const BLINK: f32 = 0.6;
-
+/// The lid comes down this share of the eye's height: the crease. Own
+/// (Iki: 0.6): the white folds onto the crease from both sides, so with 0.6
+/// its lower edge rose 0.4 of the eye on a blink and cut the iris flat at the
+/// bottom in half-closed and smiling eyes (`EyeOpen` 0.85).
+pub const BLINK: f32 = 0.72;
 /// The closed upper lash's bottom lands this share of the eye's height
 /// under the crease, ...
 pub const LASH_UNDER: f32 = 0.04;

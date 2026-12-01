@@ -211,7 +211,7 @@ impl Measure {
         })
     }
 
-    /// Where the lid folds shut on each eye: 0.6 of the way down its white.
+    /// Where the lid folds shut on each eye: `BLINK` (0.72) of the way down its white.
     pub fn crease(&self, side: Side) -> f32 {
         let e = self.eye[si(side)];
         e.y0 + crate::profile::BLINK * e.h()
