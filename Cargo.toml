@@ -15,6 +15,8 @@ vts-engine = { path = "crates/vts-engine" }
 vts-rig = { path = "crates/vts-rig" }
 vts-render = { path = "crates/vts-render" }
 vts-project = { path = "crates/vts-project" }
+vts-persona = { path = "crates/vts-persona" }
+vts-voice = { path = "crates/vts-voice" }
 # Shared external crates. wgpu is exactly the version egui-wgpu 0.37.0 (eframe
 # 0.37.0) depends on, so vts-render and vts-studio share one wgpu; bump the two
 # together.
@@ -33,3 +35,8 @@ all = { level = "warn", priority = -1 }
 # unoptimised; our own crates keep fast, debuggable dev builds.
 [profile.dev.package."*"]
 opt-level = 2
+
+# The voice's own matrix products and convolutions are the inner loops of
+# speech: unoptimised, a sentence takes minutes, in the CLI and the wizard.
+[profile.dev.package.vts-voice]
+opt-level = 3

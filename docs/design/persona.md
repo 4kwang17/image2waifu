@@ -389,6 +389,16 @@ history.
 
 ## 5. Tools and tests
 
+- `vts persona` (crates/vts-cli/src/persona.rs): `draft PICTURE -o
+  CARD [--name N] [--vibe V] [--lang ko|ja]`, `refine CARD --field
+  speech_ko.examples --feedback "..." [--picture P] [-o OUT]`, `check CARD`
+  (validates, prints the voice description), `prompt CARD [--lang]`, `chat
+  CARD [--lang ja]` and `models`, with the same endpoint flags and
+  variables as the example below. `vts project persona DIR` drafts a
+  project's card from its picture (or takes `--card FILE`) through the
+  project boundary (`docs/design/app.md` 2.5).
+- The wizard's persona step (`docs/design/app.md` 3.2) drafts, edits,
+  rewrites one field and approves the card in `vts-studio`.
 - `cargo run -p vts-persona --example persona -- draft --image P --out
   card.json [--name N] [--vibe V] [--lang ko|ja]`, `refine --card C --field
   speech_ko.examples --feedback "..."`, `chat --card C [--lang ja]`, `prompt`,
@@ -441,16 +451,28 @@ a black-haired girl in glasses, drafted in Japanese):
   teal) and its lines are plain: the review loop is needed, and refine
   fixed the hair. A 7B-class vision model (Qwen2.5-VL-7B, Gemma 3 12B) or a
   cloud model is the recommended drafter.
+- Through `vts` (the integration run, same server and picture): `vts
+  persona draft` gave a valid card in 21 s with no repair round (the eyes
+  violet this time, the hair "white"); `refine --field speech_ko.examples`
+  with Korean feedback rewrote the five lines as stream greetings and left
+  the rest byte for byte; `chat` answered in Korean and in Japanese
+  (`--lang ja`) with `[smile]` markers and a pause. `vts project persona`
+  drafted a project's card in 17 s; a redraft with Korean feedback once
+  ended invalid after two repair rounds (Hangul in
+  `speech_ja.never_says`; written to `persona.draft.invalid.json`) and was
+  valid on the next try. The 2B model also wrote one card's `concept` in
+  English although the card is Korean: descriptive text is not
+  script-checked (6).
 
 ## 6. Deferred
 
 - A fetch transport for the web app (the pure layer is ready; the wasm
   build needs an async client that reuses `chat_request`,
   `StreamDecoder`, `classify_error`).
-- `vts persona ...` subcommands in the CLI and the review UI in
-  `vts-studio`.
 - Long-term memory and conversation summaries beyond the history window.
 - Tool calls and AIRI's other markers (motions, `CALL`).
 - Reading numbers, dates and Latin words aloud the Korean or Japanese way
   before TTS (the voice stage's text normalisation).
 - Cards in other languages (`Language` is Korean and Japanese only).
+- A script check for the descriptive fields (concept, backstory,
+  appearance), which a small model sometimes writes in English.

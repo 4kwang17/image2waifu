@@ -154,10 +154,17 @@ formatting) and the folder (create and open, pictures by type, layers and
 model written and reloaded, `sync` with edited, found and deleted files,
 both boundaries, settings, imports of a layer set and of See-through output
 one folder down; with the real See-through output for the sample
-character present, its mapping). The `project` example
-(`cargo run -p vts-project --example project -- new|status|picture|layers|rig|approve|feedback`)
-drives a project from the command line; `vts project` commands come with the
-integration step.
+character present, its mapping), and the voice clip written, fingerprinted
+and removed with its profile.
+
+`vts project` (crates/vts-cli/src/project.rs) drives a project from the
+command line and prints every stage's status after each command: `new DIR
+NAME`, `status`, `picture DIR IMAGE`, `layers DIR SOURCE [--width]`, `rig`,
+`persona DIR [--card FILE | endpoint flags] [--lang]` (a draft takes the
+feedback left since the last one as part of the vibe), `voice DIR [--seed
+N] [--text SAMPLE] [--base 0.6b|1.7b]`, `approve DIR STAGE` and `feedback
+DIR STAGE TEXT`. The `project` example in vts-project does the first
+seven for development runs.
 
 ## 3. The creation wizard (`vts-studio`, native)
 

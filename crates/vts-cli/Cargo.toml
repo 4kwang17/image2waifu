@@ -9,16 +9,26 @@ license.workspace = true
 name = "vts"
 path = "src/main.rs"
 
+[features]
+default = []
+# Voices on an NVIDIA GPU (building needs the CUDA toolkit's nvcc) or on an
+# Apple GPU; without either they run on the CPU (docs/design/voice.md, GPU).
+cuda = ["vts-voice/cuda"]
+metal = ["vts-voice/metal"]
+
 [dependencies]
 anyhow = "1.0.105"
-clap = { version = "4.6.10", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 image = { version = "0.25.9", default-features = false, features = ["png"] }
 serde_json = "1.0.154"
 vts-engine.workspace = true
 vts-layers.workspace = true
 vts-model.workspace = true
+vts-persona.workspace = true
+vts-project.workspace = true
 vts-render.workspace = true
 vts-rig.workspace = true
+vts-voice.workspace = true
 
 [lints]
 workspace = true

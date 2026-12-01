@@ -99,9 +99,38 @@ voice.save(dir.join("mika.voice.json"))?;
 let audio = speaker.speak("こんにちは、ミカです。", Language::Japanese, &voice)?;
 ```
 
-`crates/vts-voice/examples/voice.rs` runs the same steps from the command
-line (`design`, `speak`, `codes`, `similarity`); the integration step wires
-them into `vts`.
+`vts voice` (crates/vts-cli/src/voice.rs) runs the same steps from the
+command line:
+
+- `vts voice design (--description TEXT --text SAMPLE | --card CARD) -o
+  NAME.voice.json [--lang ko|ja] [--seed N] [--prepare 0.6b|1.7b |
+  --no-prepare]` writes the profile and its clip `NAME.wav` beside it, and
+  prepares the voice for a Base model (0.6B by default) so it can speak at
+  once. With `--card` the description is the persona card's
+  `voice.instruction()` and the sample its first example line in the
+  card's language (`docs/design/persona.md` 1.4).
+- `vts voice say (--voice PROFILE | --description TEXT) --text T [--lang
+  ko|ja|auto] -o OUT.wav [--base 0.6b|1.7b] [--seed N] [--x-vector]
+  [--stream] [--max-seconds S]`: a stored voice spoken by a Base model
+  (preparing it for that model first if needed, and saving that), or a
+  description spoken straight by VoiceDesign.
+- `vts voice similarity A.wav B.wav ...`, `vts voice encode IN.wav
+  OUT.npy`, `vts voice decode IN.npy OUT.wav`.
+- `--hf-cache DIR` looks for the checkpoints in another Hugging Face cache;
+  `--device auto|cpu|cuda|cuda:N|metal` (or `VTS_DEVICE`) picks where the
+  models run (auto by default, and the first line of output says where
+  they did); `--dtype f32|bf16` overrides the precision (f16 is refused:
+  the 0.6B model never ends a sentence in it); `--f32-weights` widens the
+  weights at load.
+- `vts project voice DIR` designs a project's voice from its approved
+  persona (`voice.json` and `voice.wav`, `docs/design/app.md` 2.5).
+
+`crates/vts-voice/examples/voice.rs` (`design`, `speak`, `codes`,
+`similarity`) and the codec examples remain for development runs. In the
+dev profile `vts-voice` itself is built at `opt-level = 3`
+(`Cargo.toml`), since its own products and convolutions are the inner
+loops of speech: unoptimised, a sentence took minutes in the CLI and the
+wizard.
 
 ### Voice profile
 
@@ -369,6 +398,72 @@ livelier pitch, and left shorter pauses at the start and between sentences
 (Cosine similarity of the 0.6B speaker encoder's embeddings; the
 VoiceDesign sample itself transcribes word for word but for the coined
 "버튜버".) The WAVs are in `workspace/out/voice/` (gitignored).
+
+### End to end through `vts` (integration run)
+
+On the CPU (f32). A persona card drafted from the silver-haired girl by Qwen3-VL-2B (`vts
+persona draft`, `docs/design/persona.md` 5.1) gave the description
+"female, 20, slightly higher than normal, soft and warm, slow and calm,
+gentle and kind, a soft and soothing voice ...". `vts voice design --card`
+designed the voice (seed 1) from its first Korean example line; then one
+Korean and one Japanese sentence were said by VoiceDesign straight from the
+description and by both Base models in the stored voice (in context):
+
+- 안녕하세요, 여러분. 오늘 밤도 등불을 켜고 여러분과 함께 이야기하고 싶어요.
+- こんばんは、皆さん。今夜もランタンを灯して、一緒にゆっくりお話ししましょうね。
+
+| clip | seconds (RTF) | peak memory | cosine to the clip | CER whisper-small | CER kotoba-whisper-v2.0 |
+|---|---|---|---|---|---|
+| design sample, ko (the voice) | 9.0 (1.74) | 4.5 GB | — | 0.000 | |
+| VoiceDesign, ko | 8.4 (1.72) | 4.5 GB | 0.979 | 0.065 | |
+| VoiceDesign, ja | 8.6 (1.68) | 4.5 GB | 0.980 | 0.114 (kana 0.024) | 0.114 (kana 0.024) |
+| 0.6B Base, ko | 7.6 (1.19) | 2.6 GB | 0.991 | 0.065 | |
+| 0.6B Base, ja (streamed) | 7.9 (1.17) | 3.6 GB | 0.993 | 0.086 (kana 0.049) | 0.086 (kana 0.049) |
+| 1.7B Base, ko | 7.4 (1.91) | 4.7 GB | 0.984 | 0.097 | |
+| 1.7B Base, ja | 7.2 (1.78) | 4.7 GB | 0.994 | 0.086 (kana 0.024) | 0.143 (kana 0.024) |
+
+CER is the character error rate of the transcript against the text, with
+punctuation and spaces removed (NFKC); "kana" compares pyopenjtalk's kana
+readings, so 皆さん and みなさん agree. Every Korean error is 등불을 written
+등부를 (which is how it sounds: the ㄹ carries over, so this one is Whisper's
+spelling more than a mistake) or 등구를, and once 밤도 as 반도; every
+Japanese kana error is 灯して
+(ともして), read as とごして, はずして or とおして: a rare kanji reading the
+talker gets wrong, not noise. The streamed Japanese take's first audio came
+5.5 s after the call, most of it priming the 9 s clip once. Memory is the
+whole `vts` process (`/usr/bin/time`). Similarity is the 0.6B speaker
+encoder's cosine to the voice's clip; the control voice above scored 0.867.
+
+On the GPU (the default bf16, `--features cuda`), the same card, seed and
+sentences: `vts voice design --card` designed a new voice there (its clip
+differs from the CPU's, since bf16 samples other tokens), and the same
+six clips were said in it:
+
+| clip | seconds (RTF) | cosine to the clip | CER whisper-small | CER kotoba-whisper-v2.0 |
+|---|---|---|---|---|
+| design sample, ko (the voice) | 9.6 (0.26) | — | 0.000 | |
+| VoiceDesign, ko | 6.7 (0.29) | 0.981 | 0.065 | |
+| VoiceDesign, ja | 9.4 (0.25) | 0.976 | 0.114 (kana 0.024) | 0.057 (kana 0.024) |
+| 0.6B Base, ko | 7.9 (0.22) | 0.979 | 0.097 | |
+| 0.6B Base, ja (streamed: first audio after 0.48 s) | 8.6 (0.18) | 0.994 | 0.114 (kana 0.049) | 0.114 (kana 0.049) |
+| 1.7B Base, ko | 8.3 (0.26) | 0.979 | 0.097 | |
+| 1.7B Base, ja | 8.0 (0.26) | 0.990 | 0.086 (kana 0.049) | 0.114 (kana 0.049) |
+
+The errors are the same two words as on the CPU (등불을 as 등부를 or
+듬뿌를, 밤도 as 반도; 灯して read as とこして, おとして, とじて, どうして).
+Each call took 3 to 7 s from start to exit, loading included, against 17
+to 26 s on the CPU.
+
+A whole project through `vts project` on the GPU (`docs/design/app.md`
+2.6): the silver-haired picture, its layers and rig, a card drafted live by
+Qwen3-VL-2B and refined twice, then `vts project voice` designed the voice
+from the card's first line ("안녕하세요, 오늘은 잘 지내셨어요?", 3.9 s, in
+1.1 s after 3.5 s loading; 6.2 s for the whole command) and prepared it for
+the 0.6B Base model. Two new lines said in it, a Korean and a Japanese one,
+scored CER 0.067 (등불을 as 등부를 again) and 0.000 with both recognisers;
+the clip itself 0.000. The WAVs are in `workspace/out/integrate/voice/` (CPU) and
+`workspace/out/integrate/gpu/e2e/` (GPU); `tests/talker_fixtures/cer.py`
+computes the CER from a manifest of WAVs and texts.
 
 ## Talker parity
 
