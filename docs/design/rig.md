@@ -630,7 +630,7 @@ without a body (they have nothing to ride); the report says why.
 | eyes, irises, lashes, brows, nose, blush | `hh/12` | 2..12 |
 | mouth | `hh/12` | 2..12 rows, 8..12 columns (own: a smooth parting and opening on a small mouth), plus the lip-line cut (3.6) |
 | face | `hh/7` | 4..24 |
-| hair_front | `hh/6` | 3..24 |
+| hair_front | `hh/8` | 3..40 (split locks bend smoothly) |
 | hair_side | `hh/10` | 3..24 (rows matter for sway) |
 | hair_back | `hh/3.5` | 3..18 |
 | body, arms | `hh/4` | 2..16 |
@@ -641,7 +641,11 @@ Declare the standard parameters (1.3) whose parts exist: always the head
 angles, both eyes, mouth open and form, and breath; gaze with irises; brows
 with brows; cheek with blush; body angles with a body; `HairFront` with
 `hair_front`, `HairSide` with a side lock, `HairBack` with `hair_back`, and
-`AmbientSway` with any hair.
+`AmbientSway` with any hair. The rigger also declares parameters of its own
+(not Live2D standard ids; `profile::CUSTOM_PARAMS`) where a part's morph
+uses one: `ParamHairSideL`, `ParamHairSideL2`, `ParamHairSideR`,
+`ParamHairSideR2` for locks split from the bangs (3.6), each `−1..1`,
+default 0. Hosts drive them only through physics.
 
 Deformers, parents first:
 
@@ -921,11 +925,37 @@ likewise for the brow parameters.
   - Later layer sets with `mouth_open` or lip roles replace this path.
 - **blush**: base opacity 1; `ParamCheek` stops `[0, 1]`: key opacities
   `0.4`, `1`.
-- **hair sway**: `ParamHairFront` (bangs), `ParamHairSide` (locks),
-  `ParamHairBack` stops `[-1, 1]`: `dx = v·0.24·hh·share(y)`,
+- **hair sway**: `ParamHairSide` (side-lock layers), `ParamHairBack`, and
+  `ParamHairFront` on bangs cut by the frame, stops `[-1, 1]`:
+  `dx = v·0.24·hh·share(y)`,
   `share = clamp((y − top)/(bottom − top), 0, 1)^1.4` over the crop (locks:
   `top = root_y`), times `1 − side(x)` on a layer cut by a side of the
   frame (3.5).
+- **bangs and their locks** *(revised after the first visual review: the
+  user saw the hair barely move; `hair_front` was one piece, so its locks
+  beside the face could only sway with the bangs)*. A decomposed
+  `hair_front` is one layer but stays one mesh (no seam can open); its
+  vertices get shares of separate sways (`hair.rs`). A column of the crop
+  belongs to a lock when its lowest opaque pixel lies over `0.35·hh` below
+  the eye row (the bangs end near the eyes); runs of such columns closer
+  than `0.03·hh` join, runs narrower than `0.08·hh` are strands of the
+  bangs, and the runs right of the axis are the character's left lock
+  (`L`), those left of it the right lock (`R`), each spanning its runs.
+  Silver: a long left-of-axis lock (x 330–490, to y 1102) and short strands
+  right of it (x 670–760); the sample: a lock each side (x 340–470 and
+  640–770). A lock swings from `root = eye_y − 0.1·hh` (above, it is the
+  bangs' mass) to its lowest paint; its membership is 1 over its columns,
+  easing to 0 over `0.35·hh` outside them (a lock swinging into the bangs'
+  columns then never folds the triangles bridging them). At ±1:
+  - bangs, `ParamHairFront`: `dx = v·0.12·hh·t^1.4·(1 − m_L − m_R)`, `t`
+    from the crop's top to the lowest paint outside the locks, `m` the
+    locks' memberships;
+  - lock `s`, `ParamHairSide{s}` (upper link, its whole length):
+    `dx = v·0.22·hh·t^1.4·m_s`, `t` from its root to its bottom;
+    `ParamHairSide{s}2` (lower link): `dx = v·0.12·hh·u^1.4·m_s`,
+    `u = (t − 0.45)/0.55` clamped at 0.
+  Bangs cut by the frame keep the single sway above (the frame pin answers
+  one sway).
 - **arms**: no motion of their own in v1; they ride `body_warp`.
 
 These morphs run before the turn warp, so a swayed vertex samples the turn
@@ -1006,11 +1036,33 @@ a side.
 Physics rigs (normalized: output `±1` is the full sway of 3.6, so Iki's scales
 divide by its ±20 sway range):
 
+Revised after the first visual review (v1's were Iki's and the hair barely
+moved): larger output scales, less damping, the body's twist and lean as
+inputs, and a chain per split lock. `B` stands for BodyAngleX (0.4, lag)
+and BodyAngleZ (0.4, lag); inputs the model does not declare are left out
+(a rig left with none is dropped).
+
 | rig | inputs (weight, mode) | output, scale | mass, stiffness, damping |
 |---|---|---|---|
-| `hair_front` | AngleX (1, lag), AngleZ (0.64, lag), AmbientSway (0.25, follow) | `ParamHairFront`, 0.7 | 1, 77, 7 (f₀ 1.4 Hz, ζ 0.4) |
-| `hair_side` | AngleX (1, lag), AngleZ (0.64, lag), AmbientSway (0.3, follow) | `ParamHairSide`, 0.7 | 1, 50, 5.6 |
-| `hair_back` | AngleX (1, lag), AngleZ (0.4, lag), AmbientSway (1.73, lag) | `ParamHairBack`, 0.35 | 1, 32, 4.5 (f₀ 0.9 Hz) |
+| `hair_front` | AngleX (1, lag), AngleZ (0.64, lag), `B`, AmbientSway (0.3, follow) | `ParamHairFront`, 1.0 | 1, 77, 6 (f₀ 1.4 Hz, ζ 0.34) |
+| `hair_side` | AngleX (1, lag), AngleZ (0.64, lag), `B`, AmbientSway (0.3, follow) | `ParamHairSide`, 0.9 | 1, 50, 5 |
+| `hair_side_L` | AngleX (1.3, lag), AngleZ (0.8, lag), `B`, AmbientSway (0.35, follow) | `ParamHairSideL`, 1.0 | 1, 38, 3.6 (f₀ 1 Hz, ζ 0.29) |
+| `hair_side_L2` | ParamHairSideL (1, follow), AngleX (0.5, lag) | `ParamHairSideL2`, 1.0 | 1, 26, 3 |
+| `hair_side_R` | as `L`, AmbientSway 0.3 | `ParamHairSideR`, 1.0 | 1, 42, 3.8 |
+| `hair_side_R2` | ParamHairSideR (1, follow), AngleX (0.5, lag) | `ParamHairSideR2`, 1.0 | 1, 29, 3.2 |
+| `hair_back` | AngleX (1, lag), AngleZ (0.4, lag), `B`, AmbientSway (1.73, lag) | `ParamHairBack`, 0.6 | 1, 32, 4 (f₀ 0.9 Hz) |
+
+**Two-link locks.** The engine's springs are one-dimensional, but rigs
+step in model order and a rig reads an earlier rig's output of the same
+frame (2.6), so a lock's lower link is a second, softer spring that
+follows the upper link's output (and lags the turn a little): the tip
+trails the lock and whips past it, with no engine change. The two locks'
+springs differ slightly, so they do not swing in step. Turning the head
+from 0 to 30 in half a second, the springs peak at 0.30 (bangs, about 7 px
+at their tips), 0.54–0.57 and 0.66–0.67 (locks: about 40 px at a long
+lock's tip) and 0.30 (back hair); a real-set test keeps every peak between
+0.15 and 0.95. A still render (`vts render --param`) shows settled springs,
+so physics shows only in time: `vts render --motion` (3.9).
 
 ### 3.8 Expressions
 
@@ -1108,11 +1160,23 @@ sides.
   and within 0.5 px of the bottom and 1 px of a side between the rolls'
   keys and at every pair of pin parameters at their ends; exactly the
   expected warnings (none for the sample, the nose box for silver, from
-  layer sets the current mapper made); and run a puppet through every
-  expression with lip-sync.
+  layer sets the current mapper made); turn a puppet's head from 0 to 30 in
+  half a second and keep every hair spring's peak between 0.15 and 0.95;
+  and run a puppet through every expression with lip-sync. Synthetic tests
+  also split bangs with a lock each side and check each lock answers its
+  own two links and the bangs' sway leaves it.
 - `crates/vts-rig/examples/rig_dir.rs` rigs a layer directory like
   `vts rig` without the CLI; `examples/sheet.rs` tiles renders into a contact
-  sheet for eyeballing.
+  sheet for eyeballing. For the "check motion" step, `vts render` also takes
+  `--area X,Y,W,H` (a close-up, e.g. of the head; with `--sheet` too) and
+  `--motion SCRIPT|demo -o DIR`: it steps a `Puppet` at the script's frame
+  rate (fixed `dt`, so physics, blinks and fades show) through eased
+  parameter moves (`SECONDS ID=VALUE ...`), `hold`, `talk SECONDS` (a
+  speech-like lip-sync envelope), `expression ID|stop`, `idle on|off`,
+  `seed` and `fps`, writes `frame_NNNN.png`, a `contact.png` strip of up to
+  24 frames and, when `ffmpeg` is on the PATH, `motion.gif`. `demo` turns,
+  nods and tilts the head each way and combined, blinks, talks, smiles,
+  sways, leans and bows the body, then idles for 6 s.
 
 ## 4. Renderer (`vts-render`)
 
@@ -1467,7 +1531,8 @@ Modules: `state` (the puppet and how the host drives it; no GPU, no egui),
 ## 6. Deferred
 
 Keyframed motions (nod, shake, wave), occlusion parts, draw-order keyforms,
-per-part tint and blend modes, multi-segment pendulum physics, arm roles and
+per-part tint and blend modes, pendulum chains of more than two links (two
+are springs chained in model order, 3.7), arm roles and
 poses (with rigid-frame rotations under warps, 2.4), `mouth_open` / lip-set
 roles, eyewear, vowel mouth shapes, a binary container format.
 

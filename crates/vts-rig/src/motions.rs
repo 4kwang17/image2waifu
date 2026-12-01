@@ -176,6 +176,12 @@ pub(crate) fn sway(param: &str, pos: &[[f32; 2]], top: f32, bottom: f32, hh: f32
     })
 }
 
+/// A sway whose share at each vertex is `share(p)`: the tips swing `amp`
+/// pixels at ±1 (the bangs and the locks split from them, `hair.rs`).
+pub(crate) fn sway_by(param: &str, pos: &[[f32; 2]], amp: f32, share: impl Fn([f32; 2]) -> f32) -> Morph {
+    morph_1d(param, &[-1.0, 1.0], pos, |v, p| [v * amp * share(p), 0.0])
+}
+
 /// Hang under a roll: on `AngleZ` each vertex turns back by `g(y)` of the
 /// roll `roll_deg` about `pivot`, so the hair hangs instead of swinging out
 /// like a board. `None` when nothing hangs.

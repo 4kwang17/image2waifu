@@ -250,6 +250,28 @@ fn check(name: &str, expected: &[&str]) {
     eprintln!("{name}: off-key and paired poses: frame-cut hair strays {:?}", edges.worst);
     assert!(edges.worst.0 < 0.5 && edges.worst.1 < 1.0, "frame-cut hair strays {:?}", edges.worst);
 
+    // The hair reads on a head turn without going wild: turn the head from
+    // 0 to 30 in half a second and hold, and each hair spring swings to a
+    // clear share of its range, but not to its end (v1's front hair peaked
+    // under 0.1 of it).
+    let mut puppet = Puppet::new(model.clone(), 3).unwrap();
+    puppet.set_idle_enabled(false);
+    let outputs: Vec<(String, usize)> =
+        puppet.physics().outputs().map(|i| (puppet.params().info(i).id.clone(), i)).collect();
+    let mut peak = vec![0.0f32; outputs.len()];
+    for frame in 0..120 {
+        let t = (frame as f32 / 15.0).min(1.0);
+        puppet.set_param(param::ANGLE_X, 30.0 * t * t * (3.0 - 2.0 * t));
+        puppet.update(1.0 / 30.0);
+        for (k, &(_, i)) in outputs.iter().enumerate() {
+            peak[k] = peak[k].max(puppet.params().get(i).abs());
+        }
+    }
+    eprintln!("{name}: hair peaks on a turn: {:?}", outputs.iter().map(|o| &o.0).zip(&peak).collect::<Vec<_>>());
+    for ((id, _), p) in outputs.iter().zip(&peak) {
+        assert!((0.15..0.95).contains(p), "{id} peaks at {p}");
+    }
+
     // A puppet runs idle, expressions and lip-sync on it.
     let mut puppet = Puppet::new(model, 11).unwrap();
     for (i, id) in ["smile", "sad", "angry", "surprised", "shy", "eyes_closed"].iter().cycle().take(6).enumerate() {

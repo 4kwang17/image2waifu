@@ -45,7 +45,7 @@ const CORNER_GROUPS: [&str; 11] = [
     param::MOUTH_FORM,
     param::BREATH,
 ];
-/// What the hair's sway stacks on, on hair cut by the frame above all.
+/// What the hair's sways stack on, on hair cut by the frame above all.
 const SWAY_CORNERS: [&str; 7] = [
     param::ANGLE_X,
     param::ANGLE_Y,
@@ -55,7 +55,6 @@ const SWAY_CORNERS: [&str; 7] = [
     param::BODY_ANGLE_Z,
     param::BREATH,
 ];
-const SWAYS: [&str; 3] = [param::HAIR_FRONT, param::HAIR_SIDE, param::HAIR_BACK];
 
 /// The poses checked: rest; each parameter alone at its min and max; every
 /// min/max corner of the head angles, body angles, eyes, mouth (open and
@@ -86,7 +85,8 @@ pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
         corners = expand(corners, &[i]);
     }
     out.extend(corners);
-    let sways = declared(&SWAYS);
+    // Every hair sway: the standard ones and the split locks' links.
+    let sways: Vec<usize> = (0..infos.len()).filter(|&i| infos[i].id.starts_with("ParamHair")).collect();
     if !sways.is_empty() {
         let mut stacked = vec![Vec::new()];
         for i in declared(&SWAY_CORNERS) {

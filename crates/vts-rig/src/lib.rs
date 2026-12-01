@@ -34,6 +34,7 @@ mod checks;
 mod deformers;
 mod expressions;
 mod geom;
+mod hair;
 mod inspect;
 mod measure;
 mod mesh;
@@ -164,6 +165,15 @@ pub fn rig(layers: &LayerSet, options: &Options) -> Result<Rigged, RigError> {
     model.generator = Some(format!("vts-rig {}", env!("CARGO_PKG_VERSION")));
     model.parameters =
         param::STANDARD.iter().filter(|s| declared.contains(s.id)).map(param::Standard::to_parameter).collect();
+    model.parameters.extend(profile::CUSTOM_PARAMS.iter().filter(|c| declared.contains(c.0)).map(
+        |&(id, name, min, max, default)| vts_model::Parameter {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            min,
+            max,
+            default,
+        },
+    ));
     for page in &atlas.pages {
         model.textures.push(Texture::from_image(page).map_err(RigError::Texture)?);
         report.pages.push([page.width(), page.height()]);
@@ -247,6 +257,13 @@ fn declare(built: &[PartBuild], has_body: bool, dropped: &mut Vec<String>) -> BT
     gate(has("hair_back"), &[param::HAIR_BACK], "no hair_back");
     let hair = ["hair_front", "hair_side_L", "hair_side_R", "hair_back"].iter().any(|id| has(id));
     gate(hair, &[param::AMBIENT_SWAY], "no hair to sway");
+    // The rigger's own parameters, wherever a part's morph uses one (the
+    // locks split from the bangs).
+    for (id, ..) in profile::CUSTOM_PARAMS {
+        if built.iter().flat_map(|p| &p.morphs).flat_map(|m| &m.axes).any(|a| a.param == id) {
+            out.insert(id);
+        }
+    }
     out
 }
 

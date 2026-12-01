@@ -8,15 +8,17 @@ use vts_model::{Morph, param};
 
 use crate::atlas::Sprite;
 use crate::geom::{Bounds, smoothstep};
+use crate::hair::FrontSplit;
 use crate::measure::{Layer, Layers, Measure, si};
 use crate::mesh::{self, GridMesh};
 use crate::motions;
 use crate::pin::{Own, Pin};
 use crate::profile::{
     BODY_CELLS, CROP_ALPHA, Cells, FACE_CELLS, FEATURE_CELLS, FRAME_SIDE_BAND, HAIR_BACK_CELLS, HAIR_BACK_HANG,
-    HAIR_FRONT_CELLS, HAIR_SIDE_CELLS, HAIR_SIDE_HANG, MOUTH_INNER_MIX, MOUTH_INNER_ROWS, MOUTH_INNER_TINT,
-    MOUTH_OPEN_HEIGHT, MOUTH_OPEN_MAX, MOUTH_TONGUE, MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX, MOUTH_TONGUE_RADII,
-    MOUTH_TOP_BAND, MOUTH_TOP_SHADE, MOUTH_UPPER_SHARE, OPAQUE_ALPHA, ROLL_DEG, SIDE_HANG_BAND,
+    HAIR_FRONT_CELLS, HAIR_SIDE_CELLS, HAIR_SIDE_HANG, HAIR_SIDE_L, HAIR_SIDE_L2, HAIR_SIDE_R, HAIR_SIDE_R2,
+    MOUTH_INNER_MIX, MOUTH_INNER_ROWS, MOUTH_INNER_TINT, MOUTH_OPEN_HEIGHT, MOUTH_OPEN_MAX, MOUTH_TONGUE,
+    MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX, MOUTH_TONGUE_RADII, MOUTH_TOP_BAND, MOUTH_TOP_SHADE, MOUTH_UPPER_SHARE,
+    OPAQUE_ALPHA, ROLL_DEG, SIDE_HANG_BAND, SWAY_BANGS, SWAY_LOCK, SWAY_LOCK_TIP,
 };
 use crate::raster::{self, Coverage, luma};
 use crate::turn::{Family, Turn};
@@ -239,12 +241,26 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
             part.morphs.push(motions::mouth_form(pos, m.mouth));
         }
         Role::Blush(_) => part.morphs.push(motions::blush()),
-        Role::HairFront => {
+        Role::HairFront if cut => {
+            // Bangs cut by the frame sway as one piece (the pin answers one
+            // sway).
             let sway_at_one = sway(part, param::HAIR_FRONT, layer.crop.y0);
-            if cut {
-                let own =
-                    Own { hang_pivot: [m.axis_x, m.chin_y], hang: &|_| 0.0, sway: param::HAIR_FRONT, sway_at_one };
-                pin(part, m.chin_y, own);
+            let own = Own { hang_pivot: [m.axis_x, m.chin_y], hang: &|_| 0.0, sway: param::HAIR_FRONT, sway_at_one };
+            pin(part, m.chin_y, own);
+        }
+        Role::HairFront => {
+            // The bangs and the locks hanging beside the face, each on its
+            // own pendulum.
+            let split = FrontSplit::new(layer.img, layer.crop, m);
+            let bangs = motions::sway_by(param::HAIR_FRONT, pos, SWAY_BANGS * hh, |p| split.bangs(p));
+            part.morphs.push(bangs);
+            for (side, ids) in [(Side::Left, [HAIR_SIDE_L, HAIR_SIDE_L2]), (Side::Right, [HAIR_SIDE_R, HAIR_SIDE_R2])] {
+                if split.locks[si(side)].is_some() {
+                    let pos = &part.pos;
+                    let upper = motions::sway_by(ids[0], pos, SWAY_LOCK * hh, |p| split.lock(side, p, false));
+                    let lower = motions::sway_by(ids[1], pos, SWAY_LOCK_TIP * hh, |p| split.lock(side, p, true));
+                    part.morphs.extend([upper, lower]);
+                }
             }
         }
         Role::HairSide(s) => {

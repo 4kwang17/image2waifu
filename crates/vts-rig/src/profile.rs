@@ -59,7 +59,8 @@ const fn cells(per_hh: f32, min: u16, max: u16) -> Cells {
 /// Eyes, irises, lashes, brows, nose, blush and the mouth.
 pub const FEATURE_CELLS: Cells = cells(12.0, 2, 12);
 pub const FACE_CELLS: Cells = cells(7.0, 4, 24);
-pub const HAIR_FRONT_CELLS: Cells = cells(6.0, 3, 24);
+/// Finer than the bangs alone need, so split locks bend smoothly.
+pub const HAIR_FRONT_CELLS: Cells = cells(8.0, 3, 40);
 /// Rows matter for a lock's sway.
 pub const HAIR_SIDE_CELLS: Cells = cells(10.0, 3, 24);
 pub const HAIR_BACK_CELLS: Cells = cells(3.5, 3, 18);
@@ -222,9 +223,31 @@ pub const MOUTH_FORM_PIVOT: f32 = 0.3;
 /// At `Cheek` 0 a blush shows at this opacity; at 1 as drawn.
 pub const BLUSH_REST: f32 = 0.4;
 /// A hair tip travels this far at full sway, hh, growing down the layer as
-/// `share^SWAY_CURVE`.
+/// `share^SWAY_CURVE` (back hair, side-lock layers, bangs cut by the frame).
 pub const SWAY: f32 = 0.24;
 pub const SWAY_CURVE: f32 = 1.4;
+/// Own: the bangs' tips travel this far at full `HairFront`, hh, ...
+pub const SWAY_BANGS: f32 = 0.12;
+/// ... a lock split from them this far at full `HairSideL/R` (its whole
+/// length) and this much more at full `HairSideL2/R2` (its lower segment,
+/// from `LOCK_TIP_FROM` of its length down): a two-link pendulum.
+pub const SWAY_LOCK: f32 = 0.22;
+pub const SWAY_LOCK_TIP: f32 = 0.12;
+pub const LOCK_TIP_FROM: f32 = 0.45;
+/// Own: a `hair_front` column is a lock's when its paint reaches this far
+/// below the eye row, hh (the bangs end near the eyes); runs of such
+/// columns closer than `LOCK_GAP` hh join, and runs narrower than
+/// `LOCK_MIN_WIDTH` hh are strands of the bangs.
+pub const LOCK_DROP: f32 = 0.35;
+pub const LOCK_GAP: f32 = 0.03;
+pub const LOCK_MIN_WIDTH: f32 = 0.08;
+/// Own: a lock swings from this far above the eye row, hh (above it, it is
+/// the bangs' mass) ...
+pub const LOCK_ROOT: f32 = 0.1;
+/// ... and its sway reaches this far past its columns, hh, easing out, so
+/// a lock swinging into the bangs' columns does not fold the triangles
+/// bridging them.
+pub const LOCK_BLEND: f32 = 0.35;
 
 // --- 3.7 body, breath and physics -------------------------------------------
 
@@ -358,34 +381,118 @@ pub struct Spring {
     pub damping: f32,
 }
 
-pub const SPRINGS: [Spring; 3] = [
+/// The locks split from the bangs swing on parameters of their own (not
+/// Live2D standard ids): the character's left lock (on the viewer's right)
+/// and right lock, each a two-link chain whose lower link follows the upper.
+pub const HAIR_SIDE_L: &str = "ParamHairSideL";
+pub const HAIR_SIDE_R: &str = "ParamHairSideR";
+pub const HAIR_SIDE_L2: &str = "ParamHairSideL2";
+pub const HAIR_SIDE_R2: &str = "ParamHairSideR2";
+
+const HEAD_LAG: [(&str, f32, bool); 4] = [
+    (param::ANGLE_X, 1.0, true),
+    (param::ANGLE_Z, 0.64, true),
+    (param::BODY_ANGLE_X, 0.4, true),
+    (param::BODY_ANGLE_Z, 0.4, true),
+];
+
+/// The springs. Inputs a model does not declare are left out (a rig with
+/// none left is dropped). Own, revised after the first visual review (the
+/// hair barely moved): larger output scales, the body's twist and lean as
+/// inputs, and the split locks' chains; v1's three springs were Iki's.
+pub const SPRINGS: [Spring; 7] = [
     Spring {
         id: "hair_front",
-        inputs: &[(param::ANGLE_X, 1.0, true), (param::ANGLE_Z, 0.64, true), (param::AMBIENT_SWAY, 0.25, false)],
+        inputs: &[HEAD_LAG[0], HEAD_LAG[1], HEAD_LAG[2], HEAD_LAG[3], (param::AMBIENT_SWAY, 0.3, false)],
         output: param::HAIR_FRONT,
-        scale: 0.7,
+        scale: 1.0,
         mass: 1.0,
         stiffness: 77.0,
-        damping: 7.0,
+        damping: 6.0,
     },
     Spring {
         id: "hair_side",
-        inputs: &[(param::ANGLE_X, 1.0, true), (param::ANGLE_Z, 0.64, true), (param::AMBIENT_SWAY, 0.3, false)],
+        inputs: &[HEAD_LAG[0], HEAD_LAG[1], HEAD_LAG[2], HEAD_LAG[3], (param::AMBIENT_SWAY, 0.3, false)],
         output: param::HAIR_SIDE,
-        scale: 0.7,
+        scale: 0.9,
         mass: 1.0,
         stiffness: 50.0,
-        damping: 5.6,
+        damping: 5.0,
+    },
+    Spring {
+        id: "hair_side_L",
+        inputs: &[
+            (param::ANGLE_X, 1.3, true),
+            (param::ANGLE_Z, 0.8, true),
+            HEAD_LAG[2],
+            HEAD_LAG[3],
+            (param::AMBIENT_SWAY, 0.35, false),
+        ],
+        output: HAIR_SIDE_L,
+        scale: 1.0,
+        mass: 1.0,
+        stiffness: 38.0,
+        damping: 3.6,
+    },
+    Spring {
+        id: "hair_side_L2",
+        inputs: &[(HAIR_SIDE_L, 1.0, false), (param::ANGLE_X, 0.5, true)],
+        output: HAIR_SIDE_L2,
+        scale: 1.0,
+        mass: 1.0,
+        stiffness: 26.0,
+        damping: 3.0,
+    },
+    Spring {
+        id: "hair_side_R",
+        inputs: &[
+            (param::ANGLE_X, 1.3, true),
+            (param::ANGLE_Z, 0.8, true),
+            HEAD_LAG[2],
+            HEAD_LAG[3],
+            (param::AMBIENT_SWAY, 0.3, false),
+        ],
+        output: HAIR_SIDE_R,
+        scale: 1.0,
+        mass: 1.0,
+        stiffness: 42.0,
+        damping: 3.8,
+    },
+    Spring {
+        id: "hair_side_R2",
+        inputs: &[(HAIR_SIDE_R, 1.0, false), (param::ANGLE_X, 0.5, true)],
+        output: HAIR_SIDE_R2,
+        scale: 1.0,
+        mass: 1.0,
+        stiffness: 29.0,
+        damping: 3.2,
     },
     Spring {
         id: "hair_back",
-        inputs: &[(param::ANGLE_X, 1.0, true), (param::ANGLE_Z, 0.4, true), (param::AMBIENT_SWAY, 1.73, true)],
+        inputs: &[
+            (param::ANGLE_X, 1.0, true),
+            (param::ANGLE_Z, 0.4, true),
+            HEAD_LAG[2],
+            HEAD_LAG[3],
+            (param::AMBIENT_SWAY, 1.73, true),
+        ],
         output: param::HAIR_BACK,
-        scale: 0.35,
+        scale: 0.6,
         mass: 1.0,
         stiffness: 32.0,
-        damping: 4.5,
+        damping: 4.0,
     },
+];
+
+/// A parameter the rigger declares that is not a Live2D standard id:
+/// `(id, name, min, max, default)`.
+pub type Custom = (&'static str, &'static str, f32, f32, f32);
+
+pub const CUSTOM_PARAMS: [Custom; 4] = [
+    (HAIR_SIDE_L, "Left lock sway", -1.0, 1.0, 0.0),
+    (HAIR_SIDE_L2, "Left lock tip sway", -1.0, 1.0, 0.0),
+    (HAIR_SIDE_R, "Right lock sway", -1.0, 1.0, 0.0),
+    (HAIR_SIDE_R2, "Right lock tip sway", -1.0, 1.0, 0.0),
 ];
 
 // --- 3.8 expressions --------------------------------------------------------

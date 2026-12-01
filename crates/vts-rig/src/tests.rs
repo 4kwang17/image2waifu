@@ -489,10 +489,65 @@ fn blush_fades_with_cheek_and_hair_sways_from_its_root() {
     let sway = pose(&rig, &[(param::HAIR_FRONT, 1.0)]);
     let (r, s) = (part_points(&rig, &rest, "hair_front"), part_points(&rig, &sway, "hair_front"));
     let hh = report.measurements["hh"];
+    // Bangs without long locks: they sway whole, from their top to their
+    // tips, `SWAY_BANGS` hh at full sway.
     for (a, b) in r.iter().zip(s) {
         let share = ((a[1] - 60.0) / 80.0).clamp(0.0, 1.0).powf(1.4);
-        assert!((b[0] - a[0] - 0.24 * hh * share).abs() < 0.05, "{a:?} -> {b:?}");
+        assert!((b[0] - a[0] - crate::profile::SWAY_BANGS * hh * share).abs() < 0.05, "{a:?} -> {b:?}");
     }
+}
+
+#[test]
+fn locks_split_from_the_bangs_swing_on_their_own_chains() {
+    // Regression: hair_front was one piece, so its side locks could only
+    // sway with the bangs. Bangs over the face with a lock on each side
+    // falling to y 420: each lock answers its own two parameters, its tip
+    // the lower link's too, and the bangs' sway leaves the locks.
+    let full = full_set();
+    let mut set = LayerSet::new(W, H);
+    for (role, img) in full.iter().filter(|(r, _)| !matches!(r, Role::HairSide(_))) {
+        set.insert(role, img.clone()).unwrap();
+    }
+    let bangs = layer(|i| {
+        rect(i, 120, 60, 280, 200, [70, 50, 40, 255]);
+        rect(i, 90, 60, 120, 420, [70, 50, 40, 255]);
+        rect(i, 280, 60, 310, 420, [70, 50, 40, 255]);
+    });
+    set.insert(Role::HairFront, bangs).unwrap();
+    let Rigged { model, report } = rigged(&set);
+    assert!(report.folds.is_empty(), "{:?}", report.folds);
+    use crate::profile::{HAIR_SIDE_L, HAIR_SIDE_L2, HAIR_SIDE_R, SWAY_LOCK, SWAY_LOCK_TIP};
+    for id in [HAIR_SIDE_L, HAIR_SIDE_L2, HAIR_SIDE_R] {
+        assert!(model.parameter(id).is_some(), "{id} is declared");
+    }
+    let chains: Vec<(&str, Vec<&str>)> = model
+        .physics
+        .iter()
+        .map(|r| (r.output.param.as_str(), r.inputs.iter().map(|i| i.param.as_str()).collect()))
+        .collect();
+    assert!(chains.iter().any(|(out, ins)| *out == HAIR_SIDE_L2 && ins.contains(&HAIR_SIDE_L)), "{chains:?}");
+    let rig = Rig::new(model).unwrap();
+    let hh = report.measurements["hh"];
+    let rest = pose(&rig, &[]);
+    let points = |f: &Frame| part_points(&rig, f, "hair_front").to_vec();
+    let base = points(&rest);
+    let tip = (0..base.len()).find(|&i| base[i] == [295.0, 420.0] || (base[i][0] > 285.0 && base[i][1] >= 419.0));
+    let tip = tip.expect("a vertex at the left lock's tip");
+    let swung = points(&pose(&rig, &[(HAIR_SIDE_L, 1.0)]));
+    assert!((swung[tip][0] - base[tip][0] - SWAY_LOCK * hh).abs() < 0.5, "{:?}", swung[tip]);
+    let whipped = points(&pose(&rig, &[(HAIR_SIDE_L, 1.0), (HAIR_SIDE_L2, 1.0)]));
+    assert!((whipped[tip][0] - base[tip][0] - (SWAY_LOCK + SWAY_LOCK_TIP) * hh).abs() < 0.5);
+    // The bangs' sway moves the bangs' tips, not the lock's.
+    let bangs = points(&pose(&rig, &[(param::HAIR_FRONT, 1.0)]));
+    assert!((bangs[tip][0] - base[tip][0]).abs() < 0.01);
+    let mid = (0..base.len())
+        .filter(|&i| base[i][1] <= 201.0 && (base[i][0] - 200.0).abs() < 30.0)
+        .max_by(|&a, &b| base[a][1].total_cmp(&base[b][1]))
+        .unwrap();
+    assert!(bangs[mid][0] - base[mid][0] > 0.5 * crate::profile::SWAY_BANGS * hh, "{:?}", base[mid]);
+    // The other lock stays.
+    let other = (0..base.len()).find(|&i| base[i][0] < 110.0 && base[i][1] >= 419.0).unwrap();
+    assert!((swung[other][0] - base[other][0]).abs() < 0.01);
 }
 
 #[test]
