@@ -1297,13 +1297,20 @@ sides.
   sheet for eyeballing. For the "check motion" step, `vts render` also takes
   `--area X,Y,W,H` (a close-up, e.g. of the head; with `--sheet` too) and
   `--motion SCRIPT|demo -o DIR`: it steps a `Puppet` at the script's frame
-  rate (fixed `dt`, so physics, blinks and fades show) through eased
+  rate (fixed `dt`, so physics, blinks and fades show; below 10 fps each
+  frame's `dt` is split into updates the engine takes whole, since it
+  clamps an update to 0.1 s and would play in slow motion) through eased
   parameter moves (`SECONDS ID=VALUE ...`), `hold`, `talk SECONDS` (a
-  speech-like lip-sync envelope), `expression ID|stop`, `idle on|off`,
-  `seed` and `fps`, writes `frame_NNNN.png`, a `contact.png` strip of up to
-  24 frames and, when `ffmpeg` is on the PATH, `motion.gif`. `demo` turns,
-  nods and tilts the head each way and combined, blinks, talks, smiles,
-  sways, leans and bows the body, then idles for 6 s.
+  speech-like lip-sync envelope), `vowels SECONDS` (the same, each
+  syllable taking the next vowel's mouth shape), `expression ID|stop`,
+  `idle on|off`, `seed` and `fps` (only before the first frame: the GIF
+  plays at one rate), at most 10 000 frames (`frame_%04d.png`); it first
+  deletes the `frame_NNNN.png` an earlier run left in the directory (a
+  shorter script's GIF spliced them in), then writes `frame_NNNN.png`, a
+  `contact.png` strip of up to 24 frames and, when `ffmpeg` is on the PATH,
+  `motion.gif`. `demo` turns, nods and tilts the head each way and
+  combined, blinks, talks, talks through the vowels, smiles, laughs, sways,
+  leans and bows the body, then idles for 6 s.
 
 ## 4. Renderer (`vts-render`)
 

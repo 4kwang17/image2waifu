@@ -214,7 +214,18 @@ enum Step {
     Ease(f32, Vec<(String, f32)>),
 }
 
-/// Parses a motion script (see `--motion`).
+/// The most frames a motion script may make: their names have four digits
+/// (`frame_9999.png`), which ffmpeg's `frame_%04d.png` reads up to.
+const MAX_FRAMES: usize = 10_000;
+
+/// How many frames a step of `seconds` makes at `fps`.
+fn frames_for(seconds: f32, fps: u32) -> usize {
+    (seconds * fps as f32).round() as usize
+}
+
+/// Parses a motion script (see `--motion`). Its frame rate is set before
+/// its first timed step (the GIF plays at one rate), and it makes at most
+/// `MAX_FRAMES` frames.
 fn parse_script(text: &str) -> Result<Vec<Step>> {
     let seconds = |s: &str, line: usize| -> Result<f32> {
         let v: f32 = s.parse().map_err(|_| anyhow::anyhow!("line {line}: {s:?} is not a number of seconds"))?;
@@ -222,6 +233,7 @@ fn parse_script(text: &str) -> Result<Vec<Step>> {
         Ok(v)
     };
     let mut steps = Vec::new();
+    let (mut fps, mut frames) = (30, 0usize);
     for (n, raw) in text.lines().enumerate() {
         let line = n + 1;
         let words: Vec<&str> = raw.split('#').next().unwrap_or("").split_whitespace().collect();
@@ -232,11 +244,16 @@ fn parse_script(text: &str) -> Result<Vec<Step>> {
                 _ => anyhow::bail!("line {line}: `{head}` takes one argument"),
             }
         };
-        steps.push(match head {
+        let step = match head {
             "fps" => {
-                let fps: u32 = one()?.parse().map_err(|_| anyhow::anyhow!("line {line}: bad frame rate"))?;
-                anyhow::ensure!((1..=120).contains(&fps), "line {line}: fps must be 1..=120");
-                Step::Fps(fps)
+                let rate: u32 = one()?.parse().map_err(|_| anyhow::anyhow!("line {line}: bad frame rate"))?;
+                anyhow::ensure!((1..=120).contains(&rate), "line {line}: fps must be 1..=120");
+                anyhow::ensure!(
+                    frames == 0,
+                    "line {line}: `fps` must come before the first frame (the GIF plays at one rate)"
+                );
+                fps = rate;
+                Step::Fps(rate)
             }
             "seed" => Step::Seed(one()?.parse().map_err(|_| anyhow::anyhow!("line {line}: bad seed"))?),
             "idle" => match one()? {
@@ -258,9 +275,45 @@ fn parse_script(text: &str) -> Result<Vec<Step>> {
                     .collect::<Result<Vec<_>>>()?;
                 Step::Ease(seconds(time, line)?, values)
             }
-        });
+        };
+        if let Step::Talk(t, _) | Step::Ease(t, _) = step {
+            frames += frames_for(t, fps);
+            anyhow::ensure!(
+                frames <= MAX_FRAMES,
+                "line {line}: the script makes over {MAX_FRAMES} frames ({frames} by here at {fps} fps)"
+            );
+        }
+        steps.push(step);
     }
     Ok(steps)
+}
+
+/// Advances `puppet` by `dt` in steps the engine takes whole: it clamps
+/// each update to `MAX_DT` (0.1 s), so one update per frame below 10 fps
+/// would play physics and the idle in slow motion.
+fn advance(puppet: &mut Puppet, dt: f32) -> &vts_engine::Frame {
+    let n = (dt / vts_engine::MAX_DT).ceil().max(1.0) as usize;
+    for _ in 1..n {
+        puppet.update(dt / n as f32);
+    }
+    puppet.update(dt / n as f32)
+}
+
+/// Deletes the `frame_NNNN.png` files a previous run left in `dir`, so
+/// ffmpeg's numbered sequence reads only this run's.
+fn clear_frames(dir: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let numbered = name
+            .strip_prefix("frame_")
+            .and_then(|n| n.strip_suffix(".png"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if numbered && path.is_file() {
+            std::fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// How open the mouth is `t` seconds into talking: one opening per syllable
@@ -297,11 +350,12 @@ fn motion(args: &RenderArgs, model: Model, script: &Path) -> Result<()> {
     let size = args.size.unwrap_or_else(|| fit(shown(puppet.rig(), args.area), 640));
     let options = RenderOptions { size: Some(size), background: args.background, area: args.area };
     std::fs::create_dir_all(&args.out).with_context(|| format!("cannot create {}", args.out.display()))?;
+    clear_frames(&args.out)?;
     let mut fps = 30;
     let mut frames: Vec<PathBuf> = Vec::new();
     let mut skipped = std::collections::BTreeSet::new();
     let mut render = |puppet: &mut Puppet, fps: u32, frames: &mut Vec<PathBuf>| -> Result<()> {
-        let frame = puppet.update(1.0 / fps as f32);
+        let frame = advance(puppet, 1.0 / fps as f32);
         let image = gpu.render(frame, &options)?;
         let image = RgbaImage::from_raw(image.width, image.height, image.rgba).context("render size")?;
         let path = args.out.join(format!("frame_{:04}.png", frames.len()));
@@ -579,6 +633,51 @@ mod tests {
     }
 
     #[test]
+    fn motion_scripts_keep_one_frame_rate_and_a_bounded_length() {
+        // Regression: a later `fps` retimed every frame before it in the
+        // GIF, and a long script ran past `frame_9999.png`, where ffmpeg's
+        // `frame_%04d.png` stops reading.
+        assert!(parse_script("fps 12\nseed 3\n0 ParamAngleX=3\nfps 24\nhold 1").is_ok());
+        let late = parse_script("hold 0.5\nfps 24\n").unwrap_err();
+        assert!(late.to_string().contains("line 2"), "{late}");
+        assert!(parse_script("fps 120\nhold 83.3\n").is_ok());
+        let long = parse_script("fps 120\nhold 83.3\ntalk 0.1\n").unwrap_err();
+        assert!(long.to_string().contains("line 3"), "{long}");
+        assert!(parse_script(&"hold 600\n".repeat(2)).is_err());
+    }
+
+    #[test]
+    fn stale_frames_are_cleared_and_nothing_else() {
+        // Regression: a shorter script rendered into a used directory left
+        // the old run's later frames there, and the GIF spliced them in.
+        let dir = std::env::temp_dir().join(format!("vts-cli-frames-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["frame_0000.png", "frame_0805.png", "frame_12345.png", "frame_x.png", "notes.png", "frame_.png"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        clear_frames(&dir).unwrap();
+        let mut left: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["frame_.png", "frame_x.png", "notes.png"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_low_frame_rate_still_plays_in_real_time() {
+        // Regression: below 10 fps one update a frame went past the engine's
+        // 0.1 s clamp, so physics and the idle ran in slow motion (half
+        // speed at 5 fps).
+        let mut model = Model::new("dot", 8, 8);
+        model.parameters.push(param::standard(param::ANGLE_X).unwrap().to_parameter());
+        let mut puppet = Puppet::new(model, 1).unwrap();
+        for _ in 0..5 {
+            advance(&mut puppet, 1.0 / 5.0);
+        }
+        assert!((puppet.idle_mut().time() - 1.0).abs() < 1e-4, "{}", puppet.idle_mut().time());
+    }
+
+    #[test]
     fn sheet_poses_need_their_parameters() {
         let params = |ids: &[&str]| {
             let declared: Vec<_> = ids.iter().map(|id| param::standard(id).unwrap().to_parameter()).collect();
@@ -610,12 +709,8 @@ mod tests {
         assert_eq!(one.dimensions(), (4, 3));
     }
 
-    /// `vts render --sheet` end to end on a tiny model; skipped without a
-    /// graphics adapter.
-    #[test]
-    fn renders_a_sheet_end_to_end() {
-        let dir = std::env::temp_dir().join(format!("vts-cli-render-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    /// A blue square model on an 8 x 8 canvas, saved in `dir`.
+    fn dot_model(dir: &Path) -> PathBuf {
         let mut model = Model::new("dot", 8, 8);
         model.parameters.push(param::standard(param::ANGLE_X).unwrap().to_parameter());
         model.textures.push(Texture::from_image(&RgbaImage::from_pixel(2, 2, Rgba([0, 0, 255, 255]))).unwrap());
@@ -634,6 +729,16 @@ mod tests {
         });
         let path = dir.join("dot.vts.json");
         model.save(&path).unwrap();
+        path
+    }
+
+    /// `vts render --sheet` end to end on a tiny model; skipped without a
+    /// graphics adapter.
+    #[test]
+    fn renders_a_sheet_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("vts-cli-render-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dot_model(&dir);
         // No .png extension: the output is a PNG whatever its name.
         let out = dir.join("sheet.out");
         let args = RenderArgs {
@@ -661,6 +766,46 @@ mod tests {
         assert_eq!(img.dimensions(), (3 * 16 + 2 * SHEET_GAP, 16));
         assert_eq!(img.get_pixel(8, 8), &Rgba([0, 0, 255, 255]));
         assert_eq!(img.get_pixel(1, 1), &Rgba([255, 255, 255, 255]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `vts render --motion` end to end into a directory a longer run used
+    /// (regression: its later frames stayed and the GIF spliced them in);
+    /// skipped without a graphics adapter.
+    #[test]
+    fn a_motion_replaces_an_earlier_runs_frames() {
+        let dir = std::env::temp_dir().join(format!("vts-cli-motion-{}", std::process::id()));
+        let out = dir.join("frames");
+        std::fs::create_dir_all(&out).unwrap();
+        let path = dot_model(&dir);
+        std::fs::write(out.join("frame_0009.png"), b"stale").unwrap();
+        let script = dir.join("script.txt");
+        std::fs::write(&script, "fps 10\n0.3 ParamAngleX=30\n").unwrap();
+        let args = RenderArgs {
+            model: path,
+            out: out.clone(),
+            params: Vec::new(),
+            size: Some((16, 16)),
+            background: [1.0; 4],
+            sheet: false,
+            area: None,
+            motion: Some(script),
+        };
+        match run(&args) {
+            Ok(()) => {}
+            Err(e) if format!("{e:?}").contains("no graphics adapter") => {
+                eprintln!("skipped: {e:?}");
+                return;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+        let mut frames: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("frame_"))
+            .collect();
+        frames.sort();
+        assert_eq!(frames, ["frame_0000.png", "frame_0001.png", "frame_0002.png"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
