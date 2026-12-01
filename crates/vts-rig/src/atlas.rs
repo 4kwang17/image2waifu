@@ -157,6 +157,13 @@ mod tests {
         let atlas = pack(&sprites, 1.0);
         assert!(atlas.pages.len() >= 5);
         assert!(atlas.pages.iter().all(|p| p.width() <= MAX_PAGE && p.height() <= MAX_PAGE));
+        // Pages are trimmed to what they use, still in whole 8 px blocks, so
+        // the renderer's mip levels divide them evenly.
+        for atlas in [&atlas, &pack(&[sprite(30, 50), sprite(101, 7), sprite(13, 99)], 0.7)] {
+            for page in &atlas.pages {
+                assert_eq!((page.width() % 8, page.height() % 8), (0, 0), "{:?}", page.dimensions());
+            }
+        }
         let big = atlas.placed[5];
         assert_eq!(big.w, 2048);
         assert_eq!(big.h, 40);

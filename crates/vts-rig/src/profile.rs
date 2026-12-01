@@ -382,8 +382,13 @@ pub enum Mix {
     Overwrite,
 }
 
-/// A default expression: id, description, `(parameter, value, blend)`.
-pub type ExpressionSpec = (&'static str, &'static str, &'static [(&'static str, f32, Mix)]);
+/// A default expression: id, description, `(parameter, value, blend)`, and
+/// the parameters its look rests on (a model declaring none of them could
+/// not show what the description promises; empty when nothing beyond what
+/// every model declares).
+pub type ExpressionSpec = (&'static str, &'static str, &'static [(&'static str, f32, Mix)], &'static [&'static str]);
+
+const BROWS: &[&str] = &[param::BROW_L_Y, param::BROW_R_Y, param::BROW_L_ANGLE, param::BROW_R_ANGLE];
 
 /// Own: a starting set an LLM can pick from; tune by eye.
 pub const EXPRESSIONS: [ExpressionSpec; 6] = [
@@ -398,6 +403,7 @@ pub const EXPRESSIONS: [ExpressionSpec; 6] = [
             (param::BROW_L_Y, 0.2, Mix::Add),
             (param::BROW_R_Y, 0.2, Mix::Add),
         ],
+        &[],
     ),
     (
         "sad",
@@ -411,6 +417,7 @@ pub const EXPRESSIONS: [ExpressionSpec; 6] = [
             (param::EYE_L_OPEN, 0.85, Mix::Multiply),
             (param::EYE_R_OPEN, 0.85, Mix::Multiply),
         ],
+        BROWS,
     ),
     (
         "angry",
@@ -422,6 +429,7 @@ pub const EXPRESSIONS: [ExpressionSpec; 6] = [
             (param::BROW_R_Y, -0.4, Mix::Add),
             (param::MOUTH_FORM, -0.5, Mix::Overwrite),
         ],
+        BROWS,
     ),
     (
         "surprised",
@@ -431,6 +439,7 @@ pub const EXPRESSIONS: [ExpressionSpec; 6] = [
             (param::BROW_R_Y, 1.0, Mix::Overwrite),
             (param::MOUTH_OPEN, 0.4, Mix::Overwrite),
         ],
+        &[],
     ),
     (
         "shy",
@@ -440,11 +449,13 @@ pub const EXPRESSIONS: [ExpressionSpec; 6] = [
             (param::MOUTH_FORM, 0.3, Mix::Overwrite),
             (param::EYE_BALL_Y, -0.3, Mix::Add),
         ],
+        &[param::CHEEK],
     ),
     (
         "eyes_closed",
         "both eyes closed, calm",
         &[(param::EYE_L_OPEN, 0.0, Mix::Overwrite), (param::EYE_R_OPEN, 0.0, Mix::Overwrite)],
+        &[],
     ),
 ];
 

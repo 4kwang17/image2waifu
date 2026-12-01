@@ -245,6 +245,110 @@ fn the_head_rolls_about_the_chin() {
     assert!(mouth[1] < chin, "the mouth stays above the chin");
 }
 
+/// Where a 14° world roll at `AngleZ` 30 takes `p` that first hangs back
+/// by `g` of it about `hang`: with a body the head turns 12.8° about the
+/// chin and the upper body 1.2° about the canvas bottom; without, the head
+/// all 14°.
+fn rolled(p: [f32; 2], chin: [f32; 2], body: bool, hang: [f32; 2], g: f32) -> [f32; 2] {
+    let p = vts_engine::Affine::about(hang, -14.0 * g, [0.0, 0.0], 1.0).apply(p);
+    let head = if body { 12.8 } else { 14.0 };
+    let p = vts_engine::Affine::about(chin, head, [0.0, 0.0], 1.0).apply(p);
+    if body { vts_engine::Affine::about([chin[0], H as f32], 1.2, [0.0, 0.0], 1.0).apply(p) } else { p }
+}
+
+#[test]
+fn a_roll_turns_the_head_14_degrees_about_the_chin_and_the_hair_hangs() {
+    for set in [full_set(), minimal_set()] {
+        let body = set.get(Role::Body).is_some();
+        let Rigged { model, report } = rigged(&set);
+        let rig = Rig::new(model).unwrap();
+        let chin = [report.measurements["axis_x"], report.measurements["chin_y"]];
+        let (rest, roll) = (pose(&rig, &[]), pose(&rig, &[(param::ANGLE_Z, 30.0)]));
+        // Rigid on the face (no hang), and the bangs do not hang either.
+        let parts: &[&str] = if body { &["face", "eye_L", "hair_front"] } else { &["face", "eye_L"] };
+        for id in parts {
+            for (r, q) in part_points(&rig, &rest, id).iter().zip(part_points(&rig, &roll, id)) {
+                let want = rolled(*r, chin, body, chin, 0.0);
+                assert!(
+                    (q[0] - want[0]).abs() < 0.05 && (q[1] - want[1]).abs() < 0.05,
+                    "{id}: {r:?} -> {q:?}, want {want:?}"
+                );
+            }
+        }
+        if !body {
+            continue;
+        }
+        // The back hair gives back 0.35 of the roll at its tips (y 420),
+        // about the chin; a side lock 0.45 below its hang band, about (its
+        // crop's centre, its root).
+        let hh = report.measurements["hh"];
+        let root = report.measurements["root_y_L"];
+        let check = |id: &str, hang: [f32; 2], g: &dyn Fn(f32) -> f32| {
+            let mut n = 0;
+            for (r, q) in part_points(&rig, &rest, id).iter().zip(part_points(&rig, &roll, id)) {
+                let want = rolled(*r, chin, true, hang, g(r[1]));
+                // The hang morph's keys sit at AngleZ 0 and ±30, so at 30 it is exact.
+                assert!(
+                    (q[0] - want[0]).abs() < 0.05 && (q[1] - want[1]).abs() < 0.05,
+                    "{id}: {r:?} -> {q:?}, want {want:?}"
+                );
+                n += 1;
+            }
+            assert!(n > 4);
+        };
+        check("hair_back", chin, &|y| 0.35 * geom::smoothstep(chin[1], 420.0, y));
+        check("hair_side_L", [297.5, root], &|y| 0.45 * geom::smoothstep(root, root + 0.2 * hh, y));
+    }
+}
+
+#[test]
+fn a_turn_slides_each_feature_by_its_depth() {
+    let Rigged { model, report } = rigged(&full_set());
+    let rig = Rig::new(model).unwrap();
+    let hh = report.measurements["hh"];
+    let rest = pose(&rig, &[]);
+    let turned = pose(&rig, &[(param::ANGLE_X, 30.0)]);
+    // The body follows the head's turn by 0.3 of its 0.10 hh slide.
+    let follow = 0.03 * hh;
+    // The fields are sampled on the warps' lattices: exact where they are
+    // affine (the eyes, the nose), within the lattice's sampling of the
+    // jaw's smoothstep on the face (two cells span it: 0.8 px at the chin).
+    let moves = |id: &str, want: &dyn Fn([f32; 2]) -> [f32; 2]| {
+        let tol = if id == "face" { 1.0 } else { 0.05 };
+        for (r, q) in part_points(&rig, &rest, id).iter().zip(part_points(&rig, &turned, id)) {
+            let w = want(*r);
+            assert!((q[0] - r[0] - w[0]).abs() < tol && (q[1] - r[1] - w[1]).abs() < tol, "{id}: {r:?} -> {q:?}");
+        }
+    };
+    // Turning toward the viewer's right, eye_L (centre x 245) is far: it
+    // slides 0.21 hh and narrows to 0.8 of its width about its centre; the
+    // near eye_R (centre x 155) slides 0.23 hh and widens to 1.1.
+    moves("eye_L", &|p| [0.21 * hh - 0.2 * (p[0] - 245.0) + follow, 0.0]);
+    moves("eye_R", &|p| [0.23 * hh + 0.1 * (p[0] - 155.0) + follow, 0.0]);
+    // The nose slides 0.32 hh and its tip swings 6° to the far side about
+    // the top of its box (x 200, y 235).
+    moves("nose", &|p| {
+        let o = geom::rotation_offset(p, [200.0, 235.0], -6.0);
+        [0.32 * hh + o[0] + follow, o[1]]
+    });
+    // The face plate slides 0.12 hh above the mouth row, its jaw leading by
+    // up to 0.10 hh at the chin.
+    let chin = report.measurements["chin_y"];
+    let mouth_y = report.measurements["mouth_y"];
+    moves("face", &|p| [(0.12 + 0.10 * geom::smoothstep(mouth_y, chin, p[1])) * hh + follow, 0.0]);
+    // Looking down drops the eyes 0.2175 hh, the nose 0.2775, the plate
+    // 0.18 at its top easing to 0.135 at the chin.
+    let down = pose(&rig, &[(param::ANGLE_Y, -30.0)]);
+    let drop = |id: &str| centroid(part_points(&rig, &down, id))[1] - centroid(part_points(&rig, &rest, id))[1];
+    assert!((drop("eye_L") - 0.2175 * hh).abs() < 0.05, "{}", drop("eye_L"));
+    assert!((drop("nose") - 0.2775 * hh).abs() < 0.05, "{}", drop("nose"));
+    let face_top = report.measurements["face_top"];
+    for (r, q) in part_points(&rig, &rest, "face").iter().zip(part_points(&rig, &down, "face")) {
+        let t = ((r[1] - face_top) / (chin - face_top)).clamp(0.0, 1.0);
+        assert!((q[1] - r[1] - (0.18 + (0.135 - 0.18) * t) * hh).abs() < 0.3, "{r:?} -> {q:?}");
+    }
+}
+
 #[test]
 fn the_iris_follows_the_gaze_inside_its_eye_white() {
     let Rigged { model, report } = rigged(&full_set());
@@ -408,12 +512,55 @@ fn physics_drives_the_hair_from_the_head() {
     puppet.set_idle_enabled(false);
     puppet.update(1.0 / 60.0);
     puppet.set_param(param::ANGLE_X, 30.0);
-    let mut moved = 0.0f32;
+    // Every hair spring lags the turn: the head turns toward the viewer's
+    // right, the tips first swing left (negative), then settle back.
+    let springs = [param::HAIR_FRONT, param::HAIR_SIDE, param::HAIR_BACK];
+    let mut low = [0.0f32; 3];
     for _ in 0..30 {
         puppet.update(1.0 / 60.0);
-        moved = moved.max(puppet.params().get_id(param::HAIR_FRONT).unwrap().abs());
+        for (l, id) in low.iter_mut().zip(springs) {
+            *l = l.min(puppet.params().get_id(id).unwrap());
+        }
     }
-    assert!(moved > 0.05, "the bangs swing when the head turns: {moved}");
+    for (l, id) in low.iter().zip(springs) {
+        assert!(*l < -0.05, "{id} swings against the turn: {l}");
+    }
+    for _ in 0..600 {
+        puppet.update(1.0 / 60.0);
+    }
+    for id in springs {
+        assert!(puppet.params().get_id(id).unwrap().abs() < 0.02, "{id} settles once the head holds");
+    }
+}
+
+#[test]
+fn side_locks_sway_from_their_root_and_hang_from_the_face_without_bangs() {
+    let Rigged { model, report } = rigged(&full_set());
+    let (hh, root) = (report.measurements["hh"], report.measurements["root_y_L"]);
+    let rig = Rig::new(model).unwrap();
+    let (rest, sway) = (pose(&rig, &[]), pose(&rig, &[(param::HAIR_SIDE, 1.0)]));
+    for (a, b) in part_points(&rig, &rest, "hair_side_L").iter().zip(part_points(&rig, &sway, "hair_side_L")) {
+        let share = ((a[1] - root) / (380.0 - root)).clamp(0.0, 1.0).powf(1.4);
+        assert!((b[0] - a[0] - 0.24 * hh * share).abs() < 0.05, "{a:?} -> {b:?}");
+    }
+    let mut set = LayerSet::new(W, H);
+    for (role, img) in full_set().iter().filter(|(r, _)| *r != Role::HairFront) {
+        set.insert(role, img.clone()).unwrap();
+    }
+    let Rigged { model, .. } = rigged(&set);
+    assert_eq!(model.part("hair_side_L").unwrap().parent.as_deref(), Some("face_turn"));
+}
+
+#[test]
+fn arms_ride_the_body_warp() {
+    let mut set = full_set();
+    set.insert(Role::Arm(Side::Left), layer(|i| rect(i, 300, 380, 360, H, SKIN))).unwrap();
+    let Rigged { model, .. } = rigged(&set);
+    assert_eq!(model.part("arm_L").unwrap().parent.as_deref(), Some("body_warp"));
+    let rig = Rig::new(model).unwrap();
+    let (rest, slid) = (pose(&rig, &[]), pose(&rig, &[(param::BODY_ANGLE_X, 10.0)]));
+    let dx = centroid(part_points(&rig, &slid, "arm_L"))[0] - centroid(part_points(&rig, &rest, "arm_L"))[0];
+    assert!(dx > 1.0, "{dx}");
 }
 
 /// The extremes vertex `i` can reach through `morphs`: per axis, the sum of
@@ -723,8 +870,13 @@ fn missing_and_empty_optional_layers_are_dropped_with_a_reason() {
     assert!(model.deformer("body_warp").is_none());
     assert!(model.parameter(param::BODY_ANGLE_X).is_none() && model.parameter(param::HAIR_FRONT).is_none());
     assert!(model.physics.is_empty());
+    // Without brows or a blush, the expressions whose look rests on them go
+    // (an "angry" with no brows to lower would be a plain frown).
     let ids: Vec<&str> = model.expressions.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(ids, ["smile", "sad", "angry", "surprised", "shy", "eyes_closed"]);
+    assert_eq!(ids, ["smile", "surprised", "eyes_closed"]);
+    for id in ["sad", "angry", "shy"] {
+        assert!(report.dropped.iter().any(|d| d.starts_with(&format!("expression {id}: its look rests on"))));
+    }
     assert!(model.expressions.iter().all(|e| e.params.iter().all(|p| model.parameter(&p.param).is_some())));
     // Without a body the head still breathes.
     let Some(Deformer::Rotation(upper)) = model.deformer("upper_body") else { panic!() };
@@ -786,6 +938,48 @@ fn warns_about_a_nose_patch_and_a_stray_island() {
         report.warnings
     );
     assert!(report.to_string().contains("warning: nose:"));
+}
+
+#[test]
+fn warns_about_each_odd_layer() {
+    let warned = |set: &LayerSet, start: &str| {
+        let Rigged { report, .. } = rigged(set);
+        assert!(report.warnings.iter().any(|w| w.starts_with(start)), "no {start:?} in {:?}", report.warnings);
+    };
+    let with = |role: Role, img: RgbaImage| {
+        let mut set = full_set();
+        set.insert(role, img).unwrap();
+        set
+    };
+    let white = [255, 255, 255, 255];
+    warned(&with(Role::Eye(Side::Right), layer(|i| rect(i, 135, 205, 175, 225, white))), "eyes: their centres differ");
+    warned(&with(Role::Mouth, layer(|i| rect(i, 140, 270, 260, 278, [150, 50, 60, 255]))), "mouth: 120 px wide");
+    warned(
+        &with(Role::Iris(Side::Left), layer(|i| ellipse(i, 245.0, 190.0, 25.0, 9.0, [40, 80, 200, 255]))),
+        "iris_L: 50 px wide",
+    );
+    warned(
+        &with(Role::Brow(Side::Left), layer(|i| rect(i, 225, 204, 265, 210, [70, 50, 40, 255]))),
+        "brow_L: sits below",
+    );
+    warned(
+        &with(Role::Nose, layer(|i| rect(i, 340, 235, 346, 241, [200, 150, 140, 255]))),
+        "nose: its centre lies outside",
+    );
+    warned(
+        &with(Role::Brow(Side::Right), layer(|i| rect(i, 135, 158, 175, 164, [70, 50, 40, 100]))),
+        "brow_R: no pixel reaches",
+    );
+    // The chin closer than 20 % of the face's height to the eye row.
+    let mut set = full_set();
+    set.insert(Role::Face, layer(|i| ellipse(i, 200.0, 120.0, 100.0, 120.0, SKIN))).unwrap();
+    for (side, x0) in [(Side::Left, 225), (Side::Right, 135)] {
+        set.insert(Role::Eye(side), layer(|i| rect(i, x0, 210, x0 + 40, 226, white))).unwrap();
+        set.insert(Role::Iris(side), layer(|i| ellipse(i, x0 as f32 + 20.0, 218.0, 7.0, 7.0, [40, 80, 200, 255])))
+            .unwrap();
+    }
+    set.insert(Role::Mouth, layer(|i| rect(i, 190, 232, 210, 236, [150, 50, 60, 255]))).unwrap();
+    warned(&set, "face: the chin is only");
 }
 
 #[test]

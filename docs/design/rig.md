@@ -935,7 +935,12 @@ divide by its ±20 sway range):
 
 A default set with descriptions an LLM can pick from (a starting point; tune
 by eye). Parameters the model does not declare are dropped, and an expression
-left empty is dropped. `L/R` means both sides.
+left empty is dropped, as is one whose look rests on parameters the model
+declares none of (Iki's `needs`): `sad` and `angry` on the brows, `shy` on
+the cheek, since an LLM choosing by description would otherwise get a plain
+frown for "angry" or a small smile for "blushing". (See-through layer sets
+have no blush layer, so their models offer no `shy`.) `L/R` means both
+sides.
 
 | id | parameters (value, blend) |
 |---|---|
