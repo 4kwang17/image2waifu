@@ -112,12 +112,7 @@ pub(crate) fn resize(img: &RgbaImage, width: u32, height: u32) -> RgbaImage {
     let mut pre = Rgba32FImage::new(img.width(), img.height());
     for (o, p) in pre.pixels_mut().zip(img.pixels()) {
         let a = f32::from(p[3]) / 255.0;
-        o.0 = [
-            f32::from(p[0]) / 255.0 * a,
-            f32::from(p[1]) / 255.0 * a,
-            f32::from(p[2]) / 255.0 * a,
-            a,
-        ];
+        o.0 = [f32::from(p[0]) / 255.0 * a, f32::from(p[1]) / 255.0 * a, f32::from(p[2]) / 255.0 * a, a];
     }
     let scaled = imageops::resize(&pre, width, height, imageops::FilterType::Lanczos3);
     let mut out = RgbaImage::new(width, height);

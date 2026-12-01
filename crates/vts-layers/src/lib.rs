@@ -10,8 +10,8 @@
 
 mod ops;
 mod role;
-mod set;
 pub mod seethrough;
+mod set;
 
 pub use role::{ParseRoleError, Role, Side};
 pub use set::{LayerSet, LayersError};

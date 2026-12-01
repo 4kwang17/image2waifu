@@ -22,11 +22,7 @@ pub enum LayersError {
         source: image::ImageError,
     },
     #[error("layer {role} is {got:?} px, but the canvas is {expected:?} px")]
-    SizeMismatch {
-        role: Role,
-        expected: (u32, u32),
-        got: (u32, u32),
-    },
+    SizeMismatch { role: Role, expected: (u32, u32), got: (u32, u32) },
     /// The input cannot become a usable layer set (missing or empty parts).
     #[error("{0}")]
     Unusable(String),
@@ -119,7 +115,10 @@ impl LayerSet {
         }
         found.sort();
         let Some((_, first)) = found.first() else {
-            return Err(LayersError::Unusable(format!("no role layers (face.png, eye_L.png, ...) in {}", dir.display())));
+            return Err(LayersError::Unusable(format!(
+                "no role layers (face.png, eye_L.png, ...) in {}",
+                dir.display()
+            )));
         };
         let (w, h) = image::image_dimensions(first).map_err(|e| LayersError::image(first, e))?;
         let mut set = Self::new(w, h);

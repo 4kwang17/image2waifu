@@ -25,9 +25,8 @@ pub const DEFAULT_WIDTH: u32 = 1100;
 const NOISE_ALPHA: u8 = 15;
 
 /// Tags merged into the single `body` role, back to front.
-const BODY_TAGS: [&str; 10] = [
-    "wings", "tail", "legwear", "footwear", "bottomwear", "neck", "topwear", "neckwear", "handwear", "objects",
-];
+const BODY_TAGS: [&str; 10] =
+    ["wings", "tail", "legwear", "footwear", "bottomwear", "neck", "topwear", "neckwear", "handwear", "objects"];
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -64,7 +63,8 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
     tags.size = Some(face.dimensions());
     let eyewhite = tags.load("eyewhite")?.ok_or_else(|| unusable(dir, "has no eyewhite layer"))?;
 
-    let face_box = ops::alpha_bbox(&face, 128).ok_or_else(|| unusable(dir, "has a face layer with no opaque pixels"))?;
+    let face_box =
+        ops::alpha_bbox(&face, 128).ok_or_else(|| unusable(dir, "has a face layer with no opaque pixels"))?;
     let eye_box = ops::alpha_bbox(&eyewhite, 64);
     let centre_x = eye_box.map_or(face_box.center_x(), |b| b.center_x());
 
@@ -198,10 +198,7 @@ impl Tags<'_> {
 /// Splits a paired part at the face centre line: `[character's left, character's right]`.
 /// The character's left is on the viewer's right.
 fn split_lr(img: &RgbaImage, centre_x: f32) -> [RgbaImage; 2] {
-    [
-        ops::masked(img, |x, _| x as f32 >= centre_x),
-        ops::masked(img, |x, _| (x as f32) < centre_x),
-    ]
+    [ops::masked(img, |x, _| x as f32 >= centre_x), ops::masked(img, |x, _| (x as f32) < centre_x)]
 }
 
 /// Splits one eye's lash into the upper lash, which folds down on a blink, and
@@ -229,12 +226,7 @@ fn bust_box(face: Rect, eyes: Option<Rect>) -> Rect {
     let x0 = cx - side / 2.0;
     let y0 = face.y0 as f32 - 0.9 * fw;
     let y1 = (chin + 2.2 * (chin - eye_y)).min(y0 + 1.4 * side);
-    Rect {
-        x0: x0.round() as i64,
-        y0: y0.round() as i64,
-        x1: (x0 + side).round() as i64,
-        y1: y1.round() as i64,
-    }
+    Rect { x0: x0.round() as i64, y0: y0.round() as i64, x1: (x0 + side).round() as i64, y1: y1.round() as i64 }
 }
 
 fn unusable(dir: &Path, what: &str) -> LayersError {
@@ -289,7 +281,9 @@ mod tests {
 
         assert_eq!(set.width(), 300);
         assert!(set.missing_required().is_empty());
-        for role in [Role::Iris(Side::Left), Role::Lash(Side::Right), Role::LashLower(Side::Right), Role::HairFront, Role::Body] {
+        for role in
+            [Role::Iris(Side::Left), Role::Lash(Side::Right), Role::LashLower(Side::Right), Role::HairFront, Role::Body]
+        {
             assert!(set.get(role).is_some(), "missing {role}");
         }
         assert!(report.skipped.contains(&"nose".to_owned()));

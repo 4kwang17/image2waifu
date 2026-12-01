@@ -117,11 +117,8 @@ impl FromStr for Role {
     /// Accepts the file stem, ignoring case and treating `-` and spaces as `_`:
     /// `eye_L`, `Eye-L` and `eye l` all parse as `Role::Eye(Side::Left)`.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let norm: String = s
-            .trim()
-            .chars()
-            .map(|c| if c == '-' || c == ' ' { '_' } else { c.to_ascii_lowercase() })
-            .collect();
+        let norm: String =
+            s.trim().chars().map(|c| if c == '-' || c == ' ' { '_' } else { c.to_ascii_lowercase() }).collect();
         let (base, side) = match norm.rsplit_once('_') {
             Some((b, "l")) => (b, Some(Side::Left)),
             Some((b, "r")) => (b, Some(Side::Right)),
