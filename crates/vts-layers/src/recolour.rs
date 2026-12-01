@@ -65,6 +65,7 @@ const BINS: usize = 32;
 /// line art below the range: none under `LINE_ART` luma (or the range's
 /// bottom less `LINE_ART_RAMP`, on darker hair), rising over the next
 /// `LINE_ART_RAMP`, so dark line art in hidden strands stays.
+///
 /// A pixel is more colourful than the hair (an ornament) from 8 over the
 /// norm of the confirmed hue at its luma, or of `ORNAMENT_CHROMA` on more
 /// neutral hair, and greyer from 4 under it (the sample's black hair has a

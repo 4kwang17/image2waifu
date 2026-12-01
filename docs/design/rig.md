@@ -1053,12 +1053,14 @@ likewise for the brow parameters.
   the eye row (the bangs end near the eyes); runs of such columns closer
   than `0.03·hh` join, runs narrower than `0.08·hh` are strands of the
   bangs, and the runs right of the axis are the character's left lock
-  (`L`), those left of it the right lock (`R`), each spanning its runs.
+  (`L`), those left of it the right lock (`R`), each spanning its runs
+  (bangs between two runs of one side then swing with the lock, which
+  folds nothing; neither real set has two).
   Silver: a long left-of-axis lock (x 330–490, to y 1102) and short strands
   right of it (x 670–760); the sample: a lock each side (x 340–470 and
   640–770). A run centred exactly on the axis is `L`'s. A lock swings from
   `root = eye_y − 0.1·hh` (above, it is the bangs' mass, though held: the
-  lock's columns take neither sway there, 6) to its lowest
+  lock's columns take neither sway there, section 6) to its lowest
   paint; its membership is 1 over its columns, easing to 0 (smoothstep)
   over a band outside them, at least `0.35·hh` wide and, down the lock,
   `1.5·(0.22·t^1.4 + 0.12·u^1.4 + 0.12·t_b^1.4)·hh / 0.75` (`t`, `u`, `t_b`
