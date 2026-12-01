@@ -4,6 +4,8 @@
 use eframe::egui;
 use vts_project::{EventKind, Stage, Status, format_time};
 
+use super::jobs::Job;
+use super::work::Done;
 use super::{Intent, Message, Open, Step};
 
 pub fn status_color(status: Status) -> egui::Color32 {
@@ -76,34 +78,57 @@ pub fn top_bar(ui: &mut egui::Ui, open: Option<&Open>, intents: &mut Vec<Intent>
     });
 }
 
-/// The running job (with a stop button), else the last message; the
-/// project's folder on the right.
-pub fn status_bar(ui: &mut egui::Ui, open: Option<&Open>, message: Option<&Message>, intents: &mut Vec<Intent>) {
+/// The running job (its Stop button first, so a long progress line cannot
+/// push it away), else the last message; jobs still stopping; the
+/// project's folder on the right. Long lines are cut, whole on hover.
+pub fn status_bar(
+    ui: &mut egui::Ui,
+    open: Option<&Open>,
+    draining: &[Job<Done>],
+    message: Option<&Message>,
+    intents: &mut Vec<Intent>,
+) {
     ui.horizontal(|ui| {
-        if let Some(job) = open.and_then(|o| o.job.as_ref()) {
-            ui.spinner();
-            let seconds = job.elapsed().as_secs_f32();
-            ui.label(format!("{}… {seconds:.0} s", capitalized(job.label())));
-            if let Some(line) = job.tail(1).pop() {
-                ui.weak(line);
-            }
-            let stop = if job.cancelling() { "Stopping…" } else { "Stop" };
-            if ui.add_enabled(!job.cancelling(), egui::Button::new(stop)).clicked() {
-                intents.push(Intent::Stop);
-            }
-        } else if let Some(message) = message {
-            if message.error {
-                ui.colored_label(ui.visuals().error_fg_color, &message.text);
-            } else {
-                ui.label(&message.text);
-            }
-        }
-        if let Some(open) = open {
+        let folder = open.map(|open| open.dir.root().display().to_string());
+        // The folder's room on the right, kept for it.
+        let room = folder.as_ref().map_or(0.0, |f| (f.chars().count() as f32 * 6.5).min(320.0));
+        let width = (ui.available_width() - room - 12.0).max(80.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                if let Some(job) = open.and_then(|o| o.job.as_ref()) {
+                    ui.spinner();
+                    let seconds = job.elapsed().as_secs_f32();
+                    ui.label(format!("{}… {seconds:.0} s", capitalized(job.label())));
+                    let stop = if job.cancelling() { "Stopping…" } else { "Stop" };
+                    if ui.add_enabled(!job.cancelling(), egui::Button::new(stop)).clicked() {
+                        intents.push(Intent::Stop);
+                    }
+                    if let Some(line) = job.tail(1).pop() {
+                        cut(ui, egui::RichText::new(line).weak());
+                    }
+                } else if let Some(job) = draining.first() {
+                    ui.spinner();
+                    cut(ui, egui::RichText::new(format!("Stopping {}…", job.label())).weak());
+                } else if let Some(message) = message {
+                    let text = egui::RichText::new(&message.text);
+                    cut(ui, if message.error { text.color(ui.visuals().error_fg_color) } else { text });
+                }
+            },
+        );
+        if let Some(folder) = folder {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak(open.dir.root().display().to_string());
+                cut(ui, egui::RichText::new(folder).weak());
             });
         }
     });
+}
+
+/// `text` on one line, cut to the room there is (egui shows the whole of
+/// it on hover).
+fn cut(ui: &mut egui::Ui, text: egui::RichText) {
+    ui.add(egui::Label::new(text).truncate());
 }
 
 fn capitalized(text: &str) -> String {
@@ -173,7 +198,9 @@ pub fn feedback(ui: &mut egui::Ui, open: &mut Open, stage: Stage, redo: Option<&
         );
         let has_text = !open.drafts.feedback[index].trim().is_empty();
         ui.horizontal(|ui| {
-            if ui.add_enabled(has_text, egui::Button::new("Save feedback")).clicked() {
+            // Feedback waits while a job runs: it is for the next run.
+            let save = egui::Button::new("Save feedback");
+            if ui.add_enabled(has_text && open.job.is_none(), save).clicked() {
                 intents.push(Intent::Feedback { stage, redo: false });
             }
             if let Some(label) = redo {

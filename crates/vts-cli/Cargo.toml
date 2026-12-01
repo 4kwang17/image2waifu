@@ -19,7 +19,8 @@ metal = ["vts-voice/metal"]
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-image = { version = "0.25.9", default-features = false, features = ["png"] }
+# `vts project picture` takes PNG, JPEG or WebP, as the wizard does.
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp"] }
 serde_json = "1.0.154"
 vts-engine.workspace = true
 vts-layers.workspace = true

@@ -4,6 +4,8 @@
 //! rigging, the live puppet and the way out to the viewer.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -15,6 +17,8 @@ use vts_project::{ProjectDir, Stage, Status};
 use vts_voice::Checkpoint;
 
 use super::config::Config;
+use super::jobs::Job;
+use super::work::{self, Done, StageRecord};
 use super::{Step, Wizard};
 use crate::app::{Startup, StudioApp};
 use crate::companion::Companion;
@@ -56,11 +60,13 @@ fn harness(wizard: Wizard) -> Harness<'static, StudioApp> {
     // The wizard shows Korean and Japanese text, which the app draws with
     // the system's fonts (eframe's fallback) and the headless harness has
     // none of: tofu there, not a panic.
+    let gpu = crate::gpu_setup_lock();
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1280.0, 860.0))
         .allow_missing_glyphs()
         .wgpu()
         .build_eframe(|cc| StudioApp::new(cc, startup).expect("the app starts"));
+    drop(gpu);
     harness.run_steps(2);
     harness
 }
@@ -71,6 +77,10 @@ fn the_wizard<'a>(harness: &'a mut Harness<'_, StudioApp>) -> &'a mut Wizard {
 
 /// Runs frames until the wizard's background work is done.
 fn settle(harness: &mut Harness<'_, StudioApp>) {
+    settle_within(harness, Duration::from_secs(300));
+}
+
+fn settle_within(harness: &mut Harness<'_, StudioApp>, limit: Duration) {
     let start = Instant::now();
     loop {
         harness.step();
@@ -80,9 +90,31 @@ fn settle(harness: &mut Harness<'_, StudioApp>) {
                 return;
             }
         }
-        assert!(start.elapsed() < Duration::from_secs(300), "the wizard's job did not end");
+        assert!(start.elapsed() < limit, "the wizard's job did not end");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn message(harness: &mut Harness<'_, StudioApp>) -> String {
+    the_wizard(harness).message.clone().map(|m| m.text).unwrap_or_default()
+}
+
+/// A job standing in for slow work that does not look at Stop: it waits
+/// for `gate`, then returns what `result` makes.
+fn gated(
+    ctx: &egui::Context,
+    label: &str,
+    gate: &Arc<AtomicBool>,
+    result: impl FnOnce(&super::jobs::Progress) -> anyhow::Result<Done> + Send + 'static,
+) -> Job<Done> {
+    let gate = gate.clone();
+    Job::spawn(ctx, label, move |progress| {
+        let start = Instant::now();
+        while !gate.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        result(progress)
+    })
 }
 
 fn status(harness: &mut Harness<'_, StudioApp>, stage: Stage) -> Status {
@@ -333,6 +365,11 @@ fn the_layer_split_command_runs_and_its_output_is_mapped() {
 /// next of `replies` (as the message's content), keeping connections open.
 /// Returns its base URL and the request bodies it saw.
 fn mock_llm(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    mock_llm_after(replies, Duration::ZERO)
+}
+
+/// [`mock_llm`] answering each chat request after `delay`.
+fn mock_llm_after(replies: Vec<String>, delay: Duration) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -369,6 +406,7 @@ fn mock_llm(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::Mutex<Ve
                     let answer = if request_line.starts_with("GET") {
                         serde_json::json!({"object": "list", "data": [{"id": "mock-vl", "object": "model"}]})
                     } else {
+                        std::thread::sleep(delay);
                         log.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
                         let content = replies.lock().unwrap().pop_front().unwrap_or_default();
                         serde_json::json!({"choices": [{"message": {"role": "assistant", "content": content},
@@ -594,5 +632,361 @@ fn the_voice_step_plays_the_voice_and_reuses_it() {
             image.save(workspace().join("out/app/kittest-wizard-voice.png")).unwrap();
         }
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The harness on the persona step with its card loaded. It starts on the
+/// picture step: the card editor has a text field without an accessible
+/// name (`card.rs`), which the harness refuses at its start.
+fn at_the_card(mut wizard: Wizard) -> Harness<'static, StudioApp> {
+    wizard.go(Step::Picture);
+    let mut harness = harness(wizard);
+    settle(&mut harness);
+    the_wizard(&mut harness).go(Step::Persona);
+    settle_within(&mut harness, Duration::from_secs(30));
+    harness
+}
+
+fn sample_card() -> vts_persona::Card {
+    vts_persona::Card::from_json(include_str!("../../../vts-persona/tests/data/card_ko.json")).unwrap()
+}
+
+/// A voice "designed again" (a job standing in for `design_voice`) while
+/// the card is edited and saved: the save waits for the job, as feedback
+/// does, so the voice the job makes is recorded and what is on disk is
+/// what the project records. (The save used to go through, the voice's
+/// record was then refused after its files were written, and the approved
+/// voice was lost.)
+#[test]
+fn changes_to_the_project_wait_for_the_running_job() {
+    let dir = scratch("hold");
+    let (root, mut wizard) = persona_project(&dir, Step::Persona);
+    let open = wizard.project.as_mut().unwrap();
+    open.dir.set_persona(&work::persona_output(&sample_card()).unwrap(), "test").unwrap();
+    open.dir.approve(Stage::Persona).unwrap();
+    let old = vts_project::VoiceOutput { profile: b"{\"old\": 1}".to_vec(), clip: Some(b"RIFF-old".to_vec()) };
+    open.dir.set_voice(&old, "designed").unwrap();
+    open.dir.approve(Stage::Voice).unwrap();
+    let mut harness = at_the_card(wizard);
+
+    let gate = Arc::new(AtomicBool::new(false));
+    let new = vts_project::VoiceOutput { profile: b"{\"new\": 1}".to_vec(), clip: Some(b"RIFF-new".to_vec()) };
+    let staged = vts_project::Staged::voice(&new);
+    let view = work::VoiceData {
+        name: "Lumi".into(),
+        description: String::new(),
+        text: String::new(),
+        language: String::new(),
+        seed: Some(1),
+        prepared: Vec::new(),
+        clip: None,
+        fingerprint: staged.fingerprint(),
+    };
+    let ctx = harness.ctx.clone();
+    let open = the_wizard(&mut harness).project.as_mut().unwrap();
+    open.made_from = Some(open.project().current_inputs(Stage::Voice));
+    open.job = Some(gated(&ctx, "designing the voice", &gate, move |_| {
+        Ok(Done::Voice { record: Some(StageRecord { staged, note: "designed again".into() }), view: Box::new(view) })
+    }));
+    let editor = open.persona.editor.as_mut().expect("the card is in the editor");
+    editor.value["concept"] = "밤마다 등불을 드는 은발의 등불지기 버튜버".into();
+    harness.run_steps(2);
+    harness.get_by_label("Save edits").click();
+    harness.run_steps(2);
+    let refused = error(&mut harness).unwrap_or_default();
+    assert!(refused.contains("wait for designing the voice to finish"), "{refused}");
+    assert_eq!(status(&mut harness, Stage::Persona), Status::Approved, "the card was not saved yet");
+    the_wizard(&mut harness).project.as_mut().unwrap().drafts.feedback[3] = "warmer".into();
+    harness.get_by_label("Feedback").click();
+    harness.run_steps(2);
+    assert!(harness.get_by_label("Save feedback").accesskit_node().is_disabled(), "feedback waits too");
+
+    gate.store(true, Ordering::Relaxed);
+    settle(&mut harness);
+    assert_eq!(error(&mut harness), None);
+    assert_eq!(std::fs::read(root.join("voice.wav")).unwrap(), b"RIFF-new");
+    assert_eq!(status(&mut harness, Stage::Voice), Status::Ready);
+    assert_eq!(ProjectDir::open(&root).unwrap().sync().unwrap(), [], "the project records what is on disk");
+    // Now the edit saves, and the new voice is stale for it.
+    harness.get_by_label("Save edits").click();
+    harness.run_steps(2);
+    assert_eq!(error(&mut harness), None);
+    assert_eq!(status(&mut harness, Stage::Persona), Status::Ready);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A layer retouched in an image editor while the wizard is open: the
+/// layers step loads it once, the project takes it in as changed outside
+/// the app, and nothing loads again. (The view used to be tagged with the
+/// files' fingerprint and the project kept the old one, so it loaded every
+/// frame and the wizard stayed busy.)
+#[test]
+fn files_changed_while_the_wizard_is_open_are_taken_in_once() {
+    let dir = scratch("changed");
+    let root = dir.join("mika");
+    let mut project = ProjectDir::create(&root, "mika").unwrap();
+    let picture = dir.join("mika.png");
+    RgbaImage::from_pixel(64, 48, Rgba([30, 60, 90, 255])).save(&picture).unwrap();
+    project.set_picture(&picture).unwrap();
+    project.approve(Stage::Picture).unwrap();
+    let layers = dir.join("layer-set");
+    small_layers(&layers);
+    project.set_layers(&vts_project::import_layers(&layers, 1100).unwrap().set, None, "test").unwrap();
+    project.approve(Stage::Layers).unwrap();
+    let mut wizard = wizard(&dir);
+    wizard.open(&root).unwrap();
+    wizard.go(Step::Picture);
+    let mut harness = harness(wizard);
+    settle(&mut harness);
+
+    RgbaImage::from_pixel(40, 30, Rgba([9, 9, 9, 255])).save(root.join("layers/face.png")).unwrap();
+    harness.get_by_label("Layers").click();
+    settle_within(&mut harness, Duration::from_secs(30));
+    assert_eq!(message(&mut harness), "Changed outside the app: Layers");
+    assert_eq!(status(&mut harness, Stage::Layers), Status::Ready, "a retouched layer waits for a check");
+    harness.run_steps(10);
+    assert!(!the_wizard(&mut harness).busy(), "nothing loads again");
+    assert_eq!(ProjectDir::open(&root).unwrap().sync().unwrap(), []);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A project closed while a job runs: the job's result is never written,
+/// and no project opens until it has ended (it would run beside the next
+/// job, or into the same folder).
+#[test]
+fn a_closed_projects_job_writes_nothing_and_holds_the_next_open() {
+    let dir = scratch("close");
+    let (root, wizard) = persona_project(&dir, Step::Layers);
+    let mut harness = harness(wizard);
+    settle(&mut harness);
+    let set_dir = dir.join("layer-set");
+    small_layers(&set_dir);
+    let gate = Arc::new(AtomicBool::new(false));
+    let ctx = harness.ctx.clone();
+    let open = the_wizard(&mut harness).project.as_mut().unwrap();
+    open.made_from = Some(open.project().current_inputs(Stage::Layers));
+    let layout = open.dir.layout().clone();
+    open.job = Some(gated(&ctx, "importing the layers", &gate, move |progress| {
+        work::import(&layout, &set_dir, 1100, progress)
+    }));
+    harness.get_by_label("Close project").click();
+    harness.run_steps(2);
+    assert!(the_wizard(&mut harness).project.is_none());
+    assert!(the_wizard(&mut harness).busy(), "the job is still stopping");
+    let error = the_wizard(&mut harness).open(&root).unwrap_err().to_string();
+    assert!(error.contains("wait for importing the layers to stop"), "{error}");
+
+    gate.store(true, Ordering::Relaxed);
+    settle(&mut harness);
+    the_wizard(&mut harness).open(&root).unwrap();
+    assert_eq!(status(&mut harness, Stage::Layers), Status::Pending, "its layers were never recorded");
+    assert!(!root.join("layers").exists(), "nor written");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Stop on a card draft gives up on it at once: the wizard is free again,
+/// and the server's late answer is ignored.
+#[test]
+fn stop_gives_up_on_a_draft_at_once() {
+    let dir = scratch("persona-stop");
+    let (url, seen) = mock_llm_after(vec![card_reply().to_string()], Duration::from_secs(3));
+    let (root, mut wizard) = persona_project(&dir, Step::Persona);
+    let open = wizard.project.as_mut().unwrap();
+    open.drafts.llm.base_url = url;
+    open.drafts.llm.model = "mock-vl".into();
+    let mut harness = harness(wizard);
+    settle(&mut harness);
+    harness.get_by_label("Draft the card").click();
+    harness.run_steps(3);
+    harness.get_by_label("Stop").click();
+    harness.run_steps(2);
+    assert!(the_wizard(&mut harness).project.as_ref().unwrap().job.is_none(), "given up at once");
+    assert!(message(&mut harness).contains("its answer will be ignored"), "{}", message(&mut harness));
+    assert!(!harness.get_by_label("Draft the card").accesskit_node().is_disabled(), "free for another try");
+    settle_within(&mut harness, Duration::from_secs(20));
+    assert_eq!(seen.lock().unwrap().len(), 1, "the server did answer");
+    assert_eq!(status(&mut harness, Stage::Persona), Status::Pending);
+    assert!(!root.join("persona.json").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The persona step shows the picture beside the card: a picture that
+/// cannot load must not keep the card from loading.
+#[test]
+fn a_picture_that_cannot_load_does_not_keep_the_card_away() {
+    let dir = scratch("persona-broken-picture");
+    let (root, _) = persona_project(&dir, Step::Persona);
+    let mut project = ProjectDir::open(&root).unwrap();
+    project.set_persona(&work::persona_output(&sample_card()).unwrap(), "test").unwrap();
+    std::fs::write(root.join("picture.png"), b"not a png").unwrap();
+    project.sync().unwrap();
+    let mut wizard = wizard(&dir);
+    wizard.open(&root).unwrap();
+    let mut harness = at_the_card(wizard);
+    let open = the_wizard(&mut harness).project.as_ref().unwrap();
+    assert!(open.picture.is_none());
+    assert!(open.persona.editor.is_some(), "the card loaded");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// "Import again" reads the folder the settings keep relative to the
+/// project, wherever the app runs (the tests run in the package folder).
+#[test]
+fn import_again_reads_the_folder_inside_the_project() {
+    let dir = scratch("import-again");
+    let (root, _) = persona_project(&dir, Step::Layers);
+    small_layers(&root.join("seethrough/lumi"));
+    ProjectDir::open(&root).unwrap().update_settings(|s| s.layers.source = Some("seethrough/lumi".into())).unwrap();
+    let mut wizard = wizard(&dir);
+    wizard.open(&root).unwrap();
+    wizard.go(Step::Layers);
+    let mut harness = harness(wizard);
+    settle(&mut harness);
+    harness.get_by_label("Import again").click();
+    settle(&mut harness);
+    assert_eq!(error(&mut harness), None);
+    assert_eq!(status(&mut harness, Stage::Layers), Status::Ready);
+    let open = the_wizard(&mut harness).project.as_ref().unwrap();
+    assert_eq!(open.project().settings.layers.source.as_deref(), Some("seethrough/lumi"));
+    assert_eq!(open.project().record(Stage::Layers).output.as_ref().unwrap().note, "imported from seethrough/lumi");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A new card arriving while the saved one has unsaved edits: it is saved,
+/// the edits stay in the editor until saved or discarded.
+#[test]
+fn a_new_card_does_not_replace_unsaved_edits() {
+    let dir = scratch("persona-edits");
+    let (root, mut wizard) = persona_project(&dir, Step::Persona);
+    wizard.project.as_mut().unwrap().dir.set_persona(&work::persona_output(&sample_card()).unwrap(), "t").unwrap();
+    let mut harness = at_the_card(wizard);
+    let mut card = sample_card();
+    card.concept = "새로 그린 컨셉".into();
+    let output = work::persona_output(&card).unwrap();
+    let staged = vts_project::Staged::persona(&output);
+    let data = work::CardData {
+        value: serde_json::from_slice(&output.card).unwrap(),
+        issues: Vec::new(),
+        fingerprint: staged.fingerprint(),
+    };
+    let gate = Arc::new(AtomicBool::new(false));
+    let ctx = harness.ctx.clone();
+    let open = the_wizard(&mut harness).project.as_mut().unwrap();
+    open.made_from = Some(open.project().current_inputs(Stage::Persona));
+    open.job = Some(gated(&ctx, "drafting the card", &gate, move |_| {
+        Ok(Done::Persona { record: Some(StageRecord { staged, note: "drafted by mock".into() }), view: data })
+    }));
+    open.persona.editor.as_mut().unwrap().value["concept"] = "내가 고친 컨셉".into();
+    gate.store(true, Ordering::Relaxed);
+    settle(&mut harness);
+    assert!(message(&mut harness).contains("your unsaved edits are still in the editor"), "{}", message(&mut harness));
+    let editor = the_wizard(&mut harness).project.as_ref().unwrap().persona.editor.clone().unwrap();
+    assert!(editor.dirty() && editor.value["concept"] == "내가 고친 컨셉", "the edits stay");
+    assert_eq!(vts_persona::Card::load(&root.join("persona.json")).unwrap().concept, "새로 그린 컨셉");
+    harness.get_by_label("Discard edits").click();
+    settle(&mut harness);
+    let editor = the_wizard(&mut harness).project.as_ref().unwrap().persona.editor.clone().unwrap();
+    assert_eq!(editor.value["concept"], "새로 그린 컨셉", "then the new card shows");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Whether process `pid` still runs (not a zombie waiting to be reaped).
+#[cfg(unix)]
+fn alive(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z')))
+}
+
+/// The app closing stops the layer split command with it (it runs in a
+/// process group of its own, which Ctrl+C on the terminal does not reach).
+#[cfg(unix)]
+#[test]
+fn closing_the_app_stops_the_layer_split_command() {
+    let dir = scratch("shutdown");
+    let (root, mut wizard) = persona_project(&dir, Step::Layers);
+    let ctx = egui::Context::default();
+    let open = wizard.project.as_mut().unwrap();
+    open.run_command(&ctx, "echo $$ > {out}/pid; sleep 30; touch {out}/late".into()).unwrap();
+    let pid_file = root.join("seethrough/pid");
+    let start = Instant::now();
+    while !pid_file.is_file() || std::fs::read_to_string(&pid_file).unwrap().trim().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "the command did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+    assert!(alive(&pid));
+    let started = Instant::now();
+    wizard.shutdown();
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(!alive(&pid), "the command was stopped");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A typed key goes only to the server it was typed for, and no key goes
+/// over plain http beyond this machine and the local network; a key in the
+/// "Key variable" field is not saved.
+#[test]
+fn keys_go_only_where_they_were_typed_for_and_never_in_the_clear() {
+    use super::{is_variable_name, sends_in_the_clear, server};
+    assert_eq!(server("http://localhost:11434/v1"), "localhost:11434");
+    assert_eq!(server("https://OpenRouter.ai/api/v1"), "openrouter.ai:443");
+    assert_eq!(server("http://user:pw@[::1]/v1"), "[::1]:80");
+    for local in [
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:8080/v1",
+        "http://192.168.0.7:8000/v1",
+        "http://[::1]:1234/v1",
+        "http://gpu-box.local/v1",
+        "https://api.openai.com/v1",
+    ] {
+        assert!(!sends_in_the_clear(local), "{local}");
+    }
+    for remote in ["http://api.example.com/v1", "http://8.8.8.8/v1", "api.example.com/v1"] {
+        assert!(sends_in_the_clear(remote), "{remote}");
+    }
+    assert!(is_variable_name("OPENROUTER_API_KEY") && is_variable_name(""));
+    for key in ["sk-proj-abc123", "1KEY", &"A".repeat(65)] {
+        assert!(!is_variable_name(key), "{key}");
+    }
+
+    let dir = scratch("keys");
+    let (_, mut wizard) = persona_project(&dir, Step::Persona);
+    let open = wizard.project.as_mut().unwrap();
+    open.drafts.api_key = "sk-typed".into();
+    open.drafts.llm.base_url = "https://openrouter.ai/api/v1".into();
+    open.drafts.llm.model = "m".into();
+    assert!(open.llm().unwrap().key.is_some());
+    open.drafts.llm.base_url = "https://elsewhere.example/v1".into();
+    let refused = open.llm().err().expect("refused").to_string();
+    assert!(refused.contains("is for openrouter.ai:443"), "{refused}");
+    open.drafts.api_key_host = None;
+    open.drafts.llm.base_url = "http://api.example.com/v1".into();
+    assert!(open.llm().err().expect("refused").to_string().contains("unencrypted"));
+    open.drafts.api_key.clear();
+    assert!(open.llm().unwrap().key.is_none(), "without a key, plain http is the user's choice");
+
+    // A key pasted where the variable's name goes (no model yet: the LLM
+    // server's settings are open).
+    open.drafts.llm.api_key_env = "sk-or-v1-0123456789abcdef".into();
+    open.drafts.llm.model.clear();
+    let mut harness = harness(wizard);
+    settle(&mut harness);
+    harness.get_by_label("Save settings").click();
+    harness.run_steps(2);
+    assert!(error(&mut harness).is_some_and(|e| e.contains("Key variable")), "{:?}", error(&mut harness));
+    let saved = std::fs::read_to_string(dir.join("wizard.json")).unwrap_or_default();
+    assert!(!saved.contains("sk-or-v1"), "{saved}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A settings file that does not parse is said to be so on the start
+/// screen (and left alone, `config` checks).
+#[test]
+fn the_wizard_says_when_its_settings_cannot_be_read() {
+    let dir = scratch("broken-settings");
+    std::fs::write(dir.join("wizard.json"), "{\"layer_command\": \"x\",}").unwrap();
+    let wizard = wizard(&dir);
+    let message = wizard.message.clone().unwrap();
+    assert!(message.error && message.text.contains("could not be read"), "{}", message.text);
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -6,7 +6,7 @@ use vts_project::{Stage, Status};
 
 use super::images::{self, FULL_UV};
 use super::picture::empty_hint;
-use super::{Intent, Open, common, work};
+use super::{Intent, Open, common};
 
 /// An example layer split command, for See-through checked out next to the
 /// user's projects with its own Python environment.
@@ -50,7 +50,7 @@ impl Open {
                 ui.horizontal_wrapped(|ui| {
                     ui.weak(format!("Last import: {source}"));
                     if ui.add_enabled(idle, egui::Button::new("Import again")).clicked() {
-                        intents.push(Intent::ImportLayers(source.into()));
+                        intents.push(Intent::ImportAgain);
                     }
                 });
             }
@@ -72,11 +72,13 @@ impl Open {
             ui.weak(format!(
                 "{{picture}} becomes the picture's path and {{out}} the output folder ({}); the command runs in \
                  the project folder through the system shell. It is kept in your settings, not in the project.",
-                work::seethrough_dir(self.dir.layout()).display()
+                self.dir.layout().seethrough_dir().display()
             ));
             ui.horizontal(|ui| {
                 let has_command = !self.drafts.command.trim().is_empty();
-                if ui.add_enabled(has_command, egui::Button::new("Save")).clicked() {
+                // Saving an empty command removes it from the settings.
+                let changed = self.drafts.command.trim() != self.drafts.saved_command;
+                if ui.add_enabled(changed, egui::Button::new("Save")).clicked() {
                     intents.push(Intent::SaveCommand);
                 }
                 if ui.add_enabled(has_command && idle, egui::Button::new("Run")).clicked() {

@@ -29,12 +29,14 @@ mod start;
 mod voice;
 mod work;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use eframe::egui;
-use vts_project::{Fingerprint, ProjectDir, RigSettings, Stage, output};
+use vts_project::{DirError, Fingerprint, Fingerprints, ProjectDir, RigSettings, Stage, Staged, output};
 
 use crate::state::Studio;
 use config::{Config, LlmSettings};
@@ -120,6 +122,8 @@ enum Intent {
     UsePicture(PathBuf),
     ChooseLayerFolder,
     ImportLayers(PathBuf),
+    /// Import the layers again from the folder they last came from.
+    ImportAgain,
     RunLayerCommand,
     /// Save the edited layer command to the user's settings.
     SaveCommand,
@@ -171,6 +175,11 @@ pub struct Wizard {
     start: start::Form,
     checker: Option<egui::TextureHandle>,
     message: Option<Message>,
+    /// Jobs told to stop whose results are no longer wanted: the running
+    /// job of a project that was closed, or an LLM request given up on.
+    /// Nothing they make is written; another project opens only once the
+    /// ones holding a model or a command have ended.
+    draining: Vec<Job<Done>>,
 }
 
 /// An open project and what its steps show.
@@ -195,8 +204,14 @@ struct Open {
     voice: VoiceView,
     player: audio::Player,
     drafts: Drafts,
-    /// A view that failed to load, not retried until its files change.
-    failed: Option<(Step, Option<Fingerprint>)>,
+    /// Views that failed to load, not retried until their files change.
+    failed: HashSet<(Step, Option<Fingerprint>)>,
+    /// The inputs of the stage the running job makes a result of, as they
+    /// were when it started: a result made from other inputs is refused.
+    made_from: Option<Fingerprints>,
+    /// Whether the running job rewrites a part of the card (whose request
+    /// is cleared once it is done).
+    rewriting: bool,
 }
 
 /// Text and settings being edited, applied on the next run.
@@ -205,9 +220,14 @@ struct Drafts {
     rig: RigSettings,
     layer_width: u32,
     command: String,
+    /// The layer split command as the user's settings have it.
+    saved_command: String,
     llm: LlmSettings,
     /// A key typed in this session (never saved).
     api_key: String,
+    /// The server (host and port) the typed key is for: it was first used
+    /// with it or saved with it. It is never sent anywhere else.
+    api_key_host: Option<String>,
     persona: PersonaDrafts,
     voice: VoiceDrafts,
 }
@@ -291,7 +311,8 @@ impl Wizard {
     }
 
     fn with_config(config: Config) -> Self {
-        Self { config, project: None, start: start::Form::default(), checker: None, message: None }
+        let message = config.problem.clone().map(|text| Message { text, error: true });
+        Self { config, project: None, start: start::Form::default(), checker: None, message, draining: Vec::new() }
     }
 
     /// Opens the project in `dir` at its first step not approved yet,
@@ -300,16 +321,22 @@ impl Wizard {
         if let Some(running) = self.project.as_ref().and_then(Open::busy_with) {
             anyhow::bail!("wait for {running} to finish before opening another project");
         }
+        self.poll_draining();
+        if let Some(job) = self.draining.iter().find(|job| !job.is_abandonable()) {
+            anyhow::bail!("wait for {} to stop (it was running when the project closed)", job.label());
+        }
         let mut project = ProjectDir::open(dir)?;
-        let changed = project.sync()?;
+        let changed = sync_disk(&mut project)?;
         let step = project.project().next_stage().map_or(Step::Finish, Step::of);
         let drafts = Drafts {
             feedback: Default::default(),
             rig: project.project().settings.rig.clone(),
             layer_width: project.project().settings.layers.width,
             command: self.config.layer_command.clone(),
+            saved_command: self.config.layer_command.clone(),
             llm: self.config.llm.clone(),
             api_key: self.config.session_key.0.clone(),
+            api_key_host: (!self.config.session_key.0.is_empty()).then(|| server(&self.config.llm.base_url)),
             persona: PersonaDrafts {
                 name: project.project().name.clone(),
                 vibe: String::new(),
@@ -346,7 +373,9 @@ impl Wizard {
             voice: VoiceView { data: None, takes: Vec::new(), cache: VoiceCache::default(), checkpoints, gpu: None },
             player: audio::Player::default(),
             drafts,
-            failed: None,
+            failed: HashSet::new(),
+            made_from: None,
+            rewriting: false,
         });
         self.message = (!changed.is_empty()).then(|| {
             let names: Vec<&str> = changed.iter().map(|s| s.label()).collect();
@@ -373,15 +402,41 @@ impl Wizard {
     }
 
     /// Whether background work is running (or about to: a step whose view
-    /// still has to load counts once its job starts).
+    /// still has to load counts once its job starts), or stopping.
     pub fn busy(&self) -> bool {
-        self.project.as_ref().is_some_and(|open| open.job.is_some())
+        self.project.as_ref().is_some_and(|open| open.job.is_some()) || !self.draining.is_empty()
+    }
+
+    /// Forgets the stopped jobs that have ended.
+    fn poll_draining(&mut self) {
+        self.draining.retain(|job| job.poll().is_none());
+    }
+
+    /// Before the app exits: the running job is told to stop (a layer split
+    /// command with its whole process group), and the jobs stopping are
+    /// waited for a few seconds, so nothing the wizard started outlives
+    /// the app.
+    pub fn shutdown(&mut self) {
+        let mut stopping = std::mem::take(&mut self.draining);
+        if let Some(job) = self.project.as_mut().and_then(|open| open.job.take()) {
+            stopping.push(job);
+        }
+        for job in &stopping {
+            job.cancel();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        for job in stopping.iter().filter(|job| !job.is_abandonable()) {
+            if job.wait(deadline.saturating_duration_since(std::time::Instant::now())).is_none() {
+                log::warn!("{} did not stop before the app closed", job.label());
+            }
+        }
     }
 
     /// One frame of the wizard over the whole of `ui`.
     pub fn ui(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, studio: &mut Studio) -> Action {
         let ctx = ui.ctx().clone();
         let checker = self.checker.get_or_insert_with(|| images::checker_texture(&ctx)).clone();
+        self.poll_draining();
         if let Some(open) = &mut self.project {
             if let Some(message) = open.poll(&ctx, frame, studio) {
                 self.message = Some(message);
@@ -396,12 +451,16 @@ impl Wizard {
             ui.add_space(2.0);
         });
         egui::Panel::bottom("wizard-status").show(ui, |ui| {
-            common::status_bar(ui, self.project.as_ref(), self.message.as_ref(), &mut intents);
+            common::status_bar(ui, self.project.as_ref(), &self.draining, self.message.as_ref(), &mut intents);
         });
         match &mut self.project {
             Some(open) => {
-                egui::Panel::right("wizard-side").default_size(380.0).min_size(320.0).show(ui, |ui| {
-                    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                // The controls keep the panel's width: a row wider than it
+                // scrolls sideways instead of widening the panel over the
+                // middle's room (the card editor, the puppet).
+                let side = egui::Panel::right("wizard-side").default_size(380.0).min_size(320.0).max_size(640.0);
+                side.show(ui, |ui| {
+                    egui::ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
                         open.side(ui, &mut intents);
                     });
                 });
@@ -420,14 +479,14 @@ impl Wizard {
                 action = next;
             }
         }
-        if let Some(open) = &self.project {
-            if open.job.is_some() {
-                // The elapsed time and the spinner move on their own.
-                ctx.request_repaint_after(std::time::Duration::from_millis(250));
-            }
-            if open.animates() {
-                ctx.request_repaint();
-            }
+        if self.busy() {
+            // The elapsed time and the spinner move on their own.
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if let Some(open) = &self.project
+            && open.animates()
+        {
+            ctx.request_repaint();
         }
         action
     }
@@ -462,13 +521,30 @@ impl Wizard {
     }
 
     /// Carries out `intent`; returns what the app should do, if anything.
+    /// The last message goes (it was about what came before), unless the
+    /// intent only plays a clip.
     fn execute(&mut self, intent: Intent, ctx: &egui::Context, studio: &mut Studio) -> Option<Action> {
+        if !matches!(intent, Intent::Play(_)) {
+            self.message = None;
+        }
         let result = self.try_execute(intent, ctx, studio);
         match result {
             Ok(action) => action,
             Err(error) => {
                 log::warn!("{error:#}");
-                self.message = Some(Message { text: format!("{error:#}"), error: true });
+                let mut text = format!("{error:#}");
+                if let Some(open) = &mut self.project
+                    && error.downcast_ref::<DirError>().is_some_and(|e| matches!(e, DirError::Changed { .. }))
+                {
+                    // Another program saved the project: take its version.
+                    text = match open.reload() {
+                        Ok(()) => "project.json was changed by another program: the project is read again with \
+                                   those changes, so do that once more"
+                            .to_owned(),
+                        Err(error) => format!("{text}; reading it again failed: {error:#}"),
+                    };
+                }
+                self.message = Some(Message { text, error: true });
                 None
             }
         }
@@ -497,26 +573,58 @@ impl Wizard {
             }
             Intent::Leave => return Ok(Some(Action::Viewer)),
             Intent::SaveCommand => {
-                if let Some(open) = &self.project {
+                if let Some(open) = &mut self.project {
                     self.config.layer_command = open.drafts.command.trim().to_owned();
                     self.config.save()?;
-                    self.message = Some(Message { text: "Saved the layer split command".into(), error: false });
+                    open.drafts.saved_command = self.config.layer_command.clone();
+                    let text = if self.config.layer_command.is_empty() {
+                        "Removed the layer split command from your settings"
+                    } else {
+                        "Saved the layer split command"
+                    };
+                    self.message = Some(Message { text: text.into(), error: false });
                 }
             }
             Intent::SaveLlmSettings => {
-                if let Some(open) = &self.project {
+                if let Some(open) = &mut self.project {
                     let llm = &open.drafts.llm;
+                    let api_key_env = llm.api_key_env.trim().to_owned();
+                    anyhow::ensure!(
+                        is_variable_name(&api_key_env),
+                        "\"Key variable\" names the environment variable that holds the key (letters, digits and _), \
+                         and is saved in your settings: put the key itself in the field below it, which is never saved"
+                    );
                     self.config.llm = LlmSettings {
                         base_url: llm.base_url.trim().to_owned(),
                         model: llm.model.trim().to_owned(),
-                        api_key_env: llm.api_key_env.trim().to_owned(),
+                        api_key_env,
                     };
-                    self.config.session_key = config::SessionKey(open.drafts.api_key.trim().to_owned());
+                    let key = open.drafts.api_key.trim().to_owned();
+                    // Saved with this server: the typed key is for it.
+                    open.drafts.api_key_host = (!key.is_empty()).then(|| server(&self.config.llm.base_url));
+                    self.config.session_key = config::SessionKey(key);
                     self.config.save()?;
                     self.message = Some(Message {
                         text: "Saved the LLM server in your settings (a typed key only for this session)".into(),
                         error: false,
                     });
+                }
+            }
+            Intent::Stop => {
+                let Some(open) = &mut self.project else { return Ok(None) };
+                let Some(job) = &open.job else { return Ok(None) };
+                job.cancel();
+                if job.is_abandonable()
+                    && let Some(job) = open.job.take()
+                {
+                    // A request to a server: its answer is ignored, and the
+                    // wizard is free at once.
+                    open.loading = None;
+                    open.made_from = None;
+                    open.rewriting = false;
+                    let text = format!("Stopped {}: its answer will be ignored", job.label());
+                    self.message = Some(Message { text, error: false });
+                    self.draining.push(job);
                 }
             }
             Intent::SetVoiceDevice(device) => {
@@ -531,11 +639,13 @@ impl Wizard {
                     return Ok(None);
                 };
                 if intent == Intent::CloseProject {
-                    if let Some(job) = &open.job {
+                    if let Some(job) = open.job.take() {
+                        // Nothing it makes is written now; it ends on its own.
                         job.cancel();
+                        self.message = Some(Message { text: format!("Stopping {}…", job.label()), error: false });
+                        self.draining.push(job);
                     }
                     self.project = None;
-                    self.message = None;
                     return Ok(None);
                 }
                 if let Intent::RunLayerCommand = intent {
@@ -570,20 +680,45 @@ impl Open {
     }
 
     /// The LLM server to draft with: the settings, and the key typed in this
-    /// session or else the one in the named environment variable.
-    fn llm(&self) -> LlmEndpoint {
+    /// session or else the one in the named environment variable. A typed
+    /// key goes only to the server it was typed for, and no key goes in the
+    /// clear (plain http) beyond this machine and the local network.
+    fn llm(&mut self) -> anyhow::Result<LlmEndpoint> {
         let llm = &self.drafts.llm;
         let typed = self.drafts.api_key.trim();
+        let here = server(&llm.base_url);
         let key = if typed.is_empty() {
             Some(llm.api_key_env.trim()).filter(|v| !v.is_empty()).and_then(ApiKey::from_env)
         } else {
+            match &self.drafts.api_key_host {
+                Some(bound) if *bound != here => anyhow::bail!(
+                    "the key typed for this session is for {bound}, not {here}: press \"Save settings\" to use it \
+                     with {here}, or clear it to use the key variable"
+                ),
+                _ => self.drafts.api_key_host = Some(here.clone()),
+            }
             Some(ApiKey::new(typed))
         };
-        LlmEndpoint { base_url: llm.base_url.clone(), model: llm.model.clone(), key }
+        anyhow::ensure!(
+            key.is_none() || !sends_in_the_clear(&llm.base_url),
+            "{} is plain http to another machine: an API key would cross the network unencrypted. Use https, or \
+             no key",
+            llm.base_url.trim()
+        );
+        Ok(LlmEndpoint { base_url: llm.base_url.clone(), model: llm.model.clone(), key })
     }
 
     fn busy_with(&self) -> Option<&str> {
         self.job.as_ref().map(|j| j.label())
+    }
+
+    /// Refuses to change the project while a job runs: what the job makes
+    /// is recorded from the project as it was when it started.
+    fn idle(&self) -> anyhow::Result<()> {
+        match self.busy_with() {
+            Some(running) => anyhow::bail!("wait for {running} to finish"),
+            None => Ok(()),
+        }
     }
 
     /// Starts `work` as the job, unless one is running.
@@ -593,10 +728,63 @@ impl Open {
         label: &str,
         work: impl FnOnce(&jobs::Progress) -> anyhow::Result<Done> + Send + 'static,
     ) -> anyhow::Result<()> {
-        if let Some(running) = self.busy_with() {
-            anyhow::bail!("wait for {running} to finish");
-        }
+        self.idle()?;
         self.job = Some(Job::spawn(ctx, label, work));
+        self.made_from = None;
+        self.rewriting = false;
+        Ok(())
+    }
+
+    /// Starts `work`, which makes a new result of `stage`, noting the
+    /// inputs it starts from.
+    fn spawn_stage(
+        &mut self,
+        ctx: &egui::Context,
+        stage: Stage,
+        label: &str,
+        work: impl FnOnce(&jobs::Progress) -> anyhow::Result<Done> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        self.dir.project().can_run(stage)?;
+        self.spawn(ctx, label, work)?;
+        self.made_from = Some(self.project().current_inputs(stage));
+        Ok(())
+    }
+
+    /// Starts a job that only asks the LLM server: Stop gives up on it at
+    /// once.
+    fn spawn_request(
+        &mut self,
+        ctx: &egui::Context,
+        stage: Option<Stage>,
+        label: &str,
+        work: impl FnOnce(&jobs::Progress) -> anyhow::Result<Done> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        match stage {
+            Some(stage) => self.spawn_stage(ctx, stage, label, work)?,
+            None => self.spawn(ctx, label, work)?,
+        }
+        self.job = self.job.take().map(Job::abandonable);
+        Ok(())
+    }
+
+    /// Writes and records a result a job made, if the project still takes
+    /// it (the stage may run, from the inputs the job started from).
+    fn commit(&mut self, staged: Staged, note: &str, made_from: Option<Fingerprints>) -> anyhow::Result<()> {
+        let staged = match made_from {
+            Some(inputs) => staged.made_from(inputs),
+            None => staged,
+        };
+        self.dir.commit(staged, note)?;
+        Ok(())
+    }
+
+    /// Reads the project folder again after another program saved
+    /// `project.json`; the views reload as their files' fingerprints say.
+    fn reload(&mut self) -> anyhow::Result<()> {
+        let mut dir = ProjectDir::open(self.dir.root())?;
+        sync_disk(&mut dir)?;
+        self.dir = dir;
+        self.failed.clear();
         Ok(())
     }
 
@@ -637,7 +825,8 @@ impl Open {
                     "loading the card",
                     Loader::Card,
                 ));
-                picture.or(card)
+                // A picture that cannot load does not keep the card from it.
+                picture.filter(|(step, fp, ..)| !self.failed.contains(&(*step, *fp))).or(card)
             }
             Step::Layers => {
                 let current = self.current(Stage::Layers);
@@ -674,12 +863,10 @@ impl Open {
                 ))
             }
         };
+        let wanted = wanted.filter(|(step, fingerprint, ..)| !self.failed.contains(&(*step, *fingerprint)));
         let Some((step, fingerprint, label, loader)) = wanted else {
             return;
         };
-        if self.failed == Some((step, fingerprint)) {
-            return;
-        }
         let started = self.spawn(ctx, label, move |progress| match loader {
             Loader::Picture(name) => work::load_picture(&layout, &name),
             Loader::Layers => work::load_layers(&layout, progress),
@@ -699,12 +886,15 @@ impl Open {
         let result = self.job.as_ref()?.poll()?;
         let label = self.job.take().map(|j| j.label().to_owned()).unwrap_or_default();
         let loading = self.loading.take();
-        match result.and_then(|done| self.apply(done, ctx, frame, studio)) {
-            Ok(message) => message.map(|text| Message { text, error: false }),
+        let made_from = self.made_from.take();
+        let rewriting = std::mem::take(&mut self.rewriting);
+        let applying = Applying { loading, made_from, rewriting };
+        match result.and_then(|done| self.apply(done, applying, ctx, frame, studio)) {
+            Ok(message) => message,
             Err(error) => {
                 // A view that cannot load is not retried every frame.
-                if loading.is_some() {
-                    self.failed = loading;
+                if let Some(loading) = loading {
+                    self.failed.insert(loading);
                 }
                 log::warn!("{label} failed: {error:#}");
                 Some(Message { text: format!("{label} failed: {error:#}"), error: true })
@@ -712,20 +902,45 @@ impl Open {
         }
     }
 
+    /// The files of the view a load job read differ from what the project
+    /// records (changed while the wizard was open): the project takes them
+    /// in as changed outside the app, so the view and the project agree
+    /// again. Returns a message saying which stages changed.
+    fn take_in_changes(&mut self, shown: Fingerprint, loading: Option<(Step, Option<Fingerprint>)>) -> Option<Message> {
+        let (_, Some(expected)) = loading? else { return None };
+        if shown == expected {
+            return None;
+        }
+        match sync_disk(&mut self.dir) {
+            Ok(changed) if changed.is_empty() => None,
+            Ok(changed) => {
+                let names: Vec<&str> = changed.iter().map(|s| s.label()).collect();
+                Some(Message { text: format!("Changed outside the app: {}", names.join(", ")), error: false })
+            }
+            Err(error) => Some(Message { text: format!("{error:#}"), error: true }),
+        }
+    }
+
     /// Records a new result in the project and shows it.
     fn apply(
         &mut self,
         done: Done,
+        applying: Applying,
         ctx: &egui::Context,
         frame: &eframe::Frame,
         studio: &mut Studio,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Option<Message>> {
+        let Applying { loading, made_from, rewriting } = applying;
         let mut message = None;
+        let note = |text: String| Some(Message { text, error: false });
+        let loaded_step = loading.map(|(step, _)| step);
         match done {
             Done::Picture { record, view } => {
                 if let Some(record) = record {
-                    self.dir.record_picture(record.name, record.fingerprints, &record.note)?;
-                    message = Some("The picture is in the project: check it and approve it".to_owned());
+                    self.commit(record.staged, &record.note, made_from)?;
+                    message = note("The picture is in the project: check it and approve it".to_owned());
+                } else {
+                    message = self.take_in_changes(view.fingerprint, loading);
                 }
                 let texture = ctx.load_texture("wizard picture", view.image, egui::TextureOptions::LINEAR);
                 self.picture =
@@ -733,20 +948,24 @@ impl Open {
             }
             Done::Layers { record, view } => {
                 if let Some(record) = record {
+                    self.commit(record.staged, &record.note, made_from)?;
                     self.dir.update_settings(|s| {
                         s.layers.width = record.width;
                         s.layers.source = Some(record.source.clone());
                     })?;
-                    self.dir.record(Stage::Layers, record.fingerprints, &record.note)?;
-                    message = Some(format!("{} layers imported: check them and approve them", view.layers.len()));
+                    message = note(format!("{} layers imported: check them and approve them", view.layers.len()));
+                } else {
+                    message = self.take_in_changes(view.fingerprint, loading);
                 }
                 self.layers = Some(layers_view(ctx, view, self.layers.take()));
             }
             Done::Model { record, model, view } => {
                 if let Some(record) = record {
+                    self.commit(record.staged, &record.note, made_from)?;
                     self.dir.update_settings(|s| s.rig = record.settings.clone())?;
-                    self.dir.record(Stage::Rig, record.fingerprints, &record.note)?;
-                    message = Some("Rigged: check the motion and approve it".to_owned());
+                    message = note("Rigged: check the motion and approve it".to_owned());
+                } else {
+                    message = self.take_in_changes(view.fingerprint, loading);
                 }
                 let render_state = frame.wgpu_render_state().context("no wgpu renderer")?;
                 let source = format!("{} (project)", self.project().model_name());
@@ -757,22 +976,50 @@ impl Open {
                 self.rig = Some(view);
             }
             Done::Persona { record, view } => {
+                // Edits to the saved card made while the job ran are kept:
+                // the new card is saved, and shows once they are saved or
+                // discarded.
+                let editing = self.persona.editor.as_ref().is_some_and(|e| e.fingerprint.is_some() && e.dirty());
                 if let Some(record) = record {
-                    self.dir.record(Stage::Persona, record.fingerprints, &record.note)?;
-                    message = Some(format!("{}: check the card, edit it, and approve it", record.note));
+                    self.commit(record.staged, &record.note, made_from)?;
                     self.drafts.voice.filled = false;
+                    if rewriting {
+                        self.drafts.persona.rewrite_feedback.clear();
+                    }
+                    message = note(if editing {
+                        format!(
+                            "{}: saved, but your unsaved edits are still in the editor: save them to keep them \
+                             instead, or discard them to see the new card",
+                            record.note
+                        )
+                    } else {
+                        format!("{}: check the card, edit it, and approve it", record.note)
+                    });
+                } else {
+                    message = self.take_in_changes(view.fingerprint, loading);
                 }
-                self.persona.editor = Some(card::Editor::new(&view));
+                if !editing {
+                    self.persona.editor = Some(card::Editor::new(&view));
+                }
             }
             Done::UnfinishedCard { value, issues } => {
-                message = Some(format!(
-                    "The draft still breaks {} rule(s): fix them in the editor and save it, or draft again",
-                    issues.len()
-                ));
-                self.persona.editor = Some(card::Editor::unfinished(value, issues));
+                let editing = self.persona.editor.as_ref().is_some_and(|e| e.fingerprint.is_some() && e.dirty());
+                if editing {
+                    message = note(format!(
+                        "The draft still breaks {} rule(s) and was set aside, since you have unsaved edits: save or \
+                         discard them, then draft again",
+                        issues.len()
+                    ));
+                } else {
+                    message = note(format!(
+                        "The draft still breaks {} rule(s): fix them in the editor and save it, or draft again",
+                        issues.len()
+                    ));
+                    self.persona.editor = Some(card::Editor::unfinished(value, issues));
+                }
             }
             Done::Models(models) => {
-                message = Some(match models.len() {
+                message = note(match models.len() {
                     0 => "The server lists no models".to_owned(),
                     n => format!("The server has {n} model(s): pick one under Model"),
                 });
@@ -785,12 +1032,15 @@ impl Open {
             }
             Done::Voice { record, view } => {
                 if let Some(record) = record {
-                    self.dir.record(Stage::Voice, record.fingerprints, &record.note)?;
-                    message = Some("The voice is designed: listen to it, try it, and approve it".to_owned());
+                    self.commit(record.staged, &record.note, made_from)?;
+                    message = note("The voice is designed: listen to it, try it, and approve it".to_owned());
                     self.voice.takes.clear();
-                } else if let Some(seed) = view.seed {
-                    // Designing again starts from the voice's own seed.
-                    self.drafts.voice.seed = seed;
+                } else {
+                    message = self.take_in_changes(view.fingerprint, loading);
+                    if let Some(seed) = view.seed {
+                        // Designing again starts from the voice's own seed.
+                        self.drafts.voice.seed = seed;
+                    }
                 }
                 self.player.stop();
                 self.voice.data = Some(view);
@@ -801,12 +1051,15 @@ impl Open {
                 if !cfg!(test)
                     && let Err(error) = self.player.play(id, &take.clip)
                 {
-                    message = Some(format!("{error:#}"));
+                    message = Some(Message { text: format!("{error:#}"), error: true });
                 }
                 self.voice.takes.push(take);
             }
         }
-        self.failed = None;
+        // The step loaded: its earlier failures are past.
+        if let Some(step) = loaded_step {
+            self.failed.retain(|(failed, _)| *failed != step);
+        }
         Ok(message)
     }
 
@@ -823,7 +1076,6 @@ impl Open {
         studio: &mut Studio,
         message: &mut Option<Message>,
     ) -> anyhow::Result<Option<Action>> {
-        let layout = self.dir.layout().clone();
         match intent {
             Intent::Go(step) => self.step = step,
             Intent::ChoosePicture => {
@@ -836,12 +1088,13 @@ impl Open {
                 }
             }
             Intent::UsePicture(path) => {
-                self.dir.project().can_run(Stage::Picture)?;
-                self.spawn(ctx, "reading the picture", move |progress| work::choose_picture(&layout, &path, progress))?;
+                self.spawn_stage(ctx, Stage::Picture, "reading the picture", move |progress| {
+                    work::choose_picture(&path, progress)
+                })?;
             }
             Intent::ChooseLayerFolder => {
                 let mut dialog = rfd::FileDialog::new().set_title("Choose See-through output or a layer folder");
-                if let Some(source) = &self.project().settings.layers.source {
+                if let Some(Ok(source)) = self.dir.layer_source() {
                     dialog = dialog.set_directory(source);
                 }
                 if let Some(dir) = dialog.pick_folder() {
@@ -849,29 +1102,37 @@ impl Open {
                 }
             }
             Intent::ImportLayers(dir) => {
-                self.dir.project().can_run(Stage::Layers)?;
                 let width = self.drafts.layer_width;
-                self.spawn(ctx, "importing the layers", move |progress| work::import(&layout, &dir, width, progress))?;
+                let layout = self.dir.layout().clone();
+                self.spawn_stage(ctx, Stage::Layers, "importing the layers", move |progress| {
+                    work::import(&layout, &dir, width, progress)
+                })?;
+            }
+            Intent::ImportAgain => {
+                let source = self.dir.layer_source().context("import the layers once first")??;
+                return self.execute(Intent::ImportLayers(source), ctx, studio, message);
             }
             Intent::Rig => self.start_rig(ctx)?,
             Intent::ListModels => {
-                let llm = self.llm();
-                self.spawn(ctx, "listing the models", move |progress| work::list_models(&llm, progress))?;
+                let llm = self.llm()?;
+                self.spawn_request(ctx, None, "listing the models", move |progress| work::list_models(&llm, progress))?;
             }
             Intent::DraftCard => self.start_draft(ctx)?,
             Intent::RewriteCard => {
-                self.dir.project().can_run(Stage::Persona)?;
                 let path = self.drafts.persona.rewrite_path.trim().to_owned();
                 let feedback = self.drafts.persona.rewrite_feedback.trim().to_owned();
                 anyhow::ensure!(!path.is_empty() && !feedback.is_empty(), "choose a part and say what should change");
                 let picture = if path.starts_with("appearance") { self.dir.picture_path() } else { None };
-                let llm = self.llm();
-                self.spawn(ctx, &format!("rewriting {path}"), move |progress| {
+                let llm = self.llm()?;
+                let layout = self.dir.layout().clone();
+                self.spawn_request(ctx, Some(Stage::Persona), &format!("rewriting {path}"), move |progress| {
                     work::refine_card(&layout, &path, feedback, picture, llm, progress)
                 })?;
-                self.drafts.persona.rewrite_feedback.clear();
+                // Its request is cleared once the rewrite is saved.
+                self.rewriting = true;
             }
             Intent::SaveCard => {
+                self.idle()?;
                 let editor = self.persona.editor.as_ref().context("no card to save")?;
                 let card = vts_persona::Card::from_value_unchecked(editor.value.clone())?;
                 card.validate()?;
@@ -895,6 +1156,7 @@ impl Open {
                 let base = self.drafts.voice.base;
                 let device = self.drafts.voice.device;
                 let cache = self.voice.cache.clone();
+                let layout = self.dir.layout().clone();
                 self.player.stop();
                 self.spawn(ctx, "saying it in the voice", move |progress| {
                     work::say(&layout, text, language, base, device, &cache, progress)
@@ -912,12 +1174,8 @@ impl Open {
                     self.player.play(id, clip.context("no such clip")?)?;
                 }
             }
-            Intent::Stop => {
-                if let Some(job) = &self.job {
-                    job.cancel();
-                }
-            }
             Intent::Approve(stage) => {
+                self.idle()?;
                 self.dir.approve(stage)?;
                 *message = Some(Message { text: format!("{} approved", stage.label()), error: false });
                 if let Some(next) = self.project().next_stage() {
@@ -927,18 +1185,20 @@ impl Open {
                 }
             }
             Intent::Feedback { stage, redo } => {
+                // Feedback given while a job runs would be taken as answered
+                // by the run that ends next, which never saw it.
+                self.idle()?;
                 let index = Stage::ALL.iter().position(|s| *s == stage).unwrap_or(0);
                 let text = std::mem::take(&mut self.drafts.feedback[index]);
-                if !text.trim().is_empty() {
-                    self.dir.feedback(stage, &text)?;
+                if !text.trim().is_empty()
+                    && let Err(error) = self.dir.feedback(stage, &text)
+                {
+                    self.drafts.feedback[index] = text;
+                    return Err(error.into());
                 }
                 if redo {
                     match stage {
-                        Stage::Layers => {
-                            let source = self.project().settings.layers.source.clone();
-                            let source = source.context("import the layers once first")?;
-                            return self.execute(Intent::ImportLayers(source.into()), ctx, studio, message);
-                        }
+                        Stage::Layers => return self.execute(Intent::ImportAgain, ctx, studio, message),
                         Stage::Rig => self.start_rig(ctx)?,
                         Stage::Persona => self.start_draft(ctx)?,
                         Stage::Voice => self.start_design(ctx)?,
@@ -971,22 +1231,27 @@ impl Open {
             | Intent::SaveCommand
             | Intent::SaveLlmSettings
             | Intent::SetVoiceDevice(_)
+            | Intent::Stop
             | Intent::Leave => {}
         }
         Ok(None)
     }
 
     fn start_rig(&mut self, ctx: &egui::Context) -> anyhow::Result<()> {
-        self.dir.project().can_run(Stage::Rig)?;
         let mut settings = self.drafts.rig.clone();
         settings.name = settings.name.filter(|n| !n.trim().is_empty());
         let name = settings.name.clone().unwrap_or_else(|| self.project().name.clone());
         let layout = self.dir.layout().clone();
-        self.spawn(ctx, "rigging", move |progress| work::rig(&layout, name, settings, progress))
+        self.spawn_stage(ctx, Stage::Rig, "rigging", move |progress| work::rig(&layout, name, settings, progress))
     }
 
     /// Drafts the card from the picture, with the hints and the feedback.
     fn start_draft(&mut self, ctx: &egui::Context) -> anyhow::Result<()> {
+        // An unfinished draft may be replaced; edits to the saved card not.
+        anyhow::ensure!(
+            !self.persona.editor.as_ref().is_some_and(|e| e.fingerprint.is_some() && e.dirty()),
+            "save or discard your edits to the card first"
+        );
         let input = self.dir.persona_input()?;
         let drafts = &self.drafts.persona;
         let text = |s: &str| Some(s.trim().to_owned()).filter(|s| !s.is_empty());
@@ -995,9 +1260,10 @@ impl Open {
             vibe: text(&drafts.vibe),
             language: Some(drafts.language),
         };
-        let layout = self.dir.layout().clone();
-        let llm = self.llm();
-        self.spawn(ctx, "drafting the card", move |progress| work::draft_card(&layout, input, hints, llm, progress))
+        let llm = self.llm()?;
+        self.spawn_request(ctx, Some(Stage::Persona), "drafting the card", move |progress| {
+            work::draft_card(input, hints, llm, progress)
+        })
     }
 
     /// Designs the voice from the persona's description (with the feedback
@@ -1024,18 +1290,18 @@ impl Open {
             base: drafts.base,
             device: drafts.device,
         };
-        let layout = self.dir.layout().clone();
         let cache = self.voice.cache.clone();
         self.player.stop();
-        self.spawn(ctx, "designing the voice", move |progress| work::design_voice(&layout, request, &cache, progress))
+        self.spawn_stage(ctx, Stage::Voice, "designing the voice", move |progress| {
+            work::design_voice(request, &cache, progress)
+        })
     }
 
     fn run_command(&mut self, ctx: &egui::Context, command: String) -> anyhow::Result<()> {
-        self.dir.project().can_run(Stage::Layers)?;
         let picture = self.dir.picture_path().context("the project has no picture")?;
         let layout = self.dir.layout().clone();
         let width = self.drafts.layer_width;
-        self.spawn(ctx, "splitting the layers", move |progress| {
+        self.spawn_stage(ctx, Stage::Layers, "splitting the layers", move |progress| {
             work::split(&layout, &command, &picture, width, progress)
         })
     }
@@ -1075,6 +1341,87 @@ impl Open {
             Step::Voice => self.voice_central(ui, intents),
         }
     }
+}
+
+/// What a finished job's result is applied with.
+struct Applying {
+    /// The view the job loaded, when it was a load.
+    loading: Option<(Step, Option<Fingerprint>)>,
+    /// The inputs of the stage the job made a result of, as they were when
+    /// it started.
+    made_from: Option<Fingerprints>,
+    /// Whether it rewrote a part of the card.
+    rewriting: bool,
+}
+
+/// [`ProjectDir::sync`], then the persona's voice description brought in
+/// line with its card: a card edited by hand (its voice) changes the
+/// description the voice is designed from, so the voice becomes stale as
+/// it should. Returns the stages whose files changed.
+fn sync_disk(dir: &mut ProjectDir) -> anyhow::Result<Vec<Stage>> {
+    let mut changed = dir.sync()?;
+    if let Some(description) = work::card_voice_description(dir.layout())
+        && dir.fix_voice_description(&description)?
+        && !changed.contains(&Stage::Persona)
+    {
+        changed.push(Stage::Persona);
+        changed.sort();
+    }
+    Ok(changed)
+}
+
+/// The server an address names, as `host:port` (the scheme's port when
+/// none is given), for binding a typed key to it.
+fn server(base_url: &str) -> String {
+    let url = base_url.trim();
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host).to_ascii_lowercase();
+    let has_port = match authority.rfind(']') {
+        Some(end) => authority[end..].contains(':'),
+        None => authority.contains(':'),
+    };
+    if has_port {
+        authority
+    } else {
+        let port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+        format!("{authority}:{port}")
+    }
+}
+
+/// Whether `base_url` is plain http to a machine beyond this one and the
+/// local network (loopback, private and link-local addresses, `.local`
+/// names), where an API key would cross the internet unencrypted.
+fn sends_in_the_clear(base_url: &str) -> bool {
+    let url = base_url.trim();
+    let Some((scheme, _)) = url.split_once("://") else { return true };
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let server = server(url);
+    let host = match server.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default().to_owned(),
+        None => server.rsplit_once(':').map_or(server.as_str(), |(host, _)| host).to_owned(),
+    };
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return false;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => !(ip.is_loopback() || ip.is_private() || ip.is_link_local()),
+        Ok(std::net::IpAddr::V6(ip)) => !(ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()),
+        Err(_) => true,
+    }
+}
+
+/// Whether `name` can name an environment variable (or is empty): letters,
+/// digits and `_`, not starting with a digit, at most 64 long. A key pasted
+/// there (with its `-`, or its length) is not.
+fn is_variable_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 64
+        && chars.next().is_none_or(|first| {
+            (first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
 }
 
 /// How a view loads.

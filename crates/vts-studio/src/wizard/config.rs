@@ -8,7 +8,10 @@
 //! The file is `vtuber-studio/wizard.json` in the platform's configuration
 //! folder (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application
 //! Support` on macOS, `%APPDATA%` on Windows), or the file
-//! `VTS_STUDIO_CONFIG` names.
+//! `VTS_STUDIO_CONFIG` names. It is written through a temporary file, and
+//! on Unix readable by its owner only (it holds a command the wizard runs).
+//! A file that does not parse (a hand edit gone wrong) is left alone: the
+//! session runs on defaults, saves nothing, and says why.
 
 use std::path::{Path, PathBuf};
 
@@ -38,9 +41,13 @@ pub struct Config {
     #[serde(skip)]
     pub session_key: SessionKey,
     /// Where it is read from and saved to; `None` when there is no
-    /// configuration folder (nothing is saved).
+    /// configuration folder, or the file there does not parse (nothing is
+    /// saved).
     #[serde(skip)]
     path: Option<PathBuf>,
+    /// Why the settings file was not read, for the status bar.
+    #[serde(skip)]
+    pub problem: Option<String>,
 }
 
 /// An OpenAI-compatible server: Ollama, LM Studio, llama.cpp or vLLM on
@@ -90,28 +97,54 @@ impl Config {
         Self::load_from(path)
     }
 
-    /// The settings in the file at `path`, saved back there.
+    /// The settings in the file at `path`, saved back there; when the file
+    /// is there but cannot be read, defaults that are never saved over it.
     pub fn load_from(path: PathBuf) -> Self {
-        let mut config = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                log::warn!("ignoring the wizard settings in {}: {e}", path.display());
-                Self::default()
-            }),
-            Err(_) => Self::default(),
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self { path: Some(path), ..Self::default() },
+            Err(e) => return Self::unreadable(&path, &e.to_string()),
         };
-        config.path = Some(path);
-        config
+        match serde_json::from_slice::<Self>(&bytes) {
+            Ok(config) => Self { path: Some(path), ..config },
+            Err(e) => Self::unreadable(&path, &e.to_string()),
+        }
+    }
+
+    fn unreadable(path: &Path, why: &str) -> Self {
+        let problem = format!(
+            "Your wizard settings in {} could not be read ({why}): running on defaults this session, and the file \
+             is left as it is",
+            path.display()
+        );
+        log::warn!("{problem}");
+        Self { problem: Some(problem), ..Self::default() }
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        }
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json).with_context(|| format!("cannot write {}", path.display()))
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options.open(&tmp).and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()
+        });
+        if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("cannot write {}", path.display()));
+        }
+        Ok(())
     }
 
     /// Puts `project` first in the recent list.
@@ -167,8 +200,29 @@ mod tests {
         assert_eq!(loaded.llm, config.llm);
         assert_eq!(loaded.voice_device(), vts_voice::DeviceChoice::Cpu);
         assert_eq!(loaded, Config { session_key: SessionKey::default(), ..config.clone() });
-        std::fs::write(&path, "{ not json").unwrap();
-        assert_eq!(Config::load_from(path.clone()).layer_command, "", "a broken file gives defaults");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "only its owner reads the command");
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// A settings file with a hand edit gone wrong (a trailing comma) is
+    /// not replaced by defaults when the wizard next saves.
+    #[test]
+    fn a_settings_file_that_does_not_parse_is_left_alone() {
+        let path = std::env::temp_dir().join(format!("vts-studio-config-broken-{}/wizard.json", std::process::id()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = r#"{"layer_command": "cd ~/see-through && run {picture} {out}",}"#;
+        std::fs::write(&path, text).unwrap();
+        let mut config = Config::load_from(path.clone());
+        assert_eq!(config.layer_command, "", "defaults for the session");
+        assert!(config.problem.as_deref().is_some_and(|p| p.contains("could not be read")), "{:?}", config.problem);
+        config.remember(Path::new("/p"));
+        config.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "the file is as the user left it");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

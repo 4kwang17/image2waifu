@@ -33,7 +33,7 @@ enum ProjectCommand {
         dir: PathBuf,
         source: PathBuf,
         /// Canvas width for See-through output (default: the project's).
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         width: Option<u32>,
     },
     /// Rig the layers with the project's rig settings.
@@ -76,29 +76,39 @@ enum ProjectCommand {
 }
 
 pub fn run(args: ProjectArgs) -> Result<()> {
-    let root = match args.command {
+    let project = match args.command {
         ProjectCommand::New { dir, name } => {
-            ProjectDir::create(&dir, &name)?;
+            let project = ProjectDir::create(&dir, &name)?;
             println!("created {name} in {}", dir.display());
-            dir
+            project
         }
-        ProjectCommand::Status { dir } => dir,
+        ProjectCommand::Status { dir } => open(&dir)?,
         ProjectCommand::Picture { dir, picture } => {
-            open(&dir)?.set_picture(&picture)?;
-            dir
+            // A file that is not a picture is refused before it is copied in.
+            image::ImageReader::open(&picture)
+                .and_then(|reader| reader.with_guessed_format())
+                .with_context(|| format!("cannot read {}", picture.display()))?
+                .decode()
+                .with_context(|| format!("{} is not a picture this app can read", picture.display()))?;
+            let mut project = open(&dir)?;
+            project.set_picture(&picture)?;
+            project
         }
         ProjectCommand::Layers { dir, source, width } => {
             let mut project = open(&dir)?;
             project.project().can_run(Stage::Layers)?;
             let width = width.unwrap_or(project.project().settings.layers.width);
             let imported = import_layers(&source, width)?;
-            let note = format!("imported from {}", imported.from.display());
+            let note = format!("imported from {}", project.layout().note_name(&imported.from));
             project.set_layers(&imported.set, imported.mapping.as_deref(), &note)?;
+            // Inside the project: relative to it, so it can move; else absolute,
+            // not relative to wherever this command ran.
+            let source = project.layout().source_text(&source);
             project.update_settings(|s| {
                 s.layers.width = width;
-                s.layers.source = Some(source.display().to_string());
+                s.layers.source = Some(source);
             })?;
-            dir
+            project
         }
         ProjectCommand::Rig { dir } => {
             let mut project = open(&dir)?;
@@ -113,7 +123,7 @@ pub fn run(args: ProjectArgs) -> Result<()> {
             print!("{}", rigged.report);
             let report = serde_json::to_string_pretty(&rigged.report)?;
             project.set_model(&rigged.model, &report, &format!("texture scale {}", settings.texture_scale))?;
-            dir
+            project
         }
         ProjectCommand::Persona { dir, card, lang, endpoint } => {
             let mut project = open(&dir)?;
@@ -135,7 +145,7 @@ pub fn run(args: ProjectArgs) -> Result<()> {
                 }
             };
             project.set_persona(&persona_output(&card)?, &note)?;
-            dir
+            project
         }
         ProjectCommand::Voice { dir, seed, text, lang, base, models } => {
             let mut project = open(&dir)?;
@@ -146,30 +156,67 @@ pub fn run(args: ProjectArgs) -> Result<()> {
                 None => card.default_language,
             };
             let mut request = voice::from_card(&card, language, text)?;
-            // The project's description is what the persona step approved.
-            request.description = input.voice_description;
-            let profile_path = project.layout().voice();
+            // The project's description is what the persona step approved,
+            // with the feedback on the last voice added, as the wizard does.
+            request.description = design_description(&input.voice_description, &input.feedback);
             let name = card.name.romanized.clone();
+            // Designed aside, so a failure on the way (a missing checkpoint,
+            // memory) leaves the project's voice as it was; it is written
+            // in only once both files are made.
+            let staging = Staging::new(&dir)?;
+            let profile_path = staging.dir.join("voice.json");
             voice::design(&models, &request, &name, seed, Some(base), &profile_path)?;
             let profile = std::fs::read(&profile_path)?;
-            let clip_path = project.layout().voice_clip();
-            debug_assert_eq!(clip_path.file_name().and_then(|n| n.to_str()), Some(VOICE_CLIP));
+            let clip_path = staging.dir.join(VOICE_CLIP);
             let clip = std::fs::read(&clip_path).with_context(|| format!("cannot read {}", clip_path.display()))?;
             let note = format!("designed with seed {seed} from \"{}\"", request.text);
             project.set_voice(&VoiceOutput { profile, clip: Some(clip) }, &note)?;
-            dir
+            project
         }
         ProjectCommand::Approve { dir, stage } => {
-            open(&dir)?.approve(stage)?;
-            dir
+            let mut project = open(&dir)?;
+            project.approve(stage)?;
+            project
         }
         ProjectCommand::Feedback { dir, stage, text } => {
-            open(&dir)?.feedback(stage, &text)?;
-            dir
+            let mut project = open(&dir)?;
+            project.feedback(stage, &text)?;
+            project
         }
     };
-    print_status(&open(&root)?);
+    print_status(&project);
     Ok(())
+}
+
+/// The voice description a design starts from: the persona's, with the
+/// feedback left on the last voice added (in English, for the model).
+fn design_description(description: &str, feedback: &[String]) -> String {
+    if feedback.is_empty() {
+        description.trim().to_owned()
+    } else {
+        format!("{} {}", description.trim_end(), feedback.join(" "))
+    }
+}
+
+/// A folder inside the project that a design writes into first, removed
+/// with what is left in it when done.
+struct Staging {
+    dir: PathBuf,
+}
+
+impl Staging {
+    fn new(project: &Path) -> Result<Self> {
+        let dir = project.join(format!(".voice-design-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        Ok(Self { dir })
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 /// What the persona step writes for `card`: the card and its voice
@@ -180,11 +227,24 @@ pub fn persona_output(card: &Card) -> Result<PersonaOutput> {
     Ok(PersonaOutput { card: json.into_bytes(), voice_description: card.voice.instruction() })
 }
 
-/// Opens the project and records files changed since it was saved.
+/// Opens the project and records files changed since it was saved; a card
+/// edited by hand brings its voice description along.
 fn open(root: &Path) -> Result<ProjectDir> {
     let mut project =
         ProjectDir::open(root).with_context(|| format!("cannot open the project in {}", root.display()))?;
-    for stage in project.sync()? {
+    let mut changed = project.sync()?;
+    let description = std::fs::read(project.layout().persona())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|value| Card::from_value_unchecked(value).ok())
+        .map(|card| card.voice.instruction());
+    if let Some(description) = description
+        && project.fix_voice_description(&description)?
+        && !changed.contains(&Stage::Persona)
+    {
+        changed.push(Stage::Persona);
+    }
+    for stage in changed {
         println!("{stage}: files changed outside the app");
     }
     Ok(project)
@@ -210,6 +270,31 @@ fn print_status(dir: &ProjectDir) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_design_takes_the_feedback_on_the_last_voice() {
+        assert_eq!(design_description(" a bright voice ", &[]), "a bright voice");
+        let feedback = ["lower".to_owned(), "calmer, please".to_owned()];
+        assert_eq!(design_description("a bright voice\n", &feedback), "a bright voice lower calmer, please");
+    }
+
+    /// A design writes into a folder of its own in the project, gone
+    /// afterwards whether the design succeeded or not.
+    #[test]
+    fn a_design_is_staged_beside_the_voice() {
+        let project = std::env::temp_dir().join(format!("vts-cli-staging-{}", std::process::id()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("voice.wav"), b"approved").unwrap();
+        {
+            let staging = Staging::new(&project).unwrap();
+            assert!(staging.dir.starts_with(&project) && staging.dir != project);
+            std::fs::write(staging.dir.join("voice.wav"), b"half a design").unwrap();
+        }
+        let left: Vec<_> = std::fs::read_dir(&project).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["voice.wav"]);
+        assert_eq!(std::fs::read(project.join("voice.wav")).unwrap(), b"approved");
+        std::fs::remove_dir_all(&project).unwrap();
+    }
 
     #[test]
     fn a_card_becomes_the_persona_output() {

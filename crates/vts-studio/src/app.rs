@@ -393,6 +393,16 @@ impl eframe::App for StudioApp {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         if self.companion.active { [0.0; 4] } else { visuals.panel_fill.to_normalized_gamma_f32() }
     }
+
+    /// The wizard's work stops with the app: a layer split command would
+    /// otherwise keep running (and holding the GPU) in a process group of
+    /// its own.
+    fn on_exit(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(wizard) = &mut self.wizard {
+            wizard.shutdown();
+        }
+    }
 }
 
 /// Sets `model` up and uploads it, then makes it `studio`'s running model;
@@ -458,10 +468,12 @@ mod tests {
         studio.idle_on_load = false;
         studio.load(model, "small.vts.json").unwrap();
         let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None };
+        let gpu = crate::gpu_setup_lock();
         let mut harness = Harness::builder()
             .with_size(size)
             .wgpu()
             .build_eframe(|cc| StudioApp::new(cc, startup).expect("the app starts"));
+        drop(gpu);
         harness.run_steps(3);
         harness
     }
@@ -656,6 +668,7 @@ mod tests {
         studio.load(broken_model(), "broken.vts.json").unwrap();
         let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None };
         let mut failure = None;
+        let _gpu = crate::gpu_setup_lock();
         let harness = Harness::builder().wgpu().build_eframe(|cc| {
             StudioApp::new(cc, startup).unwrap_or_else(|error| {
                 failure = Some(format!("{error:#}"));
@@ -772,10 +785,12 @@ mod tests {
         studio.idle_on_load = false;
         studio.load(model, "sample.vts.json").unwrap();
         let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None };
+        let gpu = crate::gpu_setup_lock();
         let mut harness = Harness::builder()
             .with_size(egui::vec2(1000.0, 1300.0))
             .wgpu()
             .build_eframe(|cc| StudioApp::new(cc, startup).expect("the app starts"));
+        drop(gpu);
         harness.run_steps(3);
         let Ok(neutral) = harness.render() else {
             eprintln!("skipped: no graphics adapter");

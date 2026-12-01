@@ -21,6 +21,9 @@ pub struct Job<T> {
     log: Arc<Mutex<Vec<String>>>,
     cancel: Arc<AtomicBool>,
     receiver: Receiver<anyhow::Result<T>>,
+    /// Whether Stop may drop the job at once, ignoring its result, rather
+    /// than wait for it to notice ([`Job::abandonable`]).
+    abandonable: bool,
 }
 
 /// What a job's work gets: progress lines for the UI, and whether the user
@@ -63,6 +66,7 @@ impl<T: Send + 'static> Job<T> {
             log: Arc::clone(&progress.log),
             cancel: Arc::clone(&progress.cancel),
             receiver,
+            abandonable: false,
         };
         let spawned = std::thread::Builder::new().name("vts-studio job".to_owned()).spawn(move || {
             let result = panic::catch_unwind(AssertUnwindSafe(|| work(&progress))).unwrap_or_else(|payload| {
@@ -87,9 +91,38 @@ impl<T: Send + 'static> Job<T> {
             Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("the job ended without a result"))),
         }
     }
+
+    /// Waits up to `timeout` for the job to end; returns its result if it
+    /// did.
+    pub fn wait(&self, timeout: Duration) -> Option<anyhow::Result<T>> {
+        let start = Instant::now();
+        loop {
+            if let Some(result) = self.poll() {
+                return Some(result);
+            }
+            if start.elapsed() >= timeout {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 impl<T> Job<T> {
+    /// Marks a job that holds nothing but a request to a server (an LLM
+    /// draft can take minutes to answer and cannot be interrupted): Stop
+    /// drops it at once and its answer is ignored, so the wizard is free
+    /// again.
+    #[must_use]
+    pub fn abandonable(mut self) -> Self {
+        self.abandonable = true;
+        self
+    }
+
+    pub fn is_abandonable(&self) -> bool {
+        self.abandonable
+    }
+
     pub fn label(&self) -> &str {
         &self.label
     }
@@ -169,7 +202,8 @@ mod tests {
             anyhow::bail!("stopped")
         });
         assert!(job.poll().is_none() && !job.cancelling());
+        assert!(job.wait(Duration::from_millis(20)).is_none(), "still running");
         job.cancel();
-        assert_eq!(wait(&job).unwrap_err().to_string(), "stopped");
+        assert_eq!(job.wait(Duration::from_secs(10)).unwrap().unwrap_err().to_string(), "stopped");
     }
 }

@@ -176,12 +176,21 @@ pub struct Output {
     pub note: String,
 }
 
-/// The user's approval of a result.
+/// The user's approval of a result: of these files, built from these
+/// inputs. A result is approved only while both still hold, so files that
+/// come back identical from other inputs (a re-import of an old folder
+/// after a new picture) wait for a new check.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Approval {
     /// The approved result's fingerprints.
     pub output: Fingerprints,
+    /// The fingerprints of the inputs the approved result was built from
+    /// (or kept for), as the stage's `built_from` was then. A file written
+    /// before approvals kept them has none: it is read as approved for the
+    /// stage's `built_from` at the time (`Project::from_json`).
+    #[serde(default, skip_serializing_if = "Fingerprints::is_empty")]
+    pub built_from: Fingerprints,
     /// Seconds since the Unix epoch.
     pub at: u64,
 }
@@ -244,10 +253,28 @@ impl Project {
     /// version this build does not read is reported as such, not by its
     /// first unknown field.
     pub fn from_json(text: &str) -> Result<Self, ProjectError> {
-        let project: Project = serde_json::from_str(text)
+        let mut project: Project = serde_json::from_str(text)
             .map_err(|e| header_error(text).unwrap_or_else(|| ProjectError::Parse(e.to_string())))?;
         project.validate()?;
+        project.upgrade_approvals();
         Ok(project)
+    }
+
+    /// Approvals written before they kept what they were built from are
+    /// taken as approvals of the inputs the stage records now, which is
+    /// what they meant when they were written.
+    fn upgrade_approvals(&mut self) {
+        for stage in Stage::ALL {
+            if stage.inputs().is_empty() {
+                continue;
+            }
+            let record = self.record_mut(stage);
+            if let Some(approval) = &mut record.approved
+                && approval.built_from.is_empty()
+            {
+                approval.built_from = record.built_from.clone();
+            }
+        }
     }
 
     /// Pretty JSON, after checking the project.
@@ -275,6 +302,11 @@ impl Project {
             return Err(ProjectError::Invalid(format!(
                 "picture {picture:?} must be a file name like picture.png in the project folder"
             )));
+        }
+        if self.picture.is_none() && self.stages.picture.output.is_some() {
+            return Err(ProjectError::Invalid(
+                "the picture stage has a result but no picture file is named".to_owned(),
+            ));
         }
         let scale = self.settings.rig.texture_scale;
         if !(scale > 0.0 && scale <= 1.0) {
@@ -327,7 +359,9 @@ impl Project {
             return Status::Stale;
         }
         match &record.approved {
-            Some(approval) if approval.output == output.fingerprints => Status::Approved,
+            Some(approval) if approval.output == output.fingerprints && approval.built_from == record.built_from => {
+                Status::Approved
+            }
             _ => Status::Ready,
         }
     }
@@ -368,8 +402,10 @@ impl Project {
         self.record(input.stage).output.as_ref()?.fingerprints.get(input.output)
     }
 
-    /// The fingerprints of `stage`'s inputs as they are now.
-    fn current_inputs(&self, stage: Stage) -> Fingerprints {
+    /// The fingerprints of `stage`'s inputs as they are now: what a result
+    /// made now is built from (a job notes them when it starts, so the
+    /// result is refused if they change before it is recorded).
+    pub fn current_inputs(&self, stage: Stage) -> Fingerprints {
         stage.inputs().iter().filter_map(|&input| Some((input.key(), *self.current(input)?))).collect()
     }
 
@@ -420,8 +456,8 @@ impl Project {
         let built_from = self.current_inputs(stage);
         let record = self.record_mut(stage);
         let output = record.output.as_ref().map(|o| o.fingerprints.clone()).unwrap_or_default();
-        record.built_from = built_from;
-        record.approved = Some(Approval { output, at });
+        record.built_from = built_from.clone();
+        record.approved = Some(Approval { output, built_from, at });
         record.history.push(Event { at, kind: if kept { EventKind::Kept } else { EventKind::Approved }, note });
         Ok(())
     }
@@ -530,11 +566,12 @@ fn header_error(text: &str) -> Option<ProjectError> {
         Some(other) => return Some(ProjectError::Format(format!("format is {other}, expected {FORMAT:?}"))),
         None => return Some(ProjectError::Format(format!("no format field (expected {FORMAT:?})"))),
     }
-    match value.get("version").and_then(Value::as_u64) {
-        Some(version) if version != u64::from(VERSION) => {
+    match value.get("version") {
+        Some(Value::Number(n)) if n.as_u64() == Some(u64::from(VERSION)) => None,
+        Some(version) => {
             Some(ProjectError::Format(format!("unsupported version {version} (this build reads version {VERSION})")))
         }
-        _ => None,
+        None => None,
     }
 }
 
@@ -728,23 +765,69 @@ mod tests {
     #[test]
     fn files_changed_on_disk_wait_for_a_new_check() {
         let mut p = approved_project();
-        // Layers retouched in an image editor.
-        p.changed_on_disk(Layers, Some(files("retouched layers")), 70).unwrap();
-        assert_eq!(p.status(Layers), Status::Ready);
-        assert_eq!(p.status(Rig), Status::Stale);
-        p.approve(Layers, 71).unwrap();
-        assert_eq!(p.status(Layers), Status::Approved);
         // The model file deleted.
-        p.changed_on_disk(Rig, None, 72).unwrap();
+        p.changed_on_disk(Rig, None, 70).unwrap();
         assert_eq!(p.status(Rig), Status::Pending);
         // A model file found where there was none: built from the current layers.
-        p.changed_on_disk(Rig, Some(files("another model")), 73).unwrap();
+        p.changed_on_disk(Rig, Some(files("another model")), 71).unwrap();
         assert_eq!(p.status(Rig), Status::Ready);
         assert_eq!(p.record(Rig).history.last().unwrap().note, "found in the project folder");
         // The approved file itself put back is approved again.
-        p.changed_on_disk(Rig, Some(files("model")), 74).unwrap();
+        p.changed_on_disk(Rig, Some(files("model")), 72).unwrap();
         assert_eq!(p.status(Rig), Status::Approved);
+        // Layers retouched in an image editor.
+        p.changed_on_disk(Layers, Some(files("retouched layers")), 73).unwrap();
+        assert_eq!(p.status(Layers), Status::Ready);
+        assert_eq!(p.status(Rig), Status::Stale);
+        p.approve(Layers, 74).unwrap();
+        assert_eq!(p.status(Layers), Status::Approved);
         assert!(p.changed_on_disk(Rig, Some(persona("a", "b")), 75).is_err());
+    }
+
+    #[test]
+    fn identical_files_from_other_inputs_wait_for_a_check() {
+        let mut p = approved_project();
+        p.record_output(Picture, files("another picture"), "", 80).unwrap();
+        p.approve(Picture, 81).unwrap();
+        assert_eq!(p.status(Layers), Status::Stale);
+        // "Import again" from the old picture's folder gives the same files:
+        // approved for the old picture, not for this one.
+        p.record_output(Layers, files("layers"), "imported again", 82).unwrap();
+        assert_eq!(p.status(Layers), Status::Ready);
+        assert_eq!(
+            p.can_run(Rig).map_err(|e| e.to_string()),
+            Err("rig cannot run yet: Layers is ready, and must be approved first".to_owned())
+        );
+        p.approve(Layers, 83).unwrap();
+        assert_eq!(p.status(Layers), Status::Approved);
+        assert_eq!(p.record(Layers).approved.as_ref().unwrap().built_from, p.current_inputs(Layers));
+    }
+
+    #[test]
+    fn files_put_back_are_not_approved_for_inputs_nobody_checked() {
+        let mut p = approved_project();
+        p.changed_on_disk(Layers, None, 90).unwrap();
+        p.record_output(Picture, files("another picture"), "", 91).unwrap();
+        assert_eq!(p.status(Picture), Status::Ready);
+        // The approved layers put back while the new picture waits for its check.
+        p.changed_on_disk(Layers, Some(files("layers")), 92).unwrap();
+        assert_eq!(p.status(Layers), Status::Ready, "approved for the old picture only");
+        assert!(p.can_run(Rig).is_err(), "nothing runs on a picture nobody checked");
+    }
+
+    #[test]
+    fn approvals_written_before_they_kept_their_inputs_still_hold() {
+        let mut p = approved_project();
+        p.picture = Some("picture.png".into());
+        let mut value: Value = serde_json::from_str(&p.to_json().unwrap()).unwrap();
+        for stage in Stage::ALL {
+            if let Some(approved) = value["stages"][stage.name()].get_mut("approved") {
+                approved.as_object_mut().unwrap().remove("built_from");
+            }
+        }
+        let old = Project::from_json(&value.to_string()).unwrap();
+        assert_eq!(statuses(&old), [Status::Approved; 5]);
+        assert_eq!(old, p, "read as approved for the inputs recorded then");
     }
 
     #[test]
@@ -784,6 +867,11 @@ mod tests {
             error.to_string(),
             "not a vtuber-studio project: unsupported version 2 (this build reads version 1)"
         );
+        for version in [r#""1""#, "-1", "1.5", "null"] {
+            let json = format!(r#"{{"format": "vts-project", "version": {version}, "name": "x"}}"#);
+            let error = Project::from_json(&json).unwrap_err();
+            assert!(matches!(error, ProjectError::Format(_)), "{version}: {error:?}");
+        }
         let error = Project::from_json(r#"{"format": "vts-project", "version": 1, "name": "x", "typo": 1}"#);
         assert!(matches!(error, Err(ProjectError::Parse(_))), "{error:?}");
         assert!(matches!(Project::from_json("[1,"), Err(ProjectError::Parse(_))));
@@ -795,7 +883,12 @@ mod tests {
         assert!(matches!(Project::from_json(json), Err(ProjectError::Invalid(_))));
         let mut wrong = Project::new("x");
         wrong.stages.picture.output = Some(Output { fingerprints: persona("a", "b"), at: 0, note: String::new() });
+        wrong.picture = Some("picture.png".into());
         assert!(matches!(wrong.to_json(), Err(ProjectError::Outputs { .. })));
+        let mut unnamed = Project::new("x");
+        unnamed.record_output(Picture, files("p"), "", 1).unwrap();
+        let error = unnamed.to_json().unwrap_err();
+        assert!(error.to_string().contains("no picture file is named"), "{error}");
     }
 
     #[test]

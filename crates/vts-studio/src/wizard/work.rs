@@ -1,7 +1,9 @@
-//! What the wizard's jobs do off the UI thread: read and write a stage's
-//! files through the project's [`Layout`] and prepare what its step shows.
-//! The UI thread then records the result in the project and uploads the
-//! textures ([`super::Open::apply`]).
+//! What the wizard's jobs do off the UI thread: read a stage's files
+//! through the project's [`Layout`], make a new result as a [`Staged`] (its
+//! files in memory: a job never writes into the project) and prepare what
+//! its step shows. The UI thread then commits the result, which writes and
+//! records it once the project still takes it, and uploads the textures
+//! ([`super::Open::apply`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,7 +17,7 @@ use vts_model::Model;
 use vts_persona::llm::{ApiKey, Client, Endpoint, Timeouts, UreqTransport};
 use vts_persona::{Card, DraftHints, DraftOptions, PersonaError, Refine};
 use vts_project::{
-    Fingerprint, Fingerprints, Layout, PersonaInput, PersonaOutput, RigSettings, Stage, VOICE_CLIP, VoiceOutput,
+    Fingerprint, Layout, PersonaInput, PersonaOutput, RigSettings, Stage, Staged, VOICE_CLIP, VoiceOutput,
     import_layers, output,
 };
 use vts_voice::codec::{SampleFormat, Wav};
@@ -47,9 +49,9 @@ pub enum Done {
     Take(Take),
 }
 
-/// A new result of the persona or voice stage, written by the job.
+/// A new result of the persona or voice stage, for the UI thread to commit.
 pub struct StageRecord {
-    pub fingerprints: Fingerprints,
+    pub staged: Staged,
     pub note: String,
 }
 
@@ -88,21 +90,21 @@ pub struct Take {
 }
 
 pub struct PictureRecord {
-    pub name: String,
-    pub fingerprints: Fingerprints,
+    pub staged: Staged,
     pub note: String,
 }
 
 pub struct LayersRecord {
-    pub fingerprints: Fingerprints,
+    pub staged: Staged,
     pub note: String,
-    /// The folder imported from, for the next redo.
+    /// The folder imported from, for the next redo, as the settings keep
+    /// it ([`Layout::source_text`]).
     pub source: String,
     pub width: u32,
 }
 
 pub struct RigRecord {
-    pub fingerprints: Fingerprints,
+    pub staged: Staged,
     pub note: String,
     /// The settings it was rigged with.
     pub settings: RigSettings,
@@ -177,44 +179,52 @@ fn fingerprint(layout: &Layout, stage: Stage, picture: Option<&str>) -> anyhow::
     fingerprints.get(output::FILES).copied().context("no file fingerprint")
 }
 
-fn decode(path: &Path) -> anyhow::Result<image::RgbaImage> {
-    let reader = image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-        .with_context(|| format!("cannot open {}", path.display()))?;
-    Ok(reader.decode().with_context(|| format!("cannot decode {}", path.display()))?.to_rgba8())
+fn decode(bytes: &[u8], name: &str) -> anyhow::Result<image::RgbaImage> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .with_context(|| format!("cannot read {name}"))?;
+    Ok(reader.decode().with_context(|| format!("{name} is not a picture this app can read"))?.to_rgba8())
 }
 
-fn picture_data(path: &Path, fingerprint: Fingerprint) -> anyhow::Result<PictureData> {
-    let image = decode(path)?;
-    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    Ok(PictureData {
+fn picture_data(image: &image::RgbaImage, bytes: usize, fingerprint: Fingerprint) -> PictureData {
+    PictureData {
         size: [image.width(), image.height()],
-        image: images::color_image(&image, 1600),
-        bytes,
+        image: images::color_image(image, 1600),
+        bytes: bytes as u64,
         fingerprint,
-    })
+    }
 }
 
-/// Checks that `source` decodes as a picture, copies it into the project
-/// and prepares it for display.
-pub fn choose_picture(layout: &Layout, source: &Path, progress: &Progress) -> anyhow::Result<Done> {
+/// Checks that `source` decodes as a picture and stages it as the
+/// project's picture, ready for display.
+pub fn choose_picture(source: &Path, progress: &Progress) -> anyhow::Result<Done> {
     progress.line(format!("reading {}", source.display()));
-    decode(source)?;
-    let (name, fingerprints) = layout.write_picture(source)?;
-    let fingerprint = fingerprints[output::FILES];
-    let view = picture_data(&layout.picture(&name), fingerprint)?;
-    let note = format!("from {}", source.display());
-    Ok(Done::Picture { record: Some(PictureRecord { name, fingerprints, note }), view })
+    let staged = Staged::picture(source)?;
+    let name = staged.picture_name().context("no picture name")?.to_owned();
+    let bytes = staged.file(&name).context("no picture")?;
+    let image = decode(bytes, &source.display().to_string())?;
+    let view = picture_data(&image, bytes.len(), staged.fingerprint());
+    let note = format!("from {}", short_name(source));
+    Ok(Done::Picture { record: Some(PictureRecord { staged, note }), view })
 }
 
 /// The project's picture, for display.
 pub fn load_picture(layout: &Layout, name: &str) -> anyhow::Result<Done> {
     let fingerprint = fingerprint(layout, Stage::Picture, Some(name))?;
-    Ok(Done::Picture { record: None, view: picture_data(&layout.picture(name), fingerprint)? })
+    let path = layout.picture(name);
+    let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let image = decode(&bytes, &path.display().to_string())?;
+    Ok(Done::Picture { record: None, view: picture_data(&image, bytes.len(), fingerprint) })
+}
+
+/// A file's name alone, for a history note (a shared project should not
+/// carry this machine's paths).
+fn short_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 /// Imports layers from `source` (See-through output or a layer set), maps
-/// them at canvas `width` and writes them into the project.
+/// them at canvas `width` and stages them as the project's layers.
 pub fn import(layout: &Layout, source: &Path, width: u32, progress: &Progress) -> anyhow::Result<Done> {
     progress.line(format!("reading {}", source.display()));
     let imported = import_layers(source, width)?;
@@ -222,28 +232,42 @@ pub fn import(layout: &Layout, source: &Path, width: u32, progress: &Progress) -
         Some(_) => format!("mapped the See-through output in {}", imported.from.display()),
         None => format!("read the layer set in {}", imported.from.display()),
     });
-    progress.line(format!("writing {} layers", imported.set.len()));
-    let fingerprints = layout.write_layers(&imported.set, imported.mapping.as_deref())?;
+    anyhow::ensure!(!progress.cancelled(), "stopped");
+    progress.line(format!("encoding {} layers", imported.set.len()));
+    let staged = Staged::layers(&imported.set, imported.mapping.as_deref())?;
     let notes = imported.mapping.as_deref().map(notes_from_json).unwrap_or_default();
-    let view = layers_data(&imported.set, notes, fingerprints[output::FILES], progress);
-    let note = format!("imported from {}", imported.from.display());
-    let record = LayersRecord { fingerprints, note, source: source.display().to_string(), width };
+    let view = layers_data(&imported.set, notes, staged.fingerprint(), progress);
+    let note = format!("imported from {}", layout.note_name(&imported.from));
+    let record = LayersRecord { staged, note, source: layout.source_text(source), width };
     Ok(Done::Layers { record: Some(record), view })
 }
 
-/// Runs the layer split command on the picture, then imports what it wrote.
+/// Runs the layer split command on the picture, then imports what it
+/// wrote: only output written by this run, never an earlier run's that a
+/// command writing nothing would leave behind.
 pub fn split(layout: &Layout, command: &str, picture: &Path, width: u32, progress: &Progress) -> anyhow::Result<Done> {
-    let out = seethrough_dir(layout);
+    let out = layout.seethrough_dir();
+    let started = std::time::SystemTime::now();
     super::command::run(command, picture, &out, layout.root(), progress)?;
+    anyhow::ensure!(!progress.cancelled(), "stopped");
     let found = vts_project::find_seethrough_output(&out)?.with_context(|| {
         format!("the command wrote no See-through output (face.png, eyewhite.png) in {}", out.display())
     })?;
+    anyhow::ensure!(
+        written_since(&found, started),
+        "the command wrote no new See-through output: the newest in {} is from an earlier run",
+        out.display()
+    );
     import(layout, &found, width, progress)
 }
 
-/// Where the layer split command writes: `<project>/seethrough`.
-pub fn seethrough_dir(layout: &Layout) -> PathBuf {
-    layout.root().join("seethrough")
+/// Whether See-through's tag layers in `dir` were written at `since` or
+/// later (allowing for file systems that keep times to the second or two).
+fn written_since(dir: &Path, since: std::time::SystemTime) -> bool {
+    let since = since.checked_sub(Duration::from_secs(2)).unwrap_or(since);
+    ["face.png", "eyewhite.png"].iter().all(|name| {
+        std::fs::metadata(dir.join(name)).and_then(|m| m.modified()).is_ok_and(|modified| modified >= since)
+    })
 }
 
 /// The project's layers, for display.
@@ -269,7 +293,7 @@ fn layers_data(set: &LayerSet, notes: Notes, fingerprint: Fingerprint, progress:
 }
 
 /// Rigs the project's layers with `settings` (the model named `name`)
-/// and writes the model and its report.
+/// and stages the model and its report.
 pub fn rig(layout: &Layout, name: String, settings: RigSettings, progress: &Progress) -> anyhow::Result<Done> {
     progress.line("reading the layers");
     let set = LayerSet::load_dir(&layout.layers_dir())?;
@@ -282,16 +306,16 @@ pub fn rig(layout: &Layout, name: String, settings: RigSettings, progress: &Prog
     };
     progress.line(if options.check_folds { "rigging, with the fold check" } else { "rigging" });
     let rigged = vts_rig::rig(&set, &options)?;
-    progress.line("writing the model");
+    anyhow::ensure!(!progress.cancelled(), "stopped");
     let report = serde_json::to_string_pretty(&rigged.report).context("cannot write the rig report")?;
-    let fingerprints = layout.write_model(&rigged.model, &report)?;
-    let view = RigData { fingerprint: fingerprints[output::FILES], ..report_from_json(&report) };
+    let staged = Staged::model(&rigged.model, &report)?;
+    let view = RigData { fingerprint: staged.fingerprint(), ..report_from_json(&report) };
     let note = format!(
         "texture scale {}{}",
         settings.texture_scale,
         if settings.check_folds { "" } else { ", no fold check" }
     );
-    let record = RigRecord { fingerprints, note, settings };
+    let record = RigRecord { staged, note, settings };
     Ok(Done::Model { record: Some(record), model: Box::new(rigged.model), view })
 }
 
@@ -355,12 +379,20 @@ pub fn persona_output(card: &Card) -> anyhow::Result<PersonaOutput> {
     Ok(PersonaOutput { card: json.into_bytes(), voice_description: card.voice.instruction() })
 }
 
-/// Writes `card` as the persona's result.
-fn write_card(layout: &Layout, card: &Card, note: String) -> anyhow::Result<Done> {
+/// Stages `card` as the persona's result.
+fn stage_card(card: &Card, note: String) -> anyhow::Result<Done> {
     let output = persona_output(card)?;
-    let fingerprints = layout.write_persona(&output)?;
-    let view = card_data(&output.card, fingerprints[output::FILES])?;
-    Ok(Done::Persona { record: Some(StageRecord { fingerprints, note }), view })
+    let staged = Staged::persona(&output);
+    let view = card_data(&output.card, staged.fingerprint())?;
+    Ok(Done::Persona { record: Some(StageRecord { staged, note }), view })
+}
+
+/// The voice description the card in `persona.json` gives, when it is a
+/// card at all (even one breaking a rule); `None` otherwise.
+pub fn card_voice_description(layout: &Layout) -> Option<String> {
+    let bytes = std::fs::read(layout.persona()).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    Some(Card::from_value_unchecked(value).ok()?.voice.instruction())
 }
 
 /// The project's card, for the editor.
@@ -374,7 +406,6 @@ pub fn load_card(layout: &Layout) -> anyhow::Result<Done> {
 /// Drafts the card from the picture with the vision model, the user's hints
 /// and the feedback left since the last draft.
 pub fn draft_card(
-    layout: &Layout,
     input: PersonaInput,
     mut hints: DraftHints,
     llm: LlmEndpoint,
@@ -399,7 +430,7 @@ pub fn draft_card(
                 0 => String::new(),
                 n => format!(", {n} repair round(s)"),
             };
-            write_card(layout, &draft.card, format!("drafted by {}{repairs}", llm.model))
+            stage_card(&draft.card, format!("drafted by {}{repairs}", llm.model))
         }
         Err(PersonaError::Invalid { value, issues, .. }) => {
             anyhow::ensure!(!progress.cancelled(), "stopped");
@@ -429,7 +460,7 @@ pub fn refine_card(
     let request = Refine { path: path.parse()?, feedback: feedback.clone(), image };
     let refined = vts_persona::refine(&client, &card, &request, &DraftOptions::default())?;
     anyhow::ensure!(!progress.cancelled(), "stopped");
-    write_card(layout, &refined.card, format!("{path} rewritten: {}", feedback.trim()))
+    stage_card(&refined.card, format!("{path} rewritten: {}", feedback.trim()))
 }
 
 /// The voice models stay loaded between jobs (a Base model takes seconds
@@ -495,12 +526,7 @@ fn speaker(
 /// Designs the voice: the VoiceDesign model speaks the sample sentence in
 /// the described voice, the clip becomes the voice, and the Base model's
 /// embedding and the clip's frames make it ready to speak anything.
-pub fn design_voice(
-    layout: &Layout,
-    request: VoiceRequest,
-    cache: &VoiceCache,
-    progress: &Progress,
-) -> anyhow::Result<Done> {
+pub fn design_voice(request: VoiceRequest, cache: &VoiceCache, progress: &Progress) -> anyhow::Result<Done> {
     anyhow::ensure!(!request.text.trim().is_empty(), "write a sample sentence first");
     let dir = locate(Checkpoint::VoiceDesign1_7B)?;
     // The 1.7B designer and a Base model need not share memory.
@@ -531,25 +557,20 @@ pub fn design_voice(
     speaker(cache, request.base, request.device, progress)?;
     progress.line("making the voice reusable (speaker embedding, the clip's codec frames)");
     lock(cache).as_ref().context("no Base model")?.1.prepare(&mut profile, &sample.audio)?;
+    anyhow::ensure!(!progress.cancelled(), "stopped");
     let clip = Wav::mono(sample.audio.sample_rate, sample.audio.samples.clone()).to_bytes(SampleFormat::Pcm16);
     let output = VoiceOutput { profile: (profile.to_json() + "\n").into_bytes(), clip: Some(clip) };
-    let fingerprints = layout.write_voice(&output)?;
+    let staged = Staged::voice(&output);
     let cut = if sample.generation.finished { "" } else { ", cut at the length limit" };
     let note = format!("designed with seed {} ({:.1} s{cut})", request.seed, sample.audio.duration_secs());
-    let view = voice_data(layout, &profile, fingerprints[output::FILES])?;
-    Ok(Done::Voice { record: Some(StageRecord { fingerprints, note }), view: Box::new(view) })
+    let heard = Clip::new(sample.audio.samples, sample.audio.sample_rate);
+    let view = voice_data(&profile, Some(heard), staged.fingerprint());
+    Ok(Done::Voice { record: Some(StageRecord { staged, note }), view: Box::new(view) })
 }
 
-fn voice_data(layout: &Layout, profile: &VoiceProfile, fingerprint: Fingerprint) -> anyhow::Result<VoiceData> {
-    let clip = match &profile.reference {
-        Some(_) => {
-            let audio = profile.reference_audio(layout.root())?;
-            Some(Clip::new(audio.samples, audio.sample_rate))
-        }
-        None => None,
-    };
+fn voice_data(profile: &VoiceProfile, clip: Option<Clip>, fingerprint: Fingerprint) -> VoiceData {
     let reference = profile.reference.as_ref();
-    Ok(VoiceData {
+    VoiceData {
         name: profile.name.clone(),
         description: profile.description.clone(),
         text: reference.map(|r| r.text.clone()).unwrap_or_default(),
@@ -558,14 +579,21 @@ fn voice_data(layout: &Layout, profile: &VoiceProfile, fingerprint: Fingerprint)
         prepared: profile.embeddings.iter().map(|e| e.model.clone()).collect(),
         clip,
         fingerprint,
-    })
+    }
 }
 
 /// The project's voice and its clip, to listen to.
 pub fn load_voice(layout: &Layout) -> anyhow::Result<Done> {
     let fingerprint = fingerprint(layout, Stage::Voice, None)?;
     let profile = VoiceProfile::load(layout.voice())?;
-    Ok(Done::Voice { record: None, view: Box::new(voice_data(layout, &profile, fingerprint)?) })
+    let clip = match &profile.reference {
+        Some(_) => {
+            let audio = profile.reference_audio(layout.root())?;
+            Some(Clip::new(audio.samples, audio.sample_rate))
+        }
+        None => None,
+    };
+    Ok(Done::Voice { record: None, view: Box::new(voice_data(&profile, clip, fingerprint)) })
 }
 
 /// Says `text` in the project's voice with the `base` model (the voice

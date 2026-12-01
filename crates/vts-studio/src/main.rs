@@ -37,3 +37,12 @@ fn main() -> anyhow::Result<()> {
 fn main() {
     web::start();
 }
+
+/// Tests set wgpu up on several threads at once, and the Vulkan loader can
+/// crash when instances are created at the same time (seen in
+/// `vkEnumerateInstanceExtensionProperties`), so they take turns.
+#[cfg(test)]
+pub(crate) fn gpu_setup_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}

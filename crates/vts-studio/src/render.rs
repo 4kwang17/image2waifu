@@ -373,6 +373,7 @@ mod tests {
     }
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let _gpu = crate::gpu_setup_lock();
         pollster::block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
             let adapter = match instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await {

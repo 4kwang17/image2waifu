@@ -15,6 +15,8 @@ thiserror = "2.0.21"
 # The project folder's file I/O (`ProjectDir`); the status logic above it is
 # pure and also builds for wasm32.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Layers are encoded as PNG in memory before they are written.
+image = { version = "0.25.9", default-features = false, features = ["png"] }
 vts-layers.workspace = true
 vts-model.workspace = true
 

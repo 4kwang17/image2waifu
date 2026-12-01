@@ -49,15 +49,41 @@ and the user redoes those or keeps them as they are.
 
 `ProjectDir::create` makes a project in an empty or new folder; `open`
 reads `project.json`; `sync` then compares every stage's files with what
-the project recorded (2.4). A `Layout` holds only the paths and writes a
-stage's files, so a background job can write them; the UI thread then
-records the fingerprints the job returns (`ProjectDir::record`). Every
-`project.json`, model, card and profile write goes through a temporary
-file and a rename. Imports are `import_layers`: See-through output (the
+the project recorded (2.4). A `Layout` holds only the paths, so a
+background job can read a stage's files. A new result is made anywhere as
+a `Staged`: the stage's files in memory (the layers encoded as PNG byte
+for byte as `LayerSet::save_dir` writes them) and their fingerprints,
+nothing written. `ProjectDir::commit` then checks that the stage may run
+(2.3) and that its inputs are still the ones the result was made from
+(`Staged::made_from`, noted when its job started), and only then writes
+the files and records them. A result the project refuses never touches
+the folder, so files on disk are always what `project.json` records; the
+`set_*` methods stage and commit at once. Every change to `project.json`
+is made on a copy and kept only once it is saved.
+
+Every write goes through a new temporary file beside its target (a unique
+name, created only where nothing has that name, so a link planted there
+is never followed), flushed to the disk, renamed over the target (which
+replaces a link rather than following it), and the folder flushed too.
+A project folder may come from someone else, so it is not trusted: `open`
+refuses one with a symbolic link in place of any of its files or folders
+(or inside `layers/` and `seethrough/`), and a `project.json` over 16 MB.
+Before each save `project.json` is checked to be what this program last
+read or wrote: another program's save (`vts project` while the wizard has
+the project open) is refused rather than overwritten (`DirError::Changed`;
+the wizard then reads the project again).
+
+Imports are `import_layers`: See-through output (the
 folder itself, or the newest folder directly inside it that holds
 `face.png` and `eyewhite.png`, as See-through writes
 `<save_dir>/<picture name>/`), mapped as `vts layers from-seethrough` does,
-or else a layer set taken as it is.
+or else a layer set taken as it is. The folder is kept in the settings
+(`Layout::source_text`) relative to the project when it is inside it
+(`seethrough/mika`), so the project can move or be copied, else as an
+absolute path; "import again" resolves it against the project folder and
+refuses a relative one that climbs out of it (`ProjectDir::layer_source`).
+History notes name a picture or folder from outside the project by its
+name only, not its path on this machine.
 
 ### 2.2 `project.json`
 
@@ -66,24 +92,27 @@ or else a layer set taken as it is.
   "format": "vts-project", "version": 1, "name": "Mika",
   "picture": "picture.png",
   "settings": {
-    "layers": { "width": 1100, "source": "/path/of/the/last/import" },
+    "layers": { "width": 1100, "source": "seethrough/mika" },
     "rig": { "name": "Mika", "texture_scale": 1.0, "check_folds": true }
   },
   "stages": {
     "layers": {
       "output": { "fingerprints": { "files": "<sha256>" }, "at": 1796114967, "note": "imported from ..." },
       "built_from": { "picture.files": "<sha256>" },
-      "approved": { "output": { "files": "<sha256>" }, "at": 1796114970 },
+      "approved": { "output": { "files": "<sha256>" }, "built_from": { "picture.files": "<sha256>" }, "at": 1796114970 },
       "history": [ { "at": 1796114967, "kind": "ran", "note": "..." }, { "at": 1796114970, "kind": "approved" } ]
     }
   }
 }
 ```
 
-Unknown fields are refused; a file of another format or version says so
-rather than naming its first unknown field (as `vts-model` does). The
-picture's name must be `picture.<ext>`, so a project file cannot point
-outside its folder. Times are Unix seconds (`format_time` shows them in
+Unknown fields are refused; a file of another format or version (any
+`version` that is not the number 1) says so rather than naming its first
+unknown field (as `vts-model` does). The picture's name must be
+`picture.<ext>`, so a project file cannot point outside its folder, and a
+picture result needs one. An approval keeps the inputs it was given for
+(`built_from`); one written before it did is read as given for the
+stage's `built_from` at the time. Times are Unix seconds (`format_time` shows them in
 UTC: the pure crate has no time zone database).
 
 ### 2.3 Stages, inputs and statuses
@@ -109,7 +138,10 @@ fingerprints:
 - *stale*: a result, but an input's current fingerprint is not the one it
   was built from (`built_from`), or an input stage is pending or stale
   itself, so a change reaches every stage downstream;
-- *approved*: the approval's fingerprints are the result's;
+- *approved*: the approval's fingerprints are the result's, and it was
+  given for the inputs the result is built from (so identical files from
+  other inputs, a re-import of an old folder after a new picture, wait for
+  a check, as do files put back while an input waits for its own);
 - *ready*: a result waiting for the user's check.
 
 Rules: a stage runs (`record_output`) only when every stage it reads is
@@ -131,7 +163,13 @@ for its next run (the persona's LLM, the voice design).
 editor is a new result waiting for a check (it keeps `built_from`, so the
 rig becomes stale); a file found where there was no result (a
 `persona.json` written by the vts-persona CLI) is taken as built from the
-current inputs; files that are gone make the stage pending.
+current inputs; files that are gone make the stage pending; a picture
+renamed to another type with the same bytes is found under its new name.
+`fix_voice_description` keeps `voice-description.txt` the card's own: a
+card whose voice was edited by hand (vts-project does not read cards; the
+wizard and `vts project` pass `Card::voice.instruction()` after `sync`)
+rewrites the description and records the change, so the voice becomes
+stale as it should.
 
 ### 2.5 The persona and voice boundaries
 
@@ -150,22 +188,32 @@ without the project knowing their formats:
 
 ### 2.6 Tests
 
-The pure logic (every rule above, JSON round trips and refusals, time
-formatting) and the folder (create and open, pictures by type, layers and
-model written and reloaded, `sync` with edited, found and deleted files,
-both boundaries, settings, imports of a layer set and of See-through output
-one folder down; with the real See-through output for the sample
-character present, its mapping), and the voice clip written, fingerprinted
-and removed with its profile.
+The pure logic (every rule above, approvals tied to their inputs and old
+ones upgraded, JSON round trips and refusals, time formatting) and the
+folder (create and open, pictures by type and renamed, layers and model
+written and reloaded, the layers byte for byte as a layer set saves them,
+`sync` with edited, found and deleted files, both boundaries, settings,
+imports of a layer set and of See-through output one folder down; with the
+real See-through output for the sample character present, its mapping),
+the voice clip written, fingerprinted and removed with its profile, a
+refused result leaving the folder as it was, a planted temporary-file
+link not followed, links refused, another program's save not
+overwritten, layer sources kept relative and resolved, the description
+following a hand-edited card, and an oversized `project.json` refused.
 
 `vts project` (crates/vts-cli/src/project.rs) drives a project from the
 command line and prints every stage's status after each command: `new DIR
 NAME`, `status`, `picture DIR IMAGE`, `layers DIR SOURCE [--width]`, `rig`,
 `persona DIR [--card FILE | endpoint flags] [--lang]` (a draft takes the
 feedback left since the last one as part of the vibe), `voice DIR [--seed
-N] [--text SAMPLE] [--base 0.6b|1.7b]`, `approve DIR STAGE` and `feedback
-DIR STAGE TEXT`. The `project` example in vts-project does the first
-seven for development runs.
+N] [--text SAMPLE] [--base 0.6b|1.7b]` (the feedback left on the last
+voice is added to the description, as in the wizard; the voice is
+designed into a folder of its own inside the project and written in only
+once both files are made, so a failure on the way leaves the approved
+voice), `approve DIR STAGE` and `feedback DIR STAGE TEXT`. A picture is
+decoded before it is taken; `--width` is at least 1. The `project`
+example in vts-project does all but the persona and the voice, for
+development runs.
 
 ## 3. The creation wizard (`vts-studio`, native)
 
@@ -175,9 +223,11 @@ A step bar (Picture › Layers › Rig › Persona › Voice › Finish, each wi
 dot in its status colour: grey pending, blue ready, green approved, orange
 stale), the step's result in the middle, its controls on the right (the
 status chip, when and how the result was made, why it is stale, the
-stage's adjustments, Approve or "Keep as it is", feedback and history),
-and a status bar (the running job with its elapsed time, last progress line
-and Stop; else the last message; the project's folder). Approving moves on
+stage's adjustments, Approve or "Keep as it is", feedback and history;
+the panel keeps its width, a row wider than it scrolls sideways), and a
+status bar (the running job with its elapsed time, Stop and its last
+progress line; else the last message, cleared by the next thing the user
+does; the project's folder; long lines cut, whole on hover). Approving moves on
 to the next stage not approved. The start screen creates a project (a
 name, which may be Korean or Japanese, and a parent folder; the project
 goes in a folder named after it) or opens one (dialog, recent projects,
@@ -191,6 +241,25 @@ step's result; one job at a time. The UI polls it each frame; a job that
 panics comes back as an error; errors show in the status bar and never
 end the app. Panels do not act directly: they push `Intent`s that the
 wizard carries out after drawing.
+
+A job never writes into the project: it makes a `Staged` result (2.1),
+which the UI thread commits when the job is done, against the inputs the
+job started from. While a job runs, nothing else changes the project
+(saving the card, approving, saving feedback wait for it: feedback saved
+during a run would count as answered by a run that never saw it). Stop
+asks a job to stop; a request to the LLM server (a draft, a rewrite,
+listing models), which cannot be interrupted, is given up at once and its
+answer ignored. Closing the project stops its job the same way: nothing
+it makes is written, and no project opens until a job holding a model or
+a command has ended. When the app exits, the running job is stopped and
+waited for a few seconds, a layer split command with its process group.
+A job that ends while the viewer shows is applied when the wizard shows
+again (nothing was written before; one still unapplied when the app
+closes is lost, never half-written). A step whose files changed on disk since `project.json` recorded them
+(retouched while the wizard is open) is loaded once and the change taken
+in as on opening (`sync`, "Changed outside the app: …"); a view that
+fails to load is not retried until its files change, without keeping the
+other views of its step from loading.
 
 ### 3.2 Steps
 
@@ -207,6 +276,8 @@ wizard carries out after drawing.
   cropped to its painted pixels on a light tile and a visibility box (a
   view setting only). The mapping's notes (`mapping.json`: dropped,
   cleaned, skipped, merged tags) and missing required roles are listed.
+  "Import again" reads the folder the settings keep, resolved against the
+  project (2.1), and says so when it is gone.
 - **Rig**: the rigger's options (`vts_rig::Options`: model name, texture
   scale 0.25–1, the fold check) as drafts applied by "Rig the layers" /
   "Redo the rig", which reruns the rig only, on a job, and keeps the
@@ -231,6 +302,11 @@ wizard carries out after drawing.
   rewrites only that part on a job (the picture goes along for the
   appearance). A draft that still breaks rules after the repairs is not
   written: it opens in the editor as an unsaved draft to finish by hand.
+  Drafting waits until edits to the saved card are saved or discarded; a
+  new card that arrives while the editor holds edits (made during the
+  job) is saved, and the edits stay in the editor until saved (replacing
+  it) or discarded (showing it). The rewrite request is cleared once its
+  rewrite is saved.
 - **Voice**: the persona's voice description (read-only, with a link to
   the persona), the sample sentence (by default the card's first example
   line in its language), the language, a seed ("another" steps it) and the
@@ -270,16 +346,24 @@ candle. Until then the wizard can run a command the user sets up:
   the file `VTS_STUDIO_CONFIG` names), never in the project, so a project
   folder from someone else cannot bring a command along. Nothing runs
   until the user has set one and presses Run.
-- It runs through the system shell (`sh -c`, `cmd /C` on Windows) in the
-  project folder, with `{picture}` replaced by the picture's path and
-  `{out}` by `<project>/seethrough`, each already quoted for the shell (no
-  quotes around them); `VTS_PICTURE` and `VTS_OUT` hold the same paths. Its
-  output lines show in the status bar (the last redraw of a progress bar
-  line only). Stop ends its whole process group (Unix; `taskkill /T` on
-  Windows).
+- It runs through the system shell (`sh -c`; `cmd /D /S /C` on Windows,
+  the line passed as it is) in the project folder, with `{picture}`
+  replaced by the picture's path and `{out}` by `<project>/seethrough`
+  (both absolute), in one pass over the line, so a folder named `{out}` or
+  holding `'` or `$(…)` stays a name. With `sh` each path is single-quoted
+  (no quotes around the placeholders); `cmd` expands `%VAR%` even inside
+  quotes and has no quoting a path can be trusted to, so there they become
+  `"%VTS_PICTURE%"` and `"%VTS_OUT%"`. `VTS_PICTURE` and `VTS_OUT` hold the
+  paths in both. Its output shows in the status bar line by line, a line
+  ending at `\n` or at a progress bar's `\r` redraw (cut at 4 kB; bytes
+  that are not UTF-8 replaced; read to the end whatever it holds). Stop
+  ends its whole process group: SIGTERM, 2 s for it to end, then SIGKILL
+  (`taskkill /T /F` on Windows); processes it leaves running after it
+  exits are stopped 2 s later, and the app's exit stops it too.
 - When it exits with status 0, the See-through output in `{out}` (or one
-  folder inside it) is imported as in 2.1; "Import again" later re-maps it
-  without running the command.
+  folder inside it) is imported as in 2.1, if this run wrote it (an older
+  run's output left there is not taken for a new one); "Import again"
+  later re-maps it without running the command.
 
 With See-through checked out in `~/see-through` and its environment in
 `.venv`, on an 8 GB GPU:
@@ -297,9 +381,19 @@ Ollama, LM Studio, llama.cpp, vLLM, OpenRouter, OpenAI and Gemini; "List
 models" asks the server (`GET /models`) and picks the first model if none
 is set. A key typed into the step is kept in memory for the session only
 (it prints as `***` and is never written); without one, the named
-variable's key is used. Requests use vts-persona's `UreqTransport` with a
-20-minute request and 5-minute stream timeout (a local model reading a
-picture on a CPU is slow).
+variable's key is used. A typed key goes only to the server (host and
+port) it was first used or saved with; another address needs "Save
+settings" first. No key is sent over plain http beyond this machine and
+the local network (loopback, private and link-local addresses, `.local`
+names). "Key variable" must name a variable (letters, digits, `_`, at
+most 64): a key pasted there is refused rather than saved. Requests use
+vts-persona's `UreqTransport` with a 20-minute request and 5-minute
+stream timeout (a local model reading a picture on a CPU is slow).
+
+`wizard.json` is written through a temporary file and, on Unix, readable
+by its owner only (it holds a command the wizard runs). A file that does
+not parse (a hand edit gone wrong) is left alone: the session runs on
+defaults, saves nothing, and says so in the status bar.
 
 Clips play through rodio on cpal (ALSA, which PipeWire and PulseAudio
 serve on Linux; CoreAudio; WASAPI). The output opens on the first play,
@@ -320,8 +414,11 @@ never ends fails the run.
 
 ### 3.6 Tests
 
-Jobs (progress, a panic as an error, stop), the command (quoting, the
-environment, the working folder, progress lines, failure, stop), settings,
+Jobs (progress, a panic as an error, stop), the command (quoting, a
+folder name that cannot inject a command, absolute paths, the
+environment, the working folder, progress lines while a bar redraws, any
+bytes, failure, stop of a group that ignores SIGTERM, leftovers stopped),
+settings (a broken file left alone, owner-only),
 images (premultiplied scaling, content crops), the check pose cycle, the
 report and mapping readers, the flags; and the wizard driven headlessly
 through the whole app (`egui_kittest` on wgpu): the start screen creating
@@ -335,7 +432,15 @@ OpenAI-compatible server on a local port: the models listed and the
 settings saved without the key, a draft from the picture and the vibe,
 a broken edit refused and a good one saved, one field rewritten with the
 rest kept, the approval, and the voice step's sentences filled from the
-card; a draft still breaking rules after the repairs opened unsaved. With
+card; a draft still breaking rules after the repairs opened unsaved. Jobs and
+the project: saving the card and feedback wait for a running voice job,
+whose voice is then recorded with the files on disk matching; a layer
+retouched while the wizard is open taken in once; a closed project's job
+writing nothing and holding the next open; Stop giving up a draft at once
+and ignoring its answer; a picture that cannot load not keeping the card
+away; "Import again" from a folder inside the project; a new card keeping
+unsaved edits; the app's exit stopping the layer split command; keys
+bound to their server and never sent in the clear. With
 a designed voice and the 0.6B Base checkpoint present, the voice step
 loads the clip and says a Japanese line in the voice; with
 `VTS_TEST_VOICE_DESIGN=1` it also designs a voice with the 1.7B model
@@ -433,3 +538,23 @@ Chrome 158, driven over the DevTools protocol from a scratch script:
   web build of the wizard (the pure `vts-project` logic already builds for
   wasm; files would come from the browser's file system access).
 - Local time in the history (the pure crate shows UTC).
+- Locking a project folder between programs: a save refuses to overwrite
+  another program's (2.1), but the wizard and `vts project` can still both
+  run a stage at once, and the second save is the one refused.
+- Schema versions beyond 1: unknown fields are refused, so a field added
+  later makes older builds refuse the file; a migration path comes with
+  the first version 2.
+- Sizes of a shared project's other files: fingerprints and loaders read
+  whole files (pictures, layers, model, voice) with the libraries' own
+  limits; streaming the fingerprints would bound memory.
+- Keeping view loads apart from the user's jobs: a slow load (a large
+  model) holds Approve and Run until it ends.
+- Opening a project off the UI thread: `sync` hashes every stage's files
+  (16 ms for the 15 MB sample project with a warm cache).
+- A layer split command outliving a crashed app: it runs in its own
+  process group, and without `prctl(PR_SET_PDEATHSIG)` (unsafe code here)
+  only a clean exit stops it.
+- An absolute layer source in a copied project still names the original
+  project's folder; only sources inside the project move with it.
+- The Windows command path (`cmd /D /S /C` with `%VTS_PICTURE%`) is
+  type-checked, not yet run on Windows.
