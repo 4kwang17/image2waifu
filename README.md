@@ -6,8 +6,9 @@ An open-source pipeline that turns **one 2D anime character picture** into a
 **Korean / Japanese AI VTuber** that runs in the browser and as a desktop
 companion on Windows, Ubuntu and macOS.
 
-> Status: early prototype. The layer-split → auto-rig path is being proven
-> end to end; nothing here is ready for users yet.
+> Status: early prototype. The layer-split → auto-rig → render path runs end
+> to end on real pictures; persona and voice are not built yet, and nothing
+> here is ready for users.
 
 ## Pipeline
 
@@ -53,12 +54,12 @@ whose ideas we study and port, not runtime dependencies:
 
 | Crate | Role |
 |---|---|
-| `vts-layers` | layer sets (role-named RGBA layers on one canvas); mapping decomposition output onto roles; bust crop |
+| `vts-layers` | layer sets (role-named RGBA layers on one canvas); mapping decomposition output onto roles, checked against the source picture; bust crop |
 | `vts-model` | the model format: one JSON file with parts, morphs, deformers, physics and expressions; load, save, validation |
 | `vts-engine` | CPU evaluation of a model: parameters, deformers, physics, idle motion, expressions, lip-sync input; native and wasm |
-| `vts-rig` | auto-rigger from a layer set (in progress) |
-| `vts-render` | wgpu renderer for native and the browser (in progress) |
-| `vts-studio` | viewer and desktop companion (in progress) |
+| `vts-rig` | auto-rigger from a layer set: meshes, atlas, deformers, motions, physics, expressions, fold check and report |
+| `vts-render` | wgpu renderer for native and the browser (WebGPU, WebGL2); offscreen PNG renders |
+| `vts-studio` | viewer and desktop companion (eframe); the web build is not packaged yet |
 | `vts` (`crates/vts-cli`) | command-line tool |
 
 The rig pipeline's design (format, engine, auto-rigger, renderer, viewer) is

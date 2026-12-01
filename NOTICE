@@ -35,6 +35,23 @@ header comment:
   packages/engine/src/frame-clock.ts)
 - crates/vts-engine/src/idle.rs (packages/engine/src/idle-motion.ts)
 - crates/vts-engine/src/expression.rs (packages/format/src/animations.ts)
+- crates/vts-rig/src/profile.rs (packages/editor/src/auto-rig/profile.ts,
+  drivers.ts, body.ts, generate.ts)
+- crates/vts-rig/src/measure.rs (packages/editor/src/auto-rig/head.ts,
+  context.ts, checks.ts)
+- crates/vts-rig/src/mesh.rs and crates/vts-rig/src/geom.rs
+  (packages/editor/src/auto-rig/layout.ts)
+- crates/vts-rig/src/deformers.rs (packages/editor/src/auto-rig/drivers.ts,
+  grid.ts)
+- crates/vts-rig/src/turn.rs (packages/editor/src/auto-rig/profile.ts,
+  fields.ts, head.ts)
+- crates/vts-rig/src/motions.rs (packages/editor/src/auto-rig/drivers.ts)
+- crates/vts-rig/src/body.rs (packages/editor/src/auto-rig/body.ts,
+  profile.ts)
+- crates/vts-rig/src/physics.rs (packages/editor/src/auto-rig/generate.ts)
+- crates/vts-rig/src/checks.rs (packages/engine/src/folds.ts)
+- crates/vts-render/src/renderer.rs (packages/engine/src/player.ts)
+- crates/vts-render/src/view.rs (packages/engine/src/view.ts)
 
-The auto-rigger plan in docs/design/rig.md takes its measurements and tuned
+The auto-rigger design in docs/design/rig.md takes its measurements and tuned
 constants from Iki's packages/editor/src/auto-rig.
