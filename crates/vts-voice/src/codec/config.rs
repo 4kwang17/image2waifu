@@ -39,9 +39,146 @@ pub struct CodecConfig {
     /// The decoder (codes to waveform).
     #[serde(default)]
     pub decoder_config: DecoderConfig,
-    /// The encoder (a Mimi model), kept raw until the encoder is ported.
+    /// The encoder (a Mimi model without its decoder).
     #[serde(default)]
-    pub encoder_config: serde_json::Value,
+    pub encoder_config: EncoderConfig,
+}
+
+/// The fields of transformers' `MimiConfig` the encoder uses.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct EncoderConfig {
+    /// Input sample rate.
+    pub sampling_rate: u32,
+    /// Channels of the input audio; only mono is supported.
+    pub audio_channels: usize,
+    /// Channels after the first convolution; doubled by each downsampling.
+    pub num_filters: usize,
+    /// Kernel of the first convolution.
+    pub kernel_size: usize,
+    /// Kernel of the last convolution.
+    pub last_kernel_size: usize,
+    /// Kernel of the residual blocks' first convolution.
+    pub residual_kernel_size: usize,
+    /// Residual blocks per stage.
+    pub num_residual_layers: usize,
+    /// Dilation growth across a stage's residual blocks.
+    pub dilation_growth_rate: usize,
+    /// Channel reduction inside a residual block.
+    pub compress: usize,
+    /// The decoder's upsampling factors; the encoder downsamples by them in reverse.
+    pub upsampling_ratios: Vec<usize>,
+    /// Must be true: the encoder's convolutions pad on the left.
+    pub use_causal_conv: bool,
+    /// Must be false.
+    pub use_conv_shortcut: bool,
+    /// Padding of the SEANet convolutions; only `constant` (zeros) is supported.
+    pub pad_mode: String,
+    /// Transformer width (and the encoder's output width).
+    pub hidden_size: usize,
+    /// Transformer MLP width.
+    pub intermediate_size: usize,
+    /// Transformer layers.
+    pub num_hidden_layers: usize,
+    /// Attention heads.
+    pub num_attention_heads: usize,
+    /// Key/value heads.
+    pub num_key_value_heads: usize,
+    /// Per-head width; `hidden_size / num_attention_heads` when absent.
+    pub head_dim: Option<usize>,
+    /// Layer norm epsilon.
+    pub norm_eps: f64,
+    /// RoPE base.
+    pub rope_theta: f64,
+    /// MLP activation; only `gelu` (exact) is supported.
+    pub hidden_act: String,
+    /// Entries per codebook.
+    pub codebook_size: usize,
+    /// Width of the codebook vectors.
+    pub codebook_dim: usize,
+    /// Codebooks in all.
+    pub num_quantizers: usize,
+    /// Semantic codebooks (quantised separately from the acoustic ones).
+    pub num_semantic_quantizers: usize,
+    /// Code frames per second (`_frame_rate` in the file).
+    #[serde(rename = "_frame_rate")]
+    pub frame_rate: f64,
+}
+
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        // The released tokenizer's values (transformers' own defaults differ).
+        Self {
+            sampling_rate: 24000,
+            audio_channels: 1,
+            num_filters: 64,
+            kernel_size: 7,
+            last_kernel_size: 3,
+            residual_kernel_size: 3,
+            num_residual_layers: 1,
+            dilation_growth_rate: 2,
+            compress: 2,
+            upsampling_ratios: vec![8, 6, 5, 4],
+            use_causal_conv: true,
+            use_conv_shortcut: false,
+            pad_mode: "constant".into(),
+            hidden_size: 512,
+            intermediate_size: 2048,
+            num_hidden_layers: 8,
+            num_attention_heads: 8,
+            num_key_value_heads: 8,
+            head_dim: None,
+            norm_eps: 1e-5,
+            rope_theta: 10000.0,
+            hidden_act: "gelu".into(),
+            codebook_size: 2048,
+            codebook_dim: 256,
+            num_quantizers: 32,
+            num_semantic_quantizers: 1,
+            frame_rate: 12.5,
+        }
+    }
+}
+
+impl EncoderConfig {
+    /// Per-head width.
+    pub fn head_dim(&self) -> usize {
+        self.head_dim.unwrap_or(self.hidden_size / self.num_attention_heads.max(1))
+    }
+
+    /// Frames per second after the SEANet encoder (25).
+    pub fn encodec_frame_rate(&self) -> f64 {
+        f64::from(self.sampling_rate) / self.upsampling_ratios.iter().product::<usize>() as f64
+    }
+
+    /// Checks the variants the port supports.
+    pub fn validate(&self) -> Result<()> {
+        let bad = |m: String| Err(Error::Config(format!("encoder: {m}")));
+        if self.audio_channels != 1 {
+            return bad(format!("{} audio channels (only mono is supported)", self.audio_channels));
+        }
+        if !self.use_causal_conv || self.use_conv_shortcut || self.pad_mode != "constant" {
+            return bad("only causal, zero-padded convolutions without shortcuts are supported".into());
+        }
+        if self.hidden_act != "gelu" {
+            return bad(format!("hidden_act {:?} is not supported (only gelu)", self.hidden_act));
+        }
+        if self.num_attention_heads == 0
+            || self.num_key_value_heads == 0
+            || !self.num_attention_heads.is_multiple_of(self.num_key_value_heads)
+            || !self.head_dim().is_multiple_of(2)
+        {
+            return bad("attention heads do not fit".into());
+        }
+        let ratio = self.encodec_frame_rate() / self.frame_rate;
+        if ratio < 1.0 || ratio.fract() != 0.0 || self.upsampling_ratios.contains(&0) || self.compress == 0 {
+            return bad(format!("frame rate {} does not divide {}", self.frame_rate, self.encodec_frame_rate()));
+        }
+        if self.num_semantic_quantizers == 0 || self.num_semantic_quantizers >= self.num_quantizers {
+            return bad("needs semantic and acoustic codebooks".into());
+        }
+        Ok(())
+    }
 }
 
 /// `Qwen3TTSTokenizerV2DecoderConfig`.

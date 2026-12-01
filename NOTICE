@@ -11,6 +11,8 @@ below, next to the files that contain it.
 - Iki (https://github.com/zeikar/iki): MIT.
 - Qwen3-TTS (https://github.com/QwenLM/Qwen3-TTS): Apache-2.0.
 - AIRI (https://github.com/moeru-ai/airi): MIT.
+- transformers (https://github.com/huggingface/transformers): Apache-2.0
+  (its Mimi model, which the Qwen3-TTS speech tokenizer's encoder is).
 
 Model weights are not included. They are downloaded separately and remain
 under their own licenses:
@@ -73,3 +75,20 @@ source in a header comment:
 - crates/vts-voice/src/codec/quantizer.rs, nn.rs, transformer.rs and
   decoder.rs (qwen_tts/core/tokenizer_12hz/modeling_qwen3_tts_tokenizer_v2.py;
   decoder.rs also qwen_tts/inference/qwen3_tts_tokenizer.py)
+- crates/vts-voice/src/codec/encoder.rs
+  (qwen_tts/core/tokenizer_12hz/modeling_qwen3_tts_tokenizer_v2.py)
+
+Code ported from transformers
+-----------------------------
+
+transformers, https://github.com/huggingface/transformers
+Copyright 2018- The Hugging Face team. All rights reserved.
+Copyright 2024 Kyutai, and the HuggingFace Inc. team.
+Licensed under the Apache License, Version 2.0; the full text is in
+third_party/licenses/transformers-LICENSE.txt.
+
+These files contain logic ported from transformers and name the source in a
+header comment:
+
+- crates/vts-voice/src/codec/encoder.rs
+  (src/transformers/models/mimi/modeling_mimi.py)

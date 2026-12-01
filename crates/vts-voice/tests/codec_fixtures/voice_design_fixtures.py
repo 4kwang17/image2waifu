@@ -59,3 +59,11 @@ for tag, _, _ in ITEMS:
     wavs, sr = tok.decode({"audio_codes": torch.from_numpy(codes)})
     np.save(f"{OUT}/vd_{tag}_py.npy", wavs[0].astype(np.float32))
     sf.write(f"{OUT}/vd_{tag}_py.wav", wavs[0], sr, subtype="FLOAT")
+
+# The reference encoder's codes for those waveforms, for the encoder's parity test.
+for tag, _, _ in ITEMS:
+    wav = np.load(f"{OUT}/vd_{tag}_py.npy")
+    with torch.inference_mode():
+        enc = tok.encode(wav, sr=24000)
+    codes = enc.audio_codes[0].cpu().numpy().astype(np.int64)
+    np.save(f"{OUT}/vd_{tag}_reenc_codes.npy", np.ascontiguousarray(codes))

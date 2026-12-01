@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use candle_core::{Device, Tensor};
-use vts_voice::codec::{CodecDecoder, Codes, DecodeOptions, SampleFormat, Wav, find_speech_tokenizer};
+use vts_voice::codec::{CodecDecoder, CodecEncoder, Codes, DecodeOptions, SampleFormat, Wav, find_speech_tokenizer};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workspace/out/voice/codec")
@@ -148,5 +148,61 @@ fn voice_design_korean_and_japanese() {
         };
         let ours = check(&format!("voice design {lang}"), decoder, &codes, &reference, &DecodeOptions::default());
         write(&format!("vd_{lang}_rs.wav"), decoder, &ours);
+    }
+}
+
+fn encoder() -> Option<&'static CodecEncoder> {
+    static ENCODER: OnceLock<Option<CodecEncoder>> = OnceLock::new();
+    ENCODER
+        .get_or_init(|| {
+            let dir = find_speech_tokenizer()?;
+            Some(CodecEncoder::load(dir, &Device::Cpu).expect("load the encoder"))
+        })
+        .as_ref()
+}
+
+/// Encodes `audio` (a 1-D f32 `.npy`) and compares with `codes`; returns ours.
+fn check_encode(label: &str, encoder: &CodecEncoder, audio: &str, codes: &str) -> Option<Codes> {
+    let (a, c) = (fixtures().join(audio), fixtures().join(codes));
+    if !a.is_file() || !c.is_file() {
+        eprintln!("skipped: {} or {} is missing (run tests/codec_fixtures/*.py)", a.display(), c.display());
+        return None;
+    }
+    let samples = Tensor::read_npy(&a).expect("read audio").to_vec1::<f32>().expect("1-D f32");
+    let reference = Codes::read_npy(&c).expect("read codes");
+    let t = Instant::now();
+    let ours = encoder.encode(&samples).expect("encode");
+    let secs = t.elapsed().as_secs_f64();
+    assert_eq!((ours.frames(), ours.quantizers()), (reference.frames(), reference.quantizers()), "{label}");
+    // Per codebook: how many frames carry the reference's code.
+    let q = ours.quantizers();
+    let same: Vec<usize> =
+        (0..q).map(|k| (0..ours.frames()).filter(|&f| ours.frame(f)[k] == reference.frame(f)[k]).count()).collect();
+    let total: usize = same.iter().sum();
+    let audio_secs = samples.len() as f64 / f64::from(encoder.sample_rate());
+    eprintln!(
+        "encode {label}: {audio_secs:.2} s in {secs:.2} s (RTF {:.3}); codes equal to the reference: {total}/{} ({:.2} %)",
+        secs / audio_secs,
+        ours.frames() * q,
+        100.0 * total as f64 / (ours.frames() * q) as f64
+    );
+    // A near-tie in a nearest-row search can flip a code, and the residual
+    // then carries the change to that frame's deeper codebooks; the semantic
+    // codes must agree.
+    assert!(same[0] + 1 >= ours.frames(), "{label}: semantic codes differ: {same:?}");
+    assert!(total as f64 >= 0.99 * (ours.frames() * q) as f64, "{label}: {same:?}");
+    Some(ours)
+}
+
+#[test]
+fn encoder_matches_reference_codes() {
+    let (Some(encoder), Some(decoder)) = (encoder(), decoder()) else { return };
+    if let Some(codes) = check_encode("speech", encoder, "speech_in.npy", "speech_codes.npy") {
+        // Round trip through our own decoder.
+        let wav = decoder.decode(&codes).expect("decode");
+        write("speech_roundtrip_rs.wav", decoder, &wav);
+    }
+    for lang in ["ko", "ja"] {
+        check_encode(lang, encoder, &format!("vd_{lang}_py.npy"), &format!("vd_{lang}_reenc_codes.npy"));
     }
 }

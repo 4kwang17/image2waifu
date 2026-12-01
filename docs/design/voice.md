@@ -2,13 +2,14 @@
 
 ## Codec
 
-Status: the decoder is ported and matches the reference; the encoder is the
-next step (see "Encoder" below). Code: `crates/vts-voice/src/codec/`.
+Status: decoder and encoder are ported and match the reference. Code:
+`crates/vts-voice/src/codec/`.
 
 The codec is the Qwen3-TTS 12 Hz speech tokenizer
 (`qwen_tts/core/tokenizer_12hz/modeling_qwen3_tts_tokenizer_v2.py`,
 Apache-2.0). The talker writes **16 codes per frame at 12.5 frames per
-second**; the decoder turns each frame into **1920 samples at 24 kHz**.
+second**; the decoder turns each frame into **1920 samples at 24 kHz**, and
+the encoder turns 24 kHz audio back into codes (for in-context cloning).
 Every 12 Hz checkpoint (0.6B/1.7B Base, 1.7B VoiceDesign) ships the same
 tokenizer in its `speech_tokenizer/` folder (`config.json` and a 680 MB
 float32 `model.safetensors` holding both halves).
@@ -111,26 +112,55 @@ in Python (float32, CPU). The fixtures are made by
 | Korean, VoiceDesign 1.7B (6.8 s) | 85 | 1.3e-5 | 104 dB |
 | Japanese, VoiceDesign 1.7B (7.6 s) | 95 | 5.5e-6 | 113 dB |
 
+The encoder's parity is in "Encoder" below.
+
 `check_wavs.py` then draws reference/Rust/difference spectrograms and
 transcribes the Rust WAVs with Whisper-small: the Korean and Japanese
 sentences come back word for word.
 
-Real-time factor on the development laptop's CPU (Core Ultra 7 255HX, 6
-threads, float32, with other builds running): about 0.4 for whole
-sequences and 4-frame passes, 0.5 when streaming a frame at a time, whose
-first 80 ms of audio is ready about 70 ms after the first frame arrives. All
-20 threads, or a quieter machine, do better. The decoder's peak memory is
-under 1 GB.
+Real-time factor on the development laptop's CPU (Core Ultra 7 255HX,
+float32, 6 threads): 0.38-0.40 for whole sequences and 4-frame passes, about
+0.5 streaming one frame at a time, whose first 80 ms of audio is ready about
+70 ms after the frame arrives. Those runs shared the machine with other
+builds (load about 6 on 20 cores); with it saturated (load 16-21) the same
+runs took 0.8-1.0. Decoding costs about 2.5 CPU-seconds per second of audio,
+so more threads help when they are free. Peak memory is about 600 MB
+(the decoder's weights are 450 MB of it).
 
-### Encoder (next step)
+### Encoder
 
-Voice cloning in context (the Base models' ICL mode) needs the reference
-clip's codes, which the encoder makes: transformers' `MimiModel` with the
-decoder halves removed (`Qwen3TTSTokenizerV2Encoder`): a SEANet
-convolutional encoder (strides 4, 5, 6, 8: 24 kHz → 25 Hz), an 8-layer
-transformer (512 wide, 8 heads, sliding window 250), a stride-2 convolution
-(→ 12.5 Hz), then a split RVQ *encode* (nearest codebook row, residual by
-residual) whose first 16 of 32 codebooks are kept. The fixture script already saves the
-encoder's padded input (`speech_enc_input.npy`) and the reference codes
-(`speech_codes.npy`) for its parity test. Speaker-embedding cloning (the
-x-vector path) does not need it.
+Voice cloning in context (the Base models' ICL mode) feeds the talker the
+reference clip's codes, which the encoder makes. It is transformers'
+`MimiModel` without its decoder (`Qwen3TTSTokenizerV2Encoder`; transformers'
+`modeling_mimi.py`, Apache-2.0):
+
+```
+24 kHz mono
+  ─► SEANet: conv k7 1 → 64; for each stride 4, 5, 6, 8: a residual block
+     (ELU, conv k3 → half the channels, ELU, conv k1 back, plus the input),
+     ELU, conv kernel 2s stride s doubling the channels; ELU, conv k3 1024 → 512   25 Hz
+  ─► transformer: 8 layers (LayerNorm, 8 heads × 64, RoPE θ 1e4, causal,
+     GELU MLP 2048, layer scales), no final norm
+  ─► conv k4 stride 2, no bias, edge padding                                     12.5 Hz
+  ─► split RVQ encode: codebook 0 from its own 1x1 projection 512 → 256;
+     codebooks 1..15 from another, residual by residual (nearest row, subtract)
+  ─► the first 16 codes per frame, ceil(samples / 1920) frames
+```
+
+Every convolution pads causally as `MimiConv1d` does: `kernel - stride`
+on the left, and on the right whatever makes the length a multiple of the
+stride (zeros, or the edge sample for the downsampling convolution).
+Attention is causal over the whole clip: `MimiConfig` says
+`sliding_window: 250`, but transformers' sdpa and eager paths, which the
+reference runs, ignore it (only its flash-attention path applies it); our
+parity clip is 13 s, longer than 250 frames at 25 Hz, so this is checked.
+The nearest-row search computes distances as torch.cdist does for large
+inputs, one product of `[-2x, |x|², 1]` and `[e, 1, |e|²]`, clamped and
+square-rooted, so near-ties round alike; the acoustic quantiser stops after
+the 15 codebooks the kept codes reach (the reference runs all 31 and drops
+16). The encoder is not streamed: it runs once per reference clip, at a
+real-time factor of about 0.15 on 6 threads.
+
+Parity with the reference encoder: **every code equal** on the 13 s speech
+clip (2608 codes) and on the Korean and Japanese VoiceDesign clips (1360 and
+1520 codes). Input must be 24 kHz; resampling other rates is not built yet.

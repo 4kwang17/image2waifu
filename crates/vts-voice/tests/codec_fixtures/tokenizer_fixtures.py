@@ -35,6 +35,7 @@ for n in names:
     parts += [librosa.resample(y=y, orig_sr=sr, target_sr=24000), np.zeros(4800, np.float32)]
 speech = np.concatenate(parts).astype(np.float32)
 sf.write(f"{OUT}/speech_in.wav", speech, 24000, subtype="FLOAT")
+# The encoder's input as is: for one clip the feature extractor changes nothing.
 np.save(f"{OUT}/speech_in.npy", speech)
 
 caps = {}
@@ -76,7 +77,3 @@ np.save(f"{OUT}/long_codes.npy", long_codes)
 wavs, sr = tok.decode({"audio_codes": torch.from_numpy(long_codes)})
 np.save(f"{OUT}/long_py.npy", wavs[0].astype(np.float32))
 print("long", long_codes.shape, wavs[0].shape)
-
-# The encoder's input (the feature extractor only pads), for the encoder port.
-fe = tok.feature_extractor(raw_audio=[speech], sampling_rate=24000, return_tensors="pt")
-np.save(f"{OUT}/speech_enc_input.npy", fe["input_values"].squeeze(1).numpy().astype(np.float32))
