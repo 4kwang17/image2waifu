@@ -1,18 +1,19 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result};
 use clap::Args;
 use image::{Rgba, RgbaImage, imageops};
-use vts_engine::{ParamStore, Rig};
-use vts_model::{Model, param};
+use vts_engine::{ParamStore, Puppet, Rig};
+use vts_model::{Model, Rect, param};
 use vts_render::{Offscreen, RenderOptions};
 
 #[derive(Args)]
 pub struct RenderArgs {
     /// Model file (`.vts.json`).
     model: PathBuf,
-    /// PNG file to write.
-    #[arg(short, long, value_name = "PNG")]
+    /// PNG file to write; with `--motion`, the directory for the frames.
+    #[arg(short, long, value_name = "PNG|DIR")]
     out: PathBuf,
     /// Pose a parameter, e.g. `--param ParamAngleX=20`; repeatable. With
     /// `--sheet`, every cell starts from these values.
@@ -32,6 +33,20 @@ pub struct RenderArgs {
     /// parameters the model lacks are left out.
     #[arg(long)]
     sheet: bool,
+    /// Show only this model area, `X,Y,W,H` in canvas pixels (aspect kept),
+    /// e.g. a close-up of the head.
+    #[arg(long, value_name = "X,Y,W,H", value_parser = parse_area)]
+    area: Option<Rect>,
+    /// Play a motion script through the puppet in time (fixed steps at the
+    /// script's frame rate, so physics, blinks and fades show) and write
+    /// `frame_NNNN.png`, a `contact.png` strip and, when `ffmpeg` is on the
+    /// PATH, `motion.gif` into the `--out` directory. `demo` plays the
+    /// built-in script (turns, nods, tilts, blink, talk, body sway, idle).
+    /// Script lines: `fps N`, `seed N`, `idle on|off`, `expression ID|stop`,
+    /// `talk SECONDS`, `hold SECONDS`, and `SECONDS ID=VALUE ...` (ease the
+    /// listed base values there over that long); `#` starts a comment.
+    #[arg(long, value_name = "SCRIPT", conflicts_with = "sheet")]
+    motion: Option<PathBuf>,
 }
 
 /// A named set of parameter values for the check sheet.
@@ -68,6 +83,9 @@ const SHEET_CELL: u32 = 384;
 
 pub fn run(args: &RenderArgs) -> Result<()> {
     let model = Model::load(&args.model)?;
+    if let Some(script) = &args.motion {
+        return motion(args, model, script);
+    }
     let rig = Rig::new(model)?;
     let mut base = rig.params();
     for (id, value) in &args.params {
@@ -78,8 +96,7 @@ pub fn run(args: &RenderArgs) -> Result<()> {
     }
     let mut gpu = Offscreen::new(&rig).with_context(|| format!("cannot render {}", args.model.display()))?;
     let image = if args.sheet {
-        let canvas = rig.model().canvas;
-        let cell = args.size.unwrap_or_else(|| fit((canvas.width, canvas.height), SHEET_CELL));
+        let cell = args.size.unwrap_or_else(|| fit(shown(&rig, args.area), SHEET_CELL));
         let poses = sheet_poses(&base);
         let mut cells = Vec::with_capacity(poses.len());
         for (i, pose) in poses.iter().enumerate() {
@@ -87,7 +104,7 @@ pub fn run(args: &RenderArgs) -> Result<()> {
             for &(id, value) in pose.values {
                 params.set_id(id, value);
             }
-            let options = RenderOptions { size: Some(cell), background: args.background, area: None };
+            let options = RenderOptions { size: Some(cell), background: args.background, area: args.area };
             let image = gpu.render(&rig.evaluate(&params), &options)?;
             cells.push(RgbaImage::from_raw(image.width, image.height, image.rgba).context("render size")?);
             let (row, column) = (i / SHEET_COLUMNS + 1, i % SHEET_COLUMNS + 1);
@@ -95,7 +112,8 @@ pub fn run(args: &RenderArgs) -> Result<()> {
         }
         sheet(&cells, cell, args.background)
     } else {
-        let options = RenderOptions { size: args.size, background: args.background, area: None };
+        let size = args.size.or(args.area.map(|a| fit(shown(&rig, Some(a)), a.width.max(a.height).ceil() as u32)));
+        let options = RenderOptions { size, background: args.background, area: args.area };
         let image = gpu.render(&rig.evaluate(&base), &options)?;
         RgbaImage::from_raw(image.width, image.height, image.rgba).context("render size")?
     };
@@ -129,17 +147,265 @@ fn fit((w, h): (u32, u32), bound: u32) -> (u32, u32) {
     (((w as f32 * s).round() as u32).max(1), ((h as f32 * s).round() as u32).max(1))
 }
 
+/// The size, in pixels, of what a render shows: the area (rounded up), else
+/// the canvas.
+fn shown(rig: &Rig, area: Option<Rect>) -> (u32, u32) {
+    match area {
+        Some(a) => ((a.width.ceil() as u32).max(1), (a.height.ceil() as u32).max(1)),
+        None => (rig.model().canvas.width, rig.model().canvas.height),
+    }
+}
+
+/// The built-in motion script (`--motion demo`): each head axis both ways,
+/// a blink, talking, a smile, the body's sway and lean, then the idle.
+const DEMO_SCRIPT: &str = "\
+fps 30
+hold 0.4
+0.7 ParamAngleX=-30
+1.0 ParamAngleX=30
+0.6 ParamAngleX=0
+0.5 ParamAngleY=30
+0.8 ParamAngleY=-30
+0.5 ParamAngleY=0
+0.6 ParamAngleZ=-30
+0.9 ParamAngleZ=30
+0.6 ParamAngleZ=0
+0.7 ParamAngleX=-25 ParamAngleY=15
+0.9 ParamAngleX=25 ParamAngleY=-15
+0.6 ParamAngleX=0 ParamAngleY=0
+0.12 ParamEyeLOpen=0 ParamEyeROpen=0
+0.06
+0.15 ParamEyeLOpen=1 ParamEyeROpen=1
+talk 2.0
+expression smile
+1.0
+expression stop
+0.6
+0.8 ParamBodyAngleX=10
+1.0 ParamBodyAngleX=-10
+0.6 ParamBodyAngleX=0
+0.7 ParamBodyAngleZ=10
+1.0 ParamBodyAngleZ=-10
+0.6 ParamBodyAngleZ=0
+0.6 ParamBodyAngleY=-10
+0.6 ParamBodyAngleY=0
+idle on
+6.0
+";
+
+/// One step of a motion script.
+#[derive(Debug, Clone, PartialEq)]
+enum Step {
+    Fps(u32),
+    Seed(u64),
+    Idle(bool),
+    /// Play an expression; `None` stops them.
+    Expression(Option<String>),
+    /// Lip-sync with a speech-like envelope for this many seconds.
+    Talk(f32),
+    /// Ease these base values to their targets over this many seconds
+    /// (none: hold).
+    Ease(f32, Vec<(String, f32)>),
+}
+
+/// Parses a motion script (see `--motion`).
+fn parse_script(text: &str) -> Result<Vec<Step>> {
+    let seconds = |s: &str, line: usize| -> Result<f32> {
+        let v: f32 = s.parse().map_err(|_| anyhow::anyhow!("line {line}: {s:?} is not a number of seconds"))?;
+        anyhow::ensure!(v.is_finite() && (0.0..=600.0).contains(&v), "line {line}: {v} s is not in 0..=600");
+        Ok(v)
+    };
+    let mut steps = Vec::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = n + 1;
+        let words: Vec<&str> = raw.split('#').next().unwrap_or("").split_whitespace().collect();
+        let Some((&head, rest)) = words.split_first() else { continue };
+        let one = || -> Result<&str> {
+            match rest {
+                [w] => Ok(w),
+                _ => anyhow::bail!("line {line}: `{head}` takes one argument"),
+            }
+        };
+        steps.push(match head {
+            "fps" => {
+                let fps: u32 = one()?.parse().map_err(|_| anyhow::anyhow!("line {line}: bad frame rate"))?;
+                anyhow::ensure!((1..=120).contains(&fps), "line {line}: fps must be 1..=120");
+                Step::Fps(fps)
+            }
+            "seed" => Step::Seed(one()?.parse().map_err(|_| anyhow::anyhow!("line {line}: bad seed"))?),
+            "idle" => match one()? {
+                "on" => Step::Idle(true),
+                "off" => Step::Idle(false),
+                other => anyhow::bail!("line {line}: idle takes on or off, not {other:?}"),
+            },
+            "expression" => match one()? {
+                "stop" => Step::Expression(None),
+                id => Step::Expression(Some(id.to_owned())),
+            },
+            "talk" => Step::Talk(seconds(one()?, line)?),
+            "hold" => Step::Ease(seconds(one()?, line)?, Vec::new()),
+            time => {
+                let values = rest
+                    .iter()
+                    .map(|w| parse_param(w).map_err(|e| anyhow::anyhow!("line {line}: {e}")))
+                    .collect::<Result<Vec<_>>>()?;
+                Step::Ease(seconds(time, line)?, values)
+            }
+        });
+    }
+    Ok(steps)
+}
+
+/// How open the mouth is `t` seconds into talking: one opening per syllable
+/// at about 6 a second, louder and softer by turns, with a short pause.
+fn talk_envelope(t: f32) -> f32 {
+    let syllable = (t * 6.2 * std::f32::consts::PI).sin().abs();
+    let loudness = 0.65 + 0.35 * (t * 1.7).sin();
+    let phrase = if t.rem_euclid(1.6) > 1.35 { 0.0 } else { 1.0 };
+    (syllable.powf(0.8) * loudness * phrase).clamp(0.0, 1.0)
+}
+
+/// `--motion`: plays the script through a puppet in fixed steps and writes
+/// the frames, a contact strip and (with ffmpeg) a GIF.
+fn motion(args: &RenderArgs, model: Model, script: &Path) -> Result<()> {
+    let text = if script.as_os_str() == "demo" && !script.exists() {
+        DEMO_SCRIPT.to_owned()
+    } else {
+        std::fs::read_to_string(script).with_context(|| format!("cannot read {}", script.display()))?
+    };
+    let steps = parse_script(&text)?;
+    let mut puppet = Puppet::new(model, 1)?;
+    puppet.set_idle_enabled(false);
+    for (id, value) in &args.params {
+        anyhow::ensure!(puppet.set_param(id, *value), "the model has no parameter {id:?}");
+    }
+    let mut gpu = Offscreen::new(puppet.rig()).with_context(|| format!("cannot render {}", args.model.display()))?;
+    let size = args.size.unwrap_or_else(|| fit(shown(puppet.rig(), args.area), 640));
+    let options = RenderOptions { size: Some(size), background: args.background, area: args.area };
+    std::fs::create_dir_all(&args.out).with_context(|| format!("cannot create {}", args.out.display()))?;
+    let mut fps = 30;
+    let mut frames: Vec<PathBuf> = Vec::new();
+    let mut skipped = std::collections::BTreeSet::new();
+    let mut render = |puppet: &mut Puppet, fps: u32, frames: &mut Vec<PathBuf>| -> Result<()> {
+        let frame = puppet.update(1.0 / fps as f32);
+        let image = gpu.render(frame, &options)?;
+        let image = RgbaImage::from_raw(image.width, image.height, image.rgba).context("render size")?;
+        let path = args.out.join(format!("frame_{:04}.png", frames.len()));
+        image
+            .save_with_format(&path, image::ImageFormat::Png)
+            .with_context(|| format!("cannot write {}", path.display()))?;
+        frames.push(path);
+        Ok(())
+    };
+    for step in steps {
+        match step {
+            Step::Fps(n) => fps = n,
+            Step::Seed(seed) => {
+                let base = puppet.base().clone();
+                let idle = puppet.idle_enabled();
+                puppet = Puppet::new(puppet.rig().model().clone(), seed)?;
+                puppet.base_mut().copy_from(&base);
+                puppet.set_idle_enabled(idle);
+            }
+            Step::Idle(on) => puppet.set_idle_enabled(on),
+            Step::Expression(Some(id)) => {
+                if !puppet.play_expression(&id) {
+                    eprintln!("warning: the model has no expression {id:?}; skipped");
+                }
+            }
+            Step::Expression(None) => puppet.stop_expression(),
+            Step::Talk(seconds) => {
+                let n = (seconds * fps as f32).round() as usize;
+                for k in 0..n {
+                    puppet.set_lip_sync(Some(talk_envelope(k as f32 / fps as f32)));
+                    render(&mut puppet, fps, &mut frames)?;
+                }
+                puppet.set_lip_sync(None);
+            }
+            Step::Ease(seconds, values) => {
+                let targets: Vec<(usize, f32, f32)> = values
+                    .iter()
+                    .filter_map(|(id, v)| match puppet.base().index(id) {
+                        Some(i) => Some((i, puppet.base().get(i), *v)),
+                        None => {
+                            if skipped.insert(id.clone()) {
+                                eprintln!("warning: the model has no parameter {id:?}; skipped");
+                            }
+                            None
+                        }
+                    })
+                    .collect();
+                let n = (seconds * fps as f32).round() as usize;
+                for k in 1..=n {
+                    let s = k as f32 / n as f32;
+                    let s = s * s * (3.0 - 2.0 * s);
+                    for &(i, from, to) in &targets {
+                        puppet.base_mut().set(i, from + (to - from) * s);
+                    }
+                    render(&mut puppet, fps, &mut frames)?;
+                }
+                for &(i, _, to) in &targets {
+                    puppet.base_mut().set(i, to);
+                }
+            }
+        }
+    }
+    anyhow::ensure!(!frames.is_empty(), "the script made no frames");
+    let contact = contact_strip(&frames, size, args.background)?;
+    let contact_path = args.out.join("contact.png");
+    contact.save_with_format(&contact_path, image::ImageFormat::Png)?;
+    println!(
+        "{} frames at {fps} fps → {} (contact strip: {})",
+        frames.len(),
+        args.out.display(),
+        contact_path.display()
+    );
+    let gif = args.out.join("motion.gif");
+    let palette = "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4";
+    match Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-framerate", &fps.to_string(), "-i"])
+        .arg(args.out.join("frame_%04d.png"))
+        .args(["-vf", palette])
+        .arg(&gif)
+        .status()
+    {
+        Ok(status) if status.success() => println!("GIF → {}", gif.display()),
+        Ok(status) => eprintln!("warning: ffmpeg failed ({status}); no GIF"),
+        Err(_) => eprintln!("note: ffmpeg is not on the PATH; no GIF"),
+    }
+    Ok(())
+}
+
+/// Every frame's picture would be too many to look at: up to 24 frames
+/// evenly spread, scaled to fit 256 px, in rows of 8.
+fn contact_strip(frames: &[PathBuf], (w, h): (u32, u32), background: [f32; 4]) -> Result<RgbaImage> {
+    let count = frames.len().min(24);
+    let cell = fit((w, h), 256);
+    let mut cells = Vec::with_capacity(count);
+    for k in 0..count {
+        let i = if count == 1 { 0 } else { k * (frames.len() - 1) / (count - 1) };
+        let img = image::open(&frames[i]).with_context(|| format!("cannot read {}", frames[i].display()))?;
+        cells.push(imageops::resize(&img.into_rgba8(), cell.0, cell.1, imageops::FilterType::Triangle));
+    }
+    Ok(sheet_with(&cells, cell, background, 8))
+}
+
 /// Lays `cells` out in rows of [`SHEET_COLUMNS`], [`SHEET_GAP`] apart, on
 /// `background`.
-fn sheet(cells: &[RgbaImage], (cw, ch): (u32, u32), background: [f32; 4]) -> RgbaImage {
-    let columns = cells.len().clamp(1, SHEET_COLUMNS) as u32;
-    let rows = cells.len().div_ceil(SHEET_COLUMNS).max(1) as u32;
+fn sheet(cells: &[RgbaImage], cell: (u32, u32), background: [f32; 4]) -> RgbaImage {
+    sheet_with(cells, cell, background, SHEET_COLUMNS)
+}
+
+/// [`sheet`] with `per_row` cells per row.
+fn sheet_with(cells: &[RgbaImage], (cw, ch): (u32, u32), background: [f32; 4], per_row: usize) -> RgbaImage {
+    let columns = cells.len().clamp(1, per_row) as u32;
+    let rows = cells.len().div_ceil(per_row).max(1) as u32;
     let fill = Rgba(background.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8));
     let fill = if fill[3] == 0 { Rgba([0; 4]) } else { fill };
     let mut out =
         RgbaImage::from_pixel(columns * cw + (columns - 1) * SHEET_GAP, rows * ch + (rows - 1) * SHEET_GAP, fill);
     for (i, cell) in cells.iter().enumerate() {
-        let (row, column) = ((i / SHEET_COLUMNS) as u32, (i % SHEET_COLUMNS) as u32);
+        let (row, column) = ((i / per_row) as u32, (i % per_row) as u32);
         imageops::replace(&mut out, cell, i64::from(column * (cw + SHEET_GAP)), i64::from(row * (ch + SHEET_GAP)));
     }
     out
@@ -157,6 +423,18 @@ fn parse_param(s: &str) -> Result<(String, f32), String> {
         return Err(format!("{value} is not a finite number"));
     }
     Ok((id.to_owned(), value))
+}
+
+/// Parses `X,Y,W,H` (canvas pixels, finite, a positive size).
+fn parse_area(s: &str) -> Result<Rect, String> {
+    let bad = || format!("expected X,Y,W,H such as 300,250,500,560, found {s:?}");
+    let v: Vec<f32> = s.split(',').map(|p| p.trim().parse::<f32>()).collect::<Result<_, _>>().map_err(|_| bad())?;
+    match v[..] {
+        [x, y, width, height] if v.iter().all(|c| c.is_finite()) && width > 0.0 && height > 0.0 => {
+            Ok(Rect { x, y, width, height })
+        }
+        _ => Err(bad()),
+    }
 }
 
 /// Parses `WxH`, each side at least 1.
@@ -226,6 +504,48 @@ mod tests {
     }
 
     #[test]
+    fn parses_areas() {
+        assert_eq!(parse_area("300,250,500,560"), Ok(Rect { x: 300.0, y: 250.0, width: 500.0, height: 560.0 }));
+        assert_eq!(parse_area(" -10, 0.5 ,20,30"), Ok(Rect { x: -10.0, y: 0.5, width: 20.0, height: 30.0 }));
+        assert!(parse_area("1,2,3").is_err());
+        assert!(parse_area("1,2,0,4").is_err());
+        assert!(parse_area("1,2,3,inf").is_err());
+        assert!(parse_area("a,2,3,4").is_err());
+    }
+
+    #[test]
+    fn parses_motion_scripts() {
+        let steps = parse_script(
+            "fps 24 # comment\n\nhold 0.5\n0.7 ParamAngleX=-30 ParamAngleY=10\nidle on\n\
+             expression smile\nexpression stop\ntalk 2\nseed 9\n",
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                Step::Fps(24),
+                Step::Ease(0.5, Vec::new()),
+                Step::Ease(0.7, vec![("ParamAngleX".to_owned(), -30.0), ("ParamAngleY".to_owned(), 10.0)]),
+                Step::Idle(true),
+                Step::Expression(Some("smile".to_owned())),
+                Step::Expression(None),
+                Step::Talk(2.0),
+                Step::Seed(9),
+            ]
+        );
+        assert!(parse_script("fps 0").is_err());
+        assert!(parse_script("idle maybe").is_err());
+        assert!(parse_script("talk").is_err());
+        assert!(parse_script("0.5 ParamAngleX").is_err());
+        assert!(parse_script("-1 ParamAngleX=3").is_err());
+        assert!(parse_script("soon ParamAngleX=3").is_err());
+        assert!(parse_script(DEMO_SCRIPT).is_ok());
+        for t in [0.0, 0.3, 1.0, 1.5, 7.7] {
+            assert!((0.0..=1.0).contains(&talk_envelope(t)));
+        }
+    }
+
+    #[test]
     fn sheet_poses_need_their_parameters() {
         let params = |ids: &[&str]| {
             let declared: Vec<_> = ids.iter().map(|id| param::standard(id).unwrap().to_parameter()).collect();
@@ -290,6 +610,8 @@ mod tests {
             size: Some((16, 16)),
             background: [1.0; 4],
             sheet: true,
+            area: None,
+            motion: None,
         };
         match run(&args) {
             Ok(()) => {}
