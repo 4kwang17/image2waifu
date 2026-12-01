@@ -105,6 +105,11 @@ impl Puppet {
         self.lip_sync[1] = form;
     }
 
+    /// The physics state; [`Physics::outputs`] lists the parameters it drives.
+    pub fn physics(&self) -> &Physics {
+        &self.physics
+    }
+
     /// Restarts physics from rest on the next update.
     pub fn reset_physics(&mut self) {
         self.physics.reset();

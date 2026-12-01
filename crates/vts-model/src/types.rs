@@ -340,10 +340,10 @@ pub struct Expression {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     /// Seconds, `>= 0`.
-    #[serde(default = "default_fade")]
+    #[serde(default = "default_fade", skip_serializing_if = "is_default_fade")]
     pub fade_in: f32,
     /// Seconds, `>= 0`.
-    #[serde(default = "default_fade")]
+    #[serde(default = "default_fade", skip_serializing_if = "is_default_fade")]
     pub fade_out: f32,
     pub params: Vec<ExpressionParam>,
 }
@@ -379,6 +379,10 @@ fn one() -> f32 {
 
 fn default_fade() -> f32 {
     DEFAULT_FADE_SECONDS
+}
+
+fn is_default_fade(v: &f32) -> bool {
+    *v == DEFAULT_FADE_SECONDS
 }
 
 // serde's skip_serializing_if hands a reference.

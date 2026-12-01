@@ -45,8 +45,8 @@ enum Fade {
 ///
 /// [`Expressions::play`] fades the new expression in over its `fade_in`
 /// (the older layers hold until it is in, then are dropped);
-/// [`Expressions::stop`] fades everything out over the current one's
-/// `fade_out`. A zero fade is instant.
+/// [`Expressions::stop`] fades every layer out over the newest one's
+/// `fade_out`, all reaching zero together. A zero fade is instant.
 #[derive(Debug, Clone)]
 pub struct Expressions {
     defs: Vec<Def>,
@@ -107,16 +107,20 @@ impl Expressions {
         true
     }
 
-    /// Fades every active expression out over the current one's `fade_out`.
+    /// Fades every active expression out over the newest one's `fade_out`,
+    /// all reaching zero together so no older one shows through on the way.
     pub fn stop(&mut self) {
         let Some(last) = self.layers.last() else {
             return;
         };
         let speed = per_second(self.defs[last.expr].fade_out);
-        for layer in &mut self.layers {
-            layer.fade = Fade::Out(speed);
+        if speed.is_infinite() {
+            self.layers.clear();
+            return;
         }
-        self.update(0.0);
+        for layer in &mut self.layers {
+            layer.fade = Fade::Out(speed * layer.weight);
+        }
     }
 
     /// Advances the fades by `dt` seconds (non-finite or negative: none).
@@ -247,6 +251,25 @@ mod tests {
         // The smile's squint, which "grin" does not set, is back to the base.
         assert_eq!(value(&rig, &e, param::EYE_L_OPEN), 1.0);
         assert_eq!(e.layers.len(), 1);
+    }
+
+    #[test]
+    fn stopping_mid_cross_fade_never_shows_the_older_expression_alone() {
+        let rig = expression_rig();
+        let mut e = Expressions::new(&rig);
+        e.play("look_up"); // AngleY +10
+        e.update(1.0);
+        e.play("smile"); // fade-in 0.5 s
+        e.update(0.25);
+        e.stop(); // smile's fade-out is 0.2 s
+        let mut last = f32::INFINITY;
+        for _ in 0..4 {
+            e.update(0.05);
+            let angle = value(&rig, &e, param::ANGLE_Y);
+            assert!(angle <= last + 1e-6, "rose to {angle}");
+            last = angle;
+        }
+        assert!(e.layers.is_empty());
     }
 
     #[test]

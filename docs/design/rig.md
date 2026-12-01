@@ -43,8 +43,10 @@ layer set is a few MB.)
 ```
 
 Unknown fields are rejected everywhere, so a typo or a file from a newer
-version fails loudly instead of being half-read. Optional fields at their
-default are omitted when writing.
+version fails loudly instead of being half-read. Optional fields may be left
+out and take their defaults; the writer leaves out empty lists, absent options
+and fields at their default (opacity 1, scale 1, follow mode, add blend, 0.4 s
+fades).
 
 ### 1.2 Coordinates
 
@@ -200,7 +202,7 @@ mask is not itself clipped.
   "mass": 1.0, "stiffness": 77.0, "damping": 7.0 }
 ```
 
-Inputs are distinct, existing parameters. The output exists, is not an input
+Inputs are one or more distinct, existing parameters. The output exists, is not an input
 of the same rig and is driven by no other rig. `mass > 0`, `stiffness > 0`,
 `damping ≥ 0`, and both `sqrt(stiffness/mass)` and `damping/mass` are at most
 `MAX_PHYSICS_RATE` = 60 /s, the range the fixed 1/60 s sub-step integrates
@@ -241,7 +243,8 @@ collected in document order (at most 64) as `path: message`, e.g.
 - Ids non-blank and unique per kind (parameters, parts, deformers, physics
   rigs, expressions).
 - Parameters: `min < max`, `default` in range.
-- Textures: non-empty, PNG signature, IHDR size equals the declared size.
+- Textures: at least 1 × 1 px, PNG signature, IHDR size equals the declared
+  size.
 - Meshes: texture index in range; ≥ 3 vertices, ≤ 65 536; one UV per vertex,
   UVs in `0..=1`; indices non-empty, length a multiple of 3, each below the
   vertex count.
@@ -290,6 +293,7 @@ in seconds; randomness only from a seed.
 
 Writes are clamped to range; non-finite writes are dropped (the last good
 value holds), so one bad sample from a live signal cannot poison a frame.
+Physics never writes a non-finite value (2.6).
 
 ### 2.3 Keyform interpolation
 
@@ -358,20 +362,27 @@ Ported from Iki's `physics-motion.ts` and `frame-clock.ts`.
   count). A `follow` input's held value stays in the output; a `lag` input's
   settles out (the output swings only while it moves).
 - `step(dt)`: `dt` clamped to `0..=MAX_DT` (0.1 s), added to the accumulator;
-  at most `MAX_SUBSTEPS` (6) sub-steps run; a non-finite `dt` re-emits the
-  last outputs. Inputs are read once per frame. Rigs step in model order.
-- The first step after creation or `reset()` seeds every spring at rest on its
-  current target (no kick when a model loads mid-pose).
-- A spring whose state goes non-finite snaps back to rest on its target.
+  at most `MAX_SUBSTEPS` (6) sub-steps run and the leftover is capped at one
+  sub-step; a non-finite `dt` re-emits the last outputs. Rigs step one after
+  another in model order, each reading its inputs once when it steps, so a rig
+  sees the same-frame output of an earlier rig (and the base value of a later
+  rig's output).
+- The first step after creation or `reset()` (whatever its `dt`) seeds every
+  spring at rest on its current target (no kick when a model loads mid-pose).
+- A spring whose state goes non-finite snaps back to rest on its target; a
+  non-finite output writes the parameter's default.
 
 ### 2.7 Idle motion
 
 Ported from Iki's `idle-motion.ts`; all constants in `idle.rs`. The idle
 clock advances by `dt` clamped to `0..=0.1 s`. A `SplitMix64` generator seeded
 by the host draws, in a fixed order: the first blink and gaze times, three
-head-noise seeds and the first breath length, then each blink interval and
-double-blink coin, each gaze retarget and each breath length. Host calls draw
-nothing, so the same seed and `dt` sequence always replay the same motion.
+head-noise seeds and the first breath length; then, as they fall due, at the
+end of each blink the double-blink coin (first blinks only) and, unless a
+second blink follows, the next interval; at each gaze retarget the
+eye-contact coin and, if it fails, the target's x and y, then the next wait;
+and at each breath cycle its length. Host calls draw nothing, so the same seed
+and `dt` sequence always replay the same motion.
 
 | channel | behaviour |
 |---|---|
@@ -386,17 +397,20 @@ host's half-closed eyes still blink), brows `+=` dip, `EyeBallX/Y` and
 `AngleX/Y/Z +=` gaze and head (a host can aim the head and the idle keeps it
 alive), `Breath` and `AmbientSway` are replaced. Each channel can be switched
 off (`IdleChannels`), e.g. the head channel while a face tracker drives the
-head. `set_gaze_target(Some([x, y]))` holds the gaze (and the head's follow)
+head. Channels gate only what `apply` writes: the motion keeps running
+underneath (so the random sequence never depends on them), and the head still
+follows the gaze target and the breath when those channels are off. `set_gaze_target(Some([x, y]))` holds the gaze (and the head's follow)
 on a point such as the mouse; `None` returns to the schedule.
 
 ### 2.8 Expressions
 
 Each active expression is a layer with a weight `w` that moves linearly.
 `play(id)` holds the existing layers and fades the new one in over its
-`fade_in` (an expression still fading out resumes from its weight); once it is
-fully in, the layers under it are dropped. `stop()` fades every layer out over
-the current one's `fade_out`. A zero fade is instant, even before the next
-`update`.
+`fade_in`; if `id` is the newest layer and still fading out, it resumes from
+its weight instead. Once the newest layer is fully in, the layers under it are
+dropped. `stop()` fades every layer out over the newest one's `fade_out`, each
+at a speed proportional to its weight so all reach zero together and no older
+layer shows through. A zero fade is instant, even before the next `update`.
 
 `apply` starts each parameter at its frame value `base` and visits the layers
 oldest first; each moves it toward its target by `smoothstep(w)`:
@@ -412,7 +426,8 @@ back to the frame's value.
   `base_mut()`; standard ids, so a tracker's output maps 1:1.
 - **Lip-sync**: `set_lip_sync(Some(open))` every frame from the TTS audio
   envelope (or visemes), 0..1; `None` returns the mouth to expressions.
-  `set_mouth_form(Some(f))` optionally adds vowel width. Lip-sync is applied
+  `set_mouth_form(Some(f))` optionally overwrites `ParamMouthForm` too (vowel
+  width). Lip-sync is applied
   after expressions, so a smiling expression keeps its form while the mouth
   talks.
 - **Expressions**: `play_expression(id)` / `stop_expression()`; descriptions
@@ -440,208 +455,280 @@ Missing optional roles simply drop their motions.
 ### 3.2 Measurements
 
 `box(role, a)`: the tight box of pixels with alpha ≥ `a`. Crop boxes use
-`a = 8`; landmarks use `a = 128`.
+`a = 8`. Landmark boxes `lbox(role)` use `a = 128`, falling back to `a = 8`
+when that is empty; every `eye`, `iris`, `lash`, `brow`, `nose` and `mouth`
+box below (`lash.y1`, `lash_w`, the brow's centre, ...) is an `lbox`.
 
 | name | definition |
 |---|---|
 | `axis_x` | mean x-centre of `box(eye_L,128)` and `box(eye_R,128)` (the face centre line; robust to ears and asymmetric hair) |
+| `face_w` | width of `box(face, 128)` |
 | `eye_y` | mean y-centre of the iris boxes, else of the eye-white boxes |
-| `eye_box[s]` | `box(eye_s, 128)`; `eye_w`, `eye_h` its size |
-| `iris_w[s]` | width of `box(iris_s, 128)`, else `0.46 · eye_w` |
+| `eye_box[s]` | `lbox(eye_s)`; `eye_w`, `eye_h` its size |
+| `iris_w[s]` | width of `lbox(iris_s)`, else `0.46 · eye_w` |
 | `chin_y` | lowest opaque (`≥128`) face row within `|x − axis_x| ≤ 0.15 · face_w` |
 | `hh` | `max(1, chin_y − eye_y)`, the head unit; most amplitudes scale with it (sample ≈ 190 px) |
-| `mouth_box` | `box(mouth, 128)` (fallback `a = 8`); `mouth_c`, `mouth_w`, `mouth_h` |
-| `nose_at`, `nose_top` | centre and top of `box(nose, 128)` (fallback the alpha-8 box) |
+| `mouth_box` | `lbox(mouth)`; `mouth_c`, `mouth_w`, `mouth_h` |
+| `nose_at`, `nose_top` | centre and top of `lbox(nose)` |
 | `face_top` | top of `box(face, 128)` |
 | `hair_*_box` | crop boxes of the hair layers |
-| `shoulder_y` | first body row whose opaque run is wider than `1.5 · face_w`, else `chin_y + 0.5 · hh` |
+| `shoulder_y` | first body row, from the top, whose span from leftmost to rightmost pixel with alpha ≥ 128 exceeds `1.5 · face_w`; else `chin_y + 0.5 · hh` |
 | `root_y[s]` | for `hair_side_s`: first row with an opaque pixel not covered by opaque `hair_front`, else top + ¼ of its box |
 
-Reject (with `RigError`) a face narrower than 24 px, eyes that are not on
-either side of `axis_x`, or a mouth above the eyes.
+Reject (with `RigError`) a face narrower than 24 px, `eye_L` not to the right
+of `eye_R` (the character's left eye is on the viewer's right), or a mouth
+above the eyes. An optional layer with no pixel of alpha ≥ 8 is treated as
+absent.
 
 ### 3.3 Meshes and atlas
 
-- **Atlas**: each layer cropped to its alpha-8 box plus 2 px of transparent
-  padding, shelf-packed (tallest first) into pages of at most 2048 × 2048
-  (more pages if needed; optionally downscale the whole model for the web).
-  UV of canvas pixel `(px, py)` = `(atlas_x + px − crop_x0, atlas_y + py −
-  crop_y0) / page_size`. Transparent texels may keep any colour: the renderer
-  premultiplies, so nothing bleeds.
-- **Grid mesh** over the crop box: `cols = clamp(⌈w / cell⌉, min, max)`,
-  likewise rows, two triangles per cell; then drop cells with no texel of
-  alpha ≥ 8 within 2 px of the cell, and drop unused vertices. Cell targets:
+- **Sprites**: every used layer cropped to its alpha-8 box (a role whose box
+  is empty is skipped); the synthesized `mouth_inner` (3.6) is one more
+  sprite. Shelf-pack them, tallest first, into pages of at most 2048 × 2048
+  (as many pages as needed), each sprite's origin and padded size a multiple
+  of 8 px with at least 8 px of transparent gap to its neighbours, so the
+  renderer's four mip levels (section 4) never blend two sprites. A sprite
+  too big for a page is scaled down uniformly to fit; an option scales every
+  sprite (e.g. 0.5 for the web). Scaling changes only texture resolution: positions stay in
+  canvas pixels and UVs stay normalized.
+- **UVs**: a vertex at canvas `(px, py)` of a part whose crop box starts at
+  `(cx0, cy0)` with size `(cw, ch)`, and whose sprite content sits at
+  `(sx, sy)` with size `(sw, sh)` on a page of `W × H`:
+  `u = (sx + (px − cx0)·sw/cw) / W`, `v = (sy + (py − cy0)·sh/ch) / H`.
+  Transparent texels may keep any colour: the renderer premultiplies, so
+  nothing bleeds.
+- **Grid mesh** over the crop box: `cols = clamp(⌈cw / cell⌉, min, max)`,
+  likewise rows, two triangles per cell. Drop cells with no texel of alpha
+  ≥ 8 within 2 px of the cell (in the layer), drop unused vertices and
+  reindex; a part left with no cell is skipped. Cell targets:
 
 | roles | cell | min..max cells |
 |---|---|---|
 | eyes, irises, lashes, brows, nose, blush | `hh/12` | 2..12 |
-| mouth (see 3.6) | `hh/12` | 2..12, plus a cut row at the lip line |
+| mouth | `hh/12` | 2..12, plus the lip-line cut (3.6) |
 | face | `hh/7` | 4..24 |
 | hair_front | `hh/6` | 3..24 |
 | hair_side | `hh/10` | 3..24 (rows matter for sway) |
 | hair_back | `hh/3.5` | 3..18 |
-| body | `hh/4` | 2..16 |
+| body, arms | `hh/4` | 2..16 |
 
 ### 3.4 Parameters and deformer tree
 
 Declare the standard parameters (1.3) whose parts exist: always the head
-angles, eyes, mouth and breath; gaze with irises; brows with brows; cheek with
-blush; body angles with a body; `HairFront/Side/Back` and `AmbientSway` with the
-matching hair.
+angles, both eyes, mouth open and form, and breath; gaze with irises; brows
+with brows; cheek with blush; body angles with a body; `HairFront` with
+`hair_front`, `HairSide` with a side lock, `HairBack` with `hair_back`, and
+`AmbientSway` with any hair.
 
 Deformers, parents first:
 
 ```
-body_warp       warp      root         rect x 0..W, y 0..H, 4 × 6 cells      Breath, BodyAngleX/Y/Z, AngleX/Z follow   [body]
-head            rotation  body_warp?   pivot (axis_x, chin_y)                 AngleZ roll; Breath lift 0.02·hh without a body
-├ face_turn     warp      head         head box + 0.1·hh, cells hh/6 (4..12)  AngleX × AngleY  ← face, blush_L/R
-├ eye_L_turn    warp      head         eye_L group + reach, hh/8 (2..8)       AngleX × AngleY  ← eye_L, iris_L, lash_lower_L, lash_L
-├ eye_R_turn    …                                                                              ← eye_R, iris_R, lash_lower_R, lash_R
-├ brow_L_turn, brow_R_turn  warp  head  brow box + reach, 2 × 2              AngleX × AngleY  ← brow_s
-├ nose_turn     warp      head         nose box + pad, 2 × 2                  AngleX × AngleY  ← nose
-├ mouth_turn    warp      head         mouth box + open reach, 3 × 2          AngleX × AngleY  ← mouth_inner, mouth
-├ hair_front_turn warp    head         hair_front box + pad, hh/6 (3..12)    AngleX × AngleY  ← hair_front, hair_side_L/R
-└ hair_back_turn  warp    head         hair_back box + pad, hh/4 (3..10)     AngleX × AngleY  ← hair_back
-body ← body_warp
+body_warp       warp      root        members: body, arm_L/R          body motion (3.7)                     [body]
+upper_body      rotation  root        pivot (axis_x, H)               carries everything above the neck (3.7)
+└ head          rotation  upper_body  pivot (axis_x, chin_y)          AngleZ roll (3.5)
+  ├ face_turn        warp  head       members: face, blush_L/R                cells hh/6 (4..12)
+  ├ eye_L_turn       warp  head       members: eye_L, iris_L, lash_lower_L, lash_L   hh/8 (2..8)
+  ├ eye_R_turn       warp  head       members: eye_R, iris_R, lash_lower_R, lash_R   hh/8 (2..8)
+  ├ brow_L_turn      warp  head       members: brow_L                         2 × 2
+  ├ brow_R_turn      warp  head       members: brow_R                         2 × 2
+  ├ nose_turn        warp  head       members: nose                           2 × 2
+  ├ mouth_turn       warp  head       members: mouth_inner, mouth             3 × 2
+  ├ hair_front_turn  warp  head       members: hair_front, hair_side_L/R      hh/6 (3..12)
+  └ hair_back_turn   warp  head       members: hair_back                      hh/4 (3..10)
 ```
 
-Without a body, `head` is a root, `body_warp` is omitted and `head` carries
-the breath itself (a `Breath [0, 1]` key with `offset [0, −0.02·hh]`). Each warp's rect
-is the union of its members' crop boxes grown by their **reach** (the farthest
-their own morphs move them: gaze travel, mouth opening, brow raise) and
-`0.05·hh`, so no child point leaves its warp. `body_warp` spans the **whole
-canvas** so the head region, which hangs from it, is inside it: every control
-point at or above `shoulder_y` moves rigidly (2.4's extrapolation would
-otherwise amplify the body's vertical gradient up the head).
+(`H` is the canvas height.) The head does **not** hang from `body_warp`: the
+engine sends every point through every ancestor (2.4), so a head inside the
+body's lattice would be bent by the body's vertical gradient (the breath, the
+shoulders' fade). Instead `upper_body` repeats, as one rigid transform, what
+`body_warp` does at its top rows, and the head hangs from that. Without a body
+there is no `body_warp`, and `upper_body` keeps only the breath. Without
+`hair_front`, side locks hang from `face_turn`.
 
-Every turn warp carries one 2D morph on `AngleX` × `AngleY` with stops
-`[-30, 0, 30]` × `[-30, 0, 30]`; key `(i, j)` at each control point `p` is
-`turn(p, X[i]) + nod(p, Y[j])` from the field of 3.5 (the fields are linear on
-each side of rest and the turn and nod add, so 9 keys carry them exactly).
+**Rects.** A warp's rect covers everywhere its members' vertices can be when
+they reach it, that is after their own morphs (which run before the warp):
+the union of the members' crop boxes (for `mouth_inner`, its open box) and,
+for every member vertex `(x, y)`, the box
+`[x + Σₘ minₖ dx, x + Σₘ maxₖ dx] × [y + Σₘ minₖ dy, y + Σₘ maxₖ dy]` (sum
+over the vertex's morphs `m`, min/max over each morph's keys `k`); then grown
+by `0.05·hh`. So no child point is ever outside its warp, whatever the
+parameter combination. A lattice has
+`cols = clamp(⌈rect.width / cell⌉, min, max)` columns, likewise rows.
 
-### 3.5 Head turn and nod: parallax fields
+**Turn keys.** Every `*_turn` warp carries one 2D morph: axes `AngleX` stops
+`[-30, 0, 30]` and `AngleY` stops `[-30, 0, 30]`; key `i + 3j` (i over X, j
+over Y) holds, for each control point `p`, `turn(p, X[i]) + nod(p, Y[j])`
+from 3.5. Key 4 (rest) is zero. The fields are linear on each side of rest
+and the turn and nod add, so the 9 keys carry them exactly.
+
+**Stops.** Every morph whose parameter rests inside its range uses a stop at
+the rest value with an all-zero key (e.g. `[-10, 0, 10]`): a rotation's
+offsets are not linear in its angle, so `[-10, 10]` alone would not give zero
+at rest.
+
+### 3.5 Head turn, nod and roll
 
 A turn is parallax, not a reshaped face: the face plate slides, features in
 front of it lead it by their depth, the front hair rides the face, the back
-hair (the far side of the head) follows a little. Let `a = AngleX/30`,
-`σ = sign(a)`, `b = AngleY/30` (+ looks up). "Far" is the side the head turns
-toward: `σ · (x_centre − axis_x) > 0`. Displacements are screen pixels
-(`+x` viewer's right, `+y` down), at the parameter's extreme, scaled by `|a|`
-or `|b|`:
+hair (the far side of the head) follows a little. Let `a = AngleX/30` and
+`b = AngleY/30`, each `−1, 0` or `1` at a key; `σ = sign(a)`. "Far" is the
+side the head turns toward: a feature with centre `cx` is far when
+`σ·(cx − axis_x) > 0`. `smoothstep(e0, e1, y) = s²(3 − 2s)` with
+`s = clamp((y − e0)/(e1 − e0), 0, 1)` (`e0 > e1` allowed).
 
-| family | turn `dx` at `|a| = 1` (× `σ · hh`) | nod `dy`: look up `b = 1` / down `b = −1` (× `hh`) | extra |
-|---|---|---|---|
-| face plate | `0.12 + 0.10 · smoothstep(mouth_y, chin_y, y)` (the chin leads) | `−0.10` / `lerp(0.18, 0.135, t)`, `t = clamp((y − face_top)/(chin_y − face_top))` | width holds |
-| eye (far / near) | `0.21` / `0.23` | `−0.16` / `+0.2175` | width about the eye centre × `1 − 0.2|a|` far, `1 + 0.1|a|` near |
-| brow (far / near) | `0.21` / `0.23` | `−0.16` / `+0.2175` | — |
-| nose | `0.32` | `−0.22` / `+0.2775` | tip turns `−6° · a` about `(nose_at.x, nose_top)` (swings to the far side) |
-| mouth | `0.22` | `−0.16` / `+0.2175` | — |
-| hair_front | `lerp(0.12, 0.036, smoothstep(inner, outer, |x − axis_x|))` | rows below `face_top`: as the plate's top; above: eased to `−0.05` / `+0.054` at the hair's top | `inner` = farthest eye corner from the axis, `outer` = half the hair box width |
-| hair_back | `0.036` | `−0.03` / `+0.054` | — |
+`turn(p, X) = (a · T(p) · hh, 0)` plus the extras below; `nod(p, Y) =
+(0, U(p)·hh)` when `b = 1` (looking up; negative is up), `(0, D(p)·hh)` when
+`b = −1`, zero at `b = 0`.
 
-Roll: `head` turns `±14°` at `AngleZ ±30` (`±12.8°` with a body, which adds
-the other `1.2°`), about the chin. Below `chin_y`, `hair_back` hangs: a 1D
-`AngleZ` morph (stops `[-30, 0, 30]`) rotates each vertex back by
-`0.35 · smoothstep(chin_y, bottom, y)` of the head's roll about
-`(axis_x, chin_y)`; a side lock hangs `0.45` of it about
-`(lock centre x, root_y)` below its root. Bangs do not hang.
+| family | `T` | `U` (look up) | `D` (look down) | extra on the turn |
+|---|---|---|---|---|
+| face plate | `0.12 + 0.10·smoothstep(mouth_y, chin_y, y)` | `−0.10` | `0.18 + (0.135 − 0.18)·t`, `t = clamp((y − face_top)/(chin_y − face_top), 0, 1)` | — |
+| eye | `0.21` far, `0.23` near | `−0.16` | `0.2175` | `dx += |a|·(k − 1)·(x − cx_eye)`, `k = 0.8` far, `1.1` near |
+| brow | `0.21` far, `0.23` near | `−0.16` | `0.2175` | — |
+| nose | `0.32` | `−0.22` | `0.2775` | rotation by `θ = −6°·a` about `(nose_at.x, nose_top)`: the tip swings to the far side |
+| mouth | `0.22` | `−0.16` | `0.2175` | — |
+| hair_front | `0.12 − 0.084·smoothstep(inner, outer, |x − axis_x|)` (`0.12` if `outer ≤ inner`) | `y ≥ face_top`: `−0.10`; above: `−0.10 + 0.05·c` | `y ≥ face_top`: `0.18`; above: `0.18 − 0.126·c` | — |
+| hair_back | `0.036` | `−0.03` | `0.054` | — |
+
+Here `mouth_y = mouth_c.y`, `inner` is the larger distance from `axis_x` to
+an eye box's outer edge, `outer` half the `hair_front` crop width, and
+`c = smoothstep(face_top, hair_top, y)` with `hair_top` the top of the
+`hair_front` crop (the cap eases from the plate's motion to its own). A
+transition squeezed into too little room would fold the lattice, so
+`T = 0.12` everywhere when `outer − inner < 0.2·hh`, and `c = 0` everywhere
+when `face_top − hair_top < 0.15·hh`.
+
+**Roll.** `head` carries a rotation morph on `AngleZ`, stops `[-30, 0, 30]`,
+angles `−R, 0, R` with `R = 12.8°` with a body (`upper_body` adds the other
+`1.2°`) and `R = 14°` without. Hair hangs instead of swinging like a board:
+part morphs on `AngleZ` (stops `[-30, 0, 30]`) rotate each vertex by
+`−(v/30)·R·g(y)`, which the head's own roll then turns back by `R`:
+
+- `hair_back`: about `(axis_x, chin_y)`, `g = 0.35·smoothstep(chin_y, bottom, y)`
+  with `bottom` the crop's bottom; no hang if `bottom ≤ chin_y`.
+- `hair_side_s`: about `(crop centre x, root_y)`,
+  `g = 0.45·smoothstep(root_y, root_y + 0.2·hh, y)`.
+- Bangs do not hang.
 
 ### 3.6 Per-role motions (part morphs, before the turn)
 
-Let `crease = eye.y0 + 0.6 · eye_h` per eye (the lid travels 0.6 of the eye's
-height).
+`v` is the morph's parameter value at a key; offsets are `(dx, dy)` per
+vertex at `(x, y)`. Per eye, `crease = eye.y0 + 0.6·eye_h` (the lid travels
+0.6 of the eye's height); `EyeOpen` is that side's `ParamEyeLOpen` or
+`ParamEyeROpen`, likewise for the brow parameters.
 
-- **eye white** — `EyeXOpen` stops `[0, 1]`: shut key `dy = crease − y` (the
-  white folds flat onto the crease), open key zero.
-- **lower lash** — the same fold onto its eye's crease.
-- **upper lash** — shut key: the lash's bottom edge lands on
-  `crease' = crease + 0.04 · eye_h`, its thickness halves, and its middle sags
-  so the closed lid does not read as a smile:
-  `y' = crease' − 0.5 · (lash.y1 − y) + 0.3 · lash_h · (1 − u²)`,
-  `u = (x − lash.cx)/(lash_w/2)`; `dy = y' − y`.
-- **iris** — clip `[eye_s]`; `EyeBallX` stops `[-1, 1]`: `dx = ±0.2 · iris_w`;
-  `EyeBallY` stops `[-1, 1]`: `dy = ∓0.1 · iris_w` (+ looks up). No blink
-  morph: the folding white cuts it away.
-- **brow** — `BrowsY` stops `[-1, 1]`: `dy = ∓0.15 · hh`; `BrowsAngle` stops
-  `[-1, 0, 1]`: offsets of a rotation by `15°` about the brow centre, signed so
-  `+1` raises the outer end (counter-clockwise for `brow_L`, clockwise for
-  `brow_R`). If every opaque brow pixel lies on opaque face, clip it to
-  `face` so a turned brow never shows over the hair beside the face.
-- **mouth** — a closed drawing opens in three pieces:
-  - `mouth_inner`, a **synthesized part**: an ellipse texture `0.9 · mouth_w`
-    wide and `H = 0.6 · mouth_w` tall, the mouth's darkest opaque colour mixed
-    50 % with `#7a2a35`, a 1 px soft edge; grid mesh 4 × 2, drawn before
-    `mouth`. Rest: all vertices on the lip line (`mouth_c.y`), opacity 0 —
-    `MouthOpenY` stops `[0, 1]`, open key: the ellipse's own shape from
-    `mouth_c.y − 0.15 · H` to `+0.85 · H`, opacity 1.
-  - `mouth` (the line): its mesh is cut at the lip line `mouth_c.y` (vertices
-    duplicated, two islands). Open key: the upper island rises `0.15 · H`, the
-    lower island drops `0.85 · H`; all vertices widen
-    `dx = 0.1 · (x − mouth_c.x)`.
-  - `MouthForm` stops `[-1, 0, 1]` on both parts: `u = (x − mouth_c.x)/(mouth_w/2)`,
-    `dx = f · (f > 0 ? 0.05 : 0.03) · (x − mouth_c.x)`,
-    `dy = −f · 0.3 · mouth_h · (u² − 0.3)` (corners up for a smile).
-  - Later layer sets with `mouth_open` or a lip set replace this path.
-- **blush** — `Cheek` stops `[0, 1]`: opacity `0.4 → 1`.
-- **hair sway** — `HairFront` (bangs), `HairSide` (locks), `HairBack` stops
-  `[-1, 1]`: `dx = ±0.24 · hh · share(y)`, `share = clamp((y − top)/h)^1.4` from
-  the layer's top (locks: from `root_y`, 0 above it).
-- **neck/body** — no part morphs; `body_warp` moves the body (3.7).
+- **eye white**: `EyeOpen` stops `[0, 1]`; key 0: `dy = crease − y` (the white
+  folds flat onto the crease); key 1: none.
+- **lower lash**: the same, onto its eye's crease.
+- **upper lash**: key 0: `dy = y' − y` with
+  `y' = crease + 0.04·eye_h − 0.5·(lash.y1 − y) + 0.3·lash_h·(1 − u²)`,
+  `u = (x − lash.cx)/(lash_w/2)`: the bottom edge lands just under the crease,
+  the thickness halves and the middle sags so the closed lid does not read as
+  a smile.
+- **iris**: `clip: [eye_s]`. `ParamEyeBallX` stops `[-1, 1]`:
+  `dx = v·0.2·iris_w`. `ParamEyeBallY` stops `[-1, 1]`: `dy = −v·0.1·iris_w`.
+  No blink morph: the folding white cuts it away.
+- **brow**: `BrowY` stops `[-1, 1]`: `dy = −v·0.15·hh`. `BrowAngle` stops
+  `[-1, 0, 1]`: offsets of a rotation about the brow box's centre by
+  `θ = −v·15°` for `brow_L`, `+v·15°` for `brow_R` (`+1` raises the outer end).
+  If every brow pixel with alpha ≥ 128 lies on a face pixel with alpha ≥ 128,
+  add `clip: [face]` so a turned brow never shows over the hair beside the face.
+- **mouth** (a closed drawing opens in two parts; `H = 0.6·mouth_w` is the open
+  height, `L = mouth_c.y` the lip line):
+  - `mouth_inner`, synthesized: an ellipse `0.9·mouth_w` wide and `H` tall in
+    the darkest mouth colour (lowest `0.299R + 0.587G + 0.114B` among mouth
+    pixels with alpha ≥ 128) mixed 50 % with `#7a2a35`, alpha ramping to 0
+    over 1 px at its edge. Its 4 × 2 grid mesh covers the open box
+    `[mouth_c.x ± 0.45·mouth_w] × [L − 0.15·H, L + 0.85·H]` and takes its UVs
+    from that box, but every rest position has `y = L` (collapsed). Base
+    opacity 1. `ParamMouthOpenY` stops `[0, 1]`: key 0 opacity 0, no offsets;
+    key 1 opacity 1, `dy = y_open − L` (back to the open box) and
+    `dx = 0.1·(x − mouth_c.x)`. Drawn before `mouth`.
+  - `mouth`: its mesh gets a row exactly at `L` (the nearest interior row,
+    neither the first nor the last, moves there if within a quarter cell, else
+    one is added; UVs come from the final positions), and the vertices on it
+    are duplicated so the cells above and below form two islands.
+    `ParamMouthOpenY` stops `[0, 1]`, key 1: the upper island `dy = −0.15·H`,
+    the lower island `dy = 0.85·H`, all `dx = 0.1·(x − mouth_c.x)`.
+  - Both: `ParamMouthForm` stops `[-1, 0, 1]`, key at `v`:
+    `dx = v·(v > 0 ? 0.05 : 0.03)·(x − mouth_c.x)`,
+    `dy = −v·0.3·mouth_h·(u² − 0.3)`, `u = (x − mouth_c.x)/(mouth_w/2)` (a
+    smile lifts the corners).
+  - Later layer sets with `mouth_open` or lip roles replace this path.
+- **blush**: base opacity 1; `ParamCheek` stops `[0, 1]`: key opacities
+  `0.4`, `1`.
+- **hair sway**: `ParamHairFront` (bangs), `ParamHairSide` (locks),
+  `ParamHairBack` stops `[-1, 1]`: `dx = v·0.24·hh·share(y)`,
+  `share = clamp((y − top)/(bottom − top), 0, 1)^1.4` over the crop (locks:
+  `top = root_y`).
+- **arms**: no motion of their own in v1; they ride `body_warp`.
+
+These morphs run before the turn warp, so a swayed vertex samples the turn
+field a little to the side; the field's gradient is small (an error of about
+`0.02·hh` at full sway and full turn). Iki avoids even that by baking the
+hair's turn as per-vertex morphs; switch to that if it shows.
 
 ### 3.7 Body, breath and physics
 
-`body_warp` control-point weight `w(y)`: 1 for rows at or above `shoulder_y`,
-`1 − smoothstep(shoulder_y, H, y)` below (the cut-off waist stays put). 1D
-morphs:
+`body_warp` follows 3.4 (its members have no morphs, so its rect is their
+crops plus `0.05·hh`); cells `hh/4` (2..8). Control-point weight `w(y) = 1` at or above `shoulder_y`, else
+`1 − smoothstep(shoulder_y, body_bottom, y)` (`body_bottom` its crop's bottom,
+so a waist cut at the canvas edge stays put). Morphs, key at `v`:
 
-| morph | key at the extreme (control point `p`) |
-|---|---|
-| `Breath [0,1]` | `dy = −0.03 · hh · w_b(y)`, `w_b` = `w` but ⅔ above `chin_y` (the head lifts less than the shoulders) |
-| `BodyAngleX [-10,10]` | `dx = ±0.10 · hh · w` |
-| `BodyAngleY [-10,10]` | `dy = ∓0.06 · hh · w` |
-| `BodyAngleZ [-10,10]` | rotate `p` by `±4° · w` about `(axis_x, H)` |
-| `AngleX [-30,30]` | `0.3 ×` the `BodyAngleX` key (the body follows the head) |
-| `AngleZ [-30,30]` | rotate by `±1.2° · w` about `(axis_x, H)` |
+| parameter, stops | `body_warp` control point `p` | `upper_body` key |
+|---|---|---|
+| `Breath [0, 1]` | `dy = −v·0.03·hh·w` | offset `(0, −v·0.02·hh)` (the head lifts ⅔ as much) |
+| `BodyAngleX [-10, 0, 10]` | `dx = (v/10)·0.10·hh·w` | offset `((v/10)·0.10·hh, 0)` |
+| `BodyAngleY [-10, 0, 10]` | `dy = −(v/10)·0.06·hh·w` | offset `(0, −(v/10)·0.06·hh)` |
+| `BodyAngleZ [-10, 0, 10]` | rotate `p` about `(axis_x, H)` by `(v/10)·4°·w` | angle `(v/10)·4°` |
+| `AngleX [-30, 0, 30]` | `dx = (v/30)·0.03·hh·w` (the body follows the head) | offset `((v/30)·0.03·hh, 0)` |
+| `AngleZ [-30, 0, 30]` | rotate by `(v/30)·1.2°·w` about `(axis_x, H)` | angle `(v/30)·1.2°` |
 
-Every body morph moves the control points above `chin_y` as one rigid piece
-(the same translation, or the same rotation), so the head, which hangs from
-`body_warp`, is carried and never squashed; Iki gets this by riding its warp
-rigidly (`warpRigidFrame`), our per-point chain gets it from the lattice
-itself. (Iki also narrows the turning torso by 5 %; left out until it can be
-confined below the neck.)
+Rows at `w = 1` move exactly as `upper_body` moves the head, so the neck and
+the chin stay together (the breath excepted: the neck shortens a little, as
+in Iki). Iki also narrows the turning torso by 5 %; left out for now.
 
-Physics rigs (normalized units: output `±1` = full sway amplitude, so Iki's
-scales divide by its ±20 sway range):
+Physics rigs (normalized: output `±1` is the full sway of 3.6, so Iki's scales
+divide by its ±20 sway range):
 
-| rig | inputs (weight, mode) | output, scale | m, k, c |
+| rig | inputs (weight, mode) | output, scale | mass, stiffness, damping |
 |---|---|---|---|
-| `hair_front` | AngleX (1, lag), AngleZ (0.64, lag), AmbientSway (0.25, follow) | `HairFront`, 0.7 | 1, 77, 7 (f₀ 1.4 Hz, ζ 0.4) |
-| `hair_side` | AngleX (1, lag), AngleZ (0.64, lag), AmbientSway (0.3, follow) | `HairSide`, 0.7 | 1, 50, 5.6 |
-| `hair_back` | AngleX (1, lag), AngleZ (0.4, lag), AmbientSway (1.73, lag) | `HairBack`, 0.35 | 1, 32, 4.5 (f₀ 0.9 Hz) |
+| `hair_front` | AngleX (1, lag), AngleZ (0.64, lag), AmbientSway (0.25, follow) | `ParamHairFront`, 0.7 | 1, 77, 7 (f₀ 1.4 Hz, ζ 0.4) |
+| `hair_side` | AngleX (1, lag), AngleZ (0.64, lag), AmbientSway (0.3, follow) | `ParamHairSide`, 0.7 | 1, 50, 5.6 |
+| `hair_back` | AngleX (1, lag), AngleZ (0.4, lag), AmbientSway (1.73, lag) | `ParamHairBack`, 0.35 | 1, 32, 4.5 (f₀ 0.9 Hz) |
 
 ### 3.8 Expressions
 
-Emit a small default set with descriptions an LLM can pick from (values are a
-starting point; tune by eye): `smile` (MouthForm 1 overwrite, eyes × 0.85,
-Cheek + 0.4, brows + 0.2), `sad` (MouthForm −0.7, brows angle −0.6, brows −0.2,
-eyes × 0.85), `angry` (brows angle +0.8, brows −0.4, MouthForm −0.5),
-`surprised` (brows +1, MouthOpenY 0.4 overwrite), `shy` (Cheek 1 overwrite,
-MouthForm 0.3, gaze Y −0.3), `eyes_closed` (both eyes 0 overwrite).
+A default set with descriptions an LLM can pick from (a starting point; tune
+by eye). Parameters the model does not declare are dropped, and an expression
+left empty is dropped. `L/R` means both sides.
+
+| id | parameters (value, blend) |
+|---|---|
+| `smile` | MouthForm (1, overwrite), EyeL/ROpen (0.85, multiply), Cheek (0.4, add), BrowL/RY (0.2, add) |
+| `sad` | MouthForm (−0.7, overwrite), BrowL/RAngle (−0.6, overwrite), BrowL/RY (−0.2, add), EyeL/ROpen (0.85, multiply) |
+| `angry` | BrowL/RAngle (0.8, overwrite), BrowL/RY (−0.4, add), MouthForm (−0.5, overwrite) |
+| `surprised` | BrowL/RY (1, overwrite), MouthOpenY (0.4, overwrite) |
+| `shy` | Cheek (1, overwrite), MouthForm (0.3, overwrite), EyeBallY (−0.3, add) |
+| `eyes_closed` | EyeL/ROpen (0, overwrite) |
 
 ### 3.9 Checks, report and tests
 
 - Validate the model before returning it (`Model::validate`).
-- Fold check (diagnostic, like Iki's `folds.ts`): evaluate every corner of
-  the parameter box (head angles × body × eyes × mouth), and report triangles
-  whose signed area flips or shrinks below 10 % of rest, except the
-  intentional closures (eye white, lower lash, mouth interior).
-- Report the measurements, the warps and any dropped motions so the CLI can
-  print them and write `rig.json` beside the model for the user's check.
+- Fold check (diagnostic, like Iki's `folds.ts`; needs `vts-engine`, which
+  `vts-rig` then depends on): evaluate every corner of the parameter box (head
+  angles × body angles × eyes × mouth) and report triangles whose signed area
+  flips or falls below 10 % of rest. Skip the intended closures (eye whites,
+  lower lashes, `mouth_inner`) and triangles of zero rest area.
+- Report the measurements, the warps and every dropped role or motion, so the
+  CLI can print them and write `rig.json` beside the model for the user's
+  check.
 - Tests: synthetic layer sets (rectangles, as in `vts-layers`'s See-through
-  tests) for every rule above (the white collapses at `EyeOpen 0`; the nose
-  moves more than the plate at `AngleX 30`; physics outputs exist; warps cover
-  their children); the real sample when present: rig it, evaluate the parameter
-  corners, assert finite output and no unexpected folds.
+  tests) for each rule above (the white collapses at `EyeOpen 0`; the nose
+  moves more than the plate at `AngleX 30`; physics outputs exist; every child
+  point lies inside its warp at every key); the real sample when present: rig
+  it, evaluate the parameter corners, assert finite output and no unexpected
+  folds.
 
 ## 4. Renderer plan (`vts-render`)
 
@@ -649,61 +736,101 @@ One renderer on **wgpu** for every target: Vulkan/Metal/DX12 on desktop,
 WebGPU in browsers that have it and the WebGL2 backend elsewhere. The same
 code runs on native and wasm; only device creation and readback differ.
 
+- **Device**: request `Limits::downlevel_webgl2_defaults()` raised to what
+  the adapter offers (`using_resolution(adapter.limits())`), so the native
+  build cannot use anything WebGL2 lacks. `pollster` blocks on the async
+  device and readback calls natively. The workspace forbids unsafe code, so
+  no `bytemuck` derives: build vertex data as `[f32]` / `[[f32; 2]]` / `[u16]`
+  and use the safe `bytemuck::cast_slice`.
 - **Upload once** (`Renderer::new(device, queue, &Rig, target_format)`): each
-  page decoded, converted to premultiplied alpha, mipmapped on the CPU (box
-  filter on premultiplied texels) and uploaded as `Rgba8Unorm`; one index
-  buffer and one UV buffer for all parts (per-part ranges); one dynamic
-  position buffer sized for all vertices.
+  page decoded, converted to premultiplied alpha, given four mip levels on the
+  CPU (2 × 2 box filter on premultiplied texels; an odd last row or column is
+  averaged in; the sampler's `lod_max_clamp` is 3, matching the atlas's 8 px
+  sprite gaps) and uploaded as `Rgba8Unorm`; one index buffer, one UV buffer
+  and one position buffer for all parts, drawn per part by binding that
+  part's slices of the vertex buffers (`set_vertex_buffer(.., slice)`) with
+  the part's own `u16` indices and `base_vertex = 0` — WebGL2 has no base
+  vertex, and offsetting the indices would overflow `u16` past 65 536 model
+  vertices. Bind
+  groups: per page `{texture, sampler (linear, mipmapped, clamp to edge)}`;
+  shared `{view uniform, per-part uniform with dynamic offset}`. A model with
+  no parts allocates and draws nothing.
 - **Per frame** (`prepare(queue, &Frame, view)`): write all positions in one
-  `write_buffer`; per-part uniforms (opacity) in a dynamic-offset uniform
-  buffer (WebGL2 has no storage buffers); the view uniform maps a model rect
-  (the canvas by default) to the target with aspect-preserving fit and a `y`
-  flip into clip space.
-- **Draw** back to front with premultiplied blending (`One`,
-  `OneMinusSrcAlpha`). Colour math stays in sRGB-encoded space, as in the
+  `write_buffer`; per-part uniforms (opacity, padded to `vec4<f32>`, each slot
+  aligned to `min_uniform_buffer_offset_alignment`, 256 B on WebGL2) in one
+  dynamic-offset buffer — WebGL2 has no storage buffers; the view uniform maps
+  a model rect (the canvas by default) to the target with aspect-preserving
+  fit and a `y` flip into clip space.
+- **Draw** back to front with premultiplied blending, `(One,
+  OneMinusSrcAlpha, Add)` on both colour and alpha so a transparent target
+  (offscreen, companion window) ends up correctly premultiplied; the fragment
+  shader multiplies all four channels by the part's opacity. Parts with
+  opacity 0 are skipped. Colour math stays in sRGB-encoded space, as in the
   painting tools the art comes from: textures and targets are `Unorm`, not
   `UnormSrgb`.
-- **Clip masks via stencil** (`Depth24PlusStencil8`, available on WebGL2 and
-  WebGPU): for each clipped part take the next reference `r` (1..=255): draw
-  its masks with the mask pipeline (no colour writes, fragment discarded when
-  `alpha · opacity < 0.5`, stencil `Always`/`Replace` with `r`), then the part
-  with stencil `Equal r`. When `r` wraps, reset the stencil with a full-screen
-  triangle writing 0 (no mid-pass clears in wgpu). Three pipelines: normal,
-  mask-write, clipped.
+- **Clip masks via stencil**: a `Depth24PlusStencil8` attachment (available on
+  WebGL2 and WebGPU), stencil cleared to 0 at the start of the pass, depth
+  unused. For each clipped part take the next reference `r` (1..=255): draw
+  its masks with the mask pipeline (no colour writes; fragments discarded when
+  `alpha · opacity < 0.5`; stencil `Always`/`Replace`), then the part with
+  stencil `Equal r`. A clipped part whose masks all have opacity 0 is skipped.
+  When `r` would pass 255, reset the stencil with a fourth pipeline: a
+  full-screen triangle from `vertex_index`, no buffers, no colour writes,
+  stencil `Replace` with reference 0 (wgpu has no mid-pass clear). Pipelines:
+  normal, mask-write, clipped, stencil-reset.
 - **Offscreen** (`render_image(&Rig, &Frame, &RenderOptions) -> Image`,
-  native only): headless instance and adapter (software fallback allowed),
-  render into an `Rgba8Unorm` texture, copy out with 256-byte-aligned rows,
-  map, un-premultiply to straight alpha. Used by `vts render` and by tests.
+  native only, since mapping a buffer on the web completes on the event
+  loop): headless instance and adapter (software fallback allowed), clear to
+  the background premultiplied, render into an `Rgba8Unorm` texture, copy out
+  with 256-byte-aligned rows, map, un-premultiply to straight alpha (alpha 0
+  stays transparent black). Used by `vts render` and by tests.
 - **Tests**: small synthetic models (a quad clipped to a circle mask, two
   overlapping translucent quads) compared pixel by pixel with tolerance against
   a CPU reference; skipped with a message when no adapter exists (CI without
-  GPU or software Vulkan).
+  a GPU or software Vulkan).
 - Later: 4× MSAA for clip edges, per-part tint and blend modes.
 
 ## 5. Viewer plan (`vts-studio`)
 
-`eframe` on the **wgpu** backend, one app for desktop and the browser.
+`eframe` on the **wgpu** backend, one app for desktop and the browser
+(`wgpu`'s `webgl` and `webgpu` features; an `eframe::WebRunner` entry point
+on a canvas for wasm).
 
-- The puppet renders through `vts-render` into an offscreen texture sized to
-  the view in physical pixels (its own stencil, independent of egui's pass),
-  registered with egui as a native texture and shown as an image (egui
-  expects premultiplied alpha, which the renderer produces).
-- Each frame: `dt = ctx.input(|i| i.stable_dt)`, `puppet.update(dt)`,
-  render, `ctx.request_repaint()` while idle or physics run.
-- Side panel: open a model (file dialog / drag-and-drop; a URL on the web);
-  parameter sliders grouped head / eyes / mouth / brows / body, physics
-  outputs shown read-only; idle toggle and per-channel checkboxes; expression
-  buttons; a lip-sync test (slider and a "talk" oscillator); "follow mouse"
-  for the gaze target.
-- **Desktop companion mode**: `ViewportBuilder::with_transparent(true)`,
-  `with_decorations(false)`, `with_always_on_top()`, a size fitted to the
-  puppet; transparent clear colour; panels hidden; dragging the puppet sends
-  `ViewportCommand::StartDrag`; right-click menu to resize, return to the
-  editor or quit. Later: click-through on transparent pixels with
-  `ViewportCommand::MousePassthrough`, hit-tested on the CPU against the
-  frame's triangles. Platform notes: transparency needs a compositor on X11;
-  Wayland compositors may ignore always-on-top (the protocol has no such
-  request).
+- The puppet renders through `vts-render` into an offscreen colour texture
+  (`RENDER_ATTACHMENT | TEXTURE_BINDING`) plus its own depth-stencil, sized to
+  the view in physical pixels clamped to `1..=max_texture_dimension_2d` (a
+  minimized window is 0 × 0) and recreated on resize or DPI change. It reaches
+  the screen through an `egui_wgpu` paint callback with a small blit shader,
+  not as an egui image: egui treats texture values as linear, while ours are
+  sRGB-encoded, so the blit passes pixels through on a `Unorm` target and, on
+  an `*Srgb` target, un-premultiplies, converts sRGB to linear and
+  re-premultiplies so the hardware's encode restores them. (Check this
+  against the egui version in use.)
+- Each frame: `dt = ctx.input(|i| i.stable_dt)`, `puppet.update(dt)`, render,
+  `ctx.request_repaint()`: a puppet is always moving while idle runs; with idle
+  off, repaint on input and for 2 s after the last change so fades and springs
+  settle.
+- Side panel: open a model (native file dialog or drag-and-drop; on the web
+  drag-and-drop bytes or a fetched URL, loaded with `Model::from_slice`, not
+  `Model::load`); parameter sliders grouped head / eyes / mouth / brows / body,
+  physics outputs (`Puppet::physics().outputs()`) shown read-only; idle toggle
+  and per-channel checkboxes; expression buttons; a lip-sync test (slider and
+  a "talk" oscillator); "follow mouse", which maps the pointer to the gaze
+  target with `y` negated (`EyeBallY` + is up) and clears it when switched
+  off. Seed the idle from a counter or `getrandom`, not `SystemTime` (it panics
+  on wasm).
+- **Desktop companion mode**: a window created with
+  `ViewportBuilder::with_transparent(true)`, `with_decorations(false)`,
+  `with_always_on_top()` and a size fitted to the puppet (transparency cannot
+  be switched on an existing window on every platform, so companion mode opens
+  its own viewport or starts with a flag); `App::clear_color` returns
+  `[0.0; 4]` and the central panel uses `egui::Frame::NONE`; panels hidden;
+  dragging the puppet sends `ViewportCommand::StartDrag`; a right-click menu
+  resizes, returns to the editor or quits. Later: click-through on transparent
+  pixels with `ViewportCommand::MousePassthrough`, hit-tested on the CPU
+  against the frame's triangles. Platform notes: transparency needs a
+  compositor on X11; Wayland compositors may ignore always-on-top (the
+  protocol has no such request).
 
 ## 6. Deferred
 
