@@ -929,16 +929,26 @@ likewise for the brow parameters.
     `dy = A(x) − y`, the `^` of a laugh; open and smiling (key 3) the lower
     half lifts, `dy = −lift·clamp((y − eye.cy)/(eye.y1 − eye.cy), 0, 1)`,
     so the clipped iris loses its bottom, the smiling eye.
-  - **lower lash**: shut onto the crease, shut and smiling onto `A(x)`, open
-    and smiling up by the lift.
+  - **lower lash**: as the white's points where it lies: shut onto the
+    crease, shut and smiling onto `A(x)`, open and smiling up by the lift
+    times the white's factor at its row *(revised after review: lifted
+    whole, the lash's corners, which run up the white's sides where the
+    white lifts less, floated over the lower iris)*.
   - **upper lash**: shut, `dy = y' − y` with
     `y' = crease + 0.04·eye_h − 0.5·(lash.y1 − y) + 0.3·lash_h·(1 − u'²)`,
     `u' = (x − lash.cx)/(lash_w/2)` clamped to `±1` (the vertices span the
     crop, the box is the landmark box, and a faint tail past it swung up by
     `u'²`): the bottom edge lands just under the crease, the thickness
     halves and the middle sags so the closed lid does not read as a smile;
-    shut and smiling, `y' = A(x) + 0.04·eye_h − 0.5·(lash.y1 − y)`, on the
-    arch without the sag; open and smiling, unmoved.
+    shut and smiling, `y' = A(x) + 0.04·eye_h − 0.5·(b(x) − y)`, `b(x)`
+    the lash's drawn lower edge in that column (its lowest opaque pixel in
+    the box; the box's end columns' past its ends), so each column's lower
+    edge lands on the arch without the sag; open and smiling, unmoved.
+    *(Revised after review: measured from `lash.y1`, a lash drawn arched,
+    its middle about half the eye above its corners, landed its middle a
+    fifth of the eye over the arch, and half way through a smiling blink
+    skin showed between the lash and the white. The plain blink keeps
+    `lash.y1`: there the sag lowers the middle as much again.)*
 - **iris**: `clip: [eye_s]`. `ParamEyeBallX` stops `[-1, 1]`:
   `dx = v·0.2·iris_w`. `ParamEyeBallY` stops `[-1, 1]`: `dy = −v·0.1·iris_w`.
   No blink morph: the folding white cuts it away.

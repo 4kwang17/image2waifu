@@ -113,34 +113,36 @@ impl Lids {
         })
     }
 
-    /// Lower lash: as the white's bottom edge.
+    /// Lower lash: as the white's points where it lies (it runs along the
+    /// white's lower edge, and up its sides at the corners, where an open
+    /// smile lifts the white less: lifted whole, the lash floated over the
+    /// lower iris there).
     pub fn lower_lash(&self, side: Side, pos: &[[f32; 2]]) -> Morph {
-        self.morph(side, pos, |k, [x, y]| match k {
-            0 => [0.0, self.crease - y],
-            2 => [0.0, self.arch(x) - y],
-            3 => [0.0, -self.lift(x)],
-            _ => [0.0, 0.0],
-        })
+        self.white(side, pos)
     }
 
-    /// Upper lash (`lash` its landmark box): shut, its bottom lands just
-    /// under the crease, its thickness halves and its middle sags, so the
-    /// closed lid does not read as a smile; shut and smiling, it lies on
-    /// the arch instead, without the sag (`^`). `u` for the sag is clamped
-    /// to the lash's landmark box: the vertices span the crop, and a faint
-    /// tail past the box would otherwise swing up by `u²`.
-    pub fn upper_lash(&self, side: Side, pos: &[[f32; 2]], lash: Bounds) -> Morph {
+    /// Upper lash (`lash` its landmark box, `bottom(x)` its drawn lower edge
+    /// in each column): shut, its bottom lands just under the crease, its
+    /// thickness halves and its middle sags, so the closed lid does not read
+    /// as a smile; shut and smiling, each column's lower edge lands just
+    /// under the arch, its thickness halved, without the sag (`^`). `u` for
+    /// the sag is clamped to the lash's landmark box: the vertices span the
+    /// crop, and a faint tail past the box would otherwise swing up by
+    /// `u²`. (The plain blink measures the thickness from the box's bottom,
+    /// which on a lash drawn arched lifts its middle as the sag lowers it;
+    /// shut and smiling, from the box's bottom it lifted an arched lash's
+    /// middle a fifth of the eye over the arch, and a smiling blink half
+    /// way opened skin between the lash and the white.)
+    pub fn upper_lash(&self, side: Side, pos: &[[f32; 2]], lash: Bounds, bottom: impl Fn(f32) -> f32) -> Morph {
         let (eye_h, half) = (self.eye.h(), (lash.w() / 2.0).max(1e-3));
-        self.morph(side, pos, |k, [x, y]| {
-            let thin = LASH_UNDER * eye_h - LASH_THIN * (lash.y1 - y);
-            match k {
-                0 => {
-                    let u = ((x - lash.cx()) / half).clamp(-1.0, 1.0);
-                    [0.0, self.crease + thin + LASH_SAG * lash.h() * (1.0 - u * u) - y]
-                }
-                2 => [0.0, self.arch(x) + thin - y],
-                _ => [0.0, 0.0],
+        self.morph(side, pos, |k, [x, y]| match k {
+            0 => {
+                let u = ((x - lash.cx()) / half).clamp(-1.0, 1.0);
+                let thin = LASH_UNDER * eye_h - LASH_THIN * (lash.y1 - y);
+                [0.0, self.crease + thin + LASH_SAG * lash.h() * (1.0 - u * u) - y]
             }
+            2 => [0.0, self.arch(x) + LASH_UNDER * eye_h - LASH_THIN * (bottom(x) - y) - y],
+            _ => [0.0, 0.0],
         })
     }
 }
@@ -315,11 +317,60 @@ mod tests {
         // the corners stay.
         let open = &white.keys[3].offsets;
         assert!(open[3][1] < -0.2 * 20.0 && open[2][1].abs() < 1e-4 && open[4][1] == 0.0 && open[1][1] == 0.0);
-        let lash = l.upper_lash(Side::Right, &[[100.0, 38.0], [80.0, 38.0]], Bounds::new(78.0, 36.0, 122.0, 40.0));
+        let lash =
+            l.upper_lash(Side::Right, &[[100.0, 38.0], [80.0, 38.0]], Bounds::new(78.0, 36.0, 122.0, 40.0), |_| 40.0);
         let mid = 38.0 + lash.keys[2].offsets[0][1];
         let end = 38.0 + lash.keys[2].offsets[1][1];
         assert!(mid < end, "the shut smiling lash arches: {mid} {end}");
         assert!(lash.keys[3].offsets.is_empty(), "an open smile leaves the upper lash");
+    }
+
+    #[test]
+    fn an_arched_lash_meets_the_white_through_a_smiling_blink() {
+        // Regression: shut and smiling, the upper lash thinned from its
+        // box's bottom, so a lash drawn arched (its middle a fifth of the eye
+        // above its corners) landed its middle that far over the arch, and
+        // half way through a smiling blink skin showed between it and the
+        // white. Each column's lower edge now lands just under the arch and
+        // follows the white's top edge on the way.
+        let eye = Bounds::new(80.0, 40.0, 120.0, 60.0);
+        let l = Lids { eye, crease: 54.4 };
+        // The lash's lower edge: 41 in the middle, 50 at the corners.
+        let bottom = |x: f32| 41.0 + 9.0 * ((x - 100.0) / 20.0).powi(2).min(1.0);
+        let lash_box = Bounds::new(78.0, 37.0, 122.0, 50.0);
+        let xs = [82.0, 90.0, 100.0, 110.0, 118.0];
+        let pos: Vec<[f32; 2]> = xs.iter().map(|&x| [x, bottom(x)]).collect();
+        let lash = l.upper_lash(Side::Left, &pos, lash_box, bottom);
+        // The white's top edge there: its rest top row, `eye.y0`, at each x.
+        let tops: Vec<[f32; 2]> = xs.iter().map(|&x| [x, eye.y0]).collect();
+        let white = l.white(Side::Left, &tops);
+        for (i, &x) in xs.iter().enumerate() {
+            let shut = pos[i][1] + lash.keys[2].offsets[i][1];
+            assert!((shut - (l.arch(x) + LASH_UNDER * eye.h())).abs() < 1e-3, "x {x}: {shut} vs {}", l.arch(x));
+            // Half way (EyeOpen 0.5, smiling): keys 2 and 3 blended.
+            let half = |m: &Morph, p: f32, i: usize| {
+                let at = |k: usize| m.keys[k].offsets.get(i).map_or(0.0, |o| o[1]);
+                p + 0.5 * at(2) + 0.5 * at(3)
+            };
+            let (lash_y, white_y) = (half(&lash, pos[i][1], i), half(&white, eye.y0, i));
+            assert!(
+                lash_y >= white_y - 0.01,
+                "x {x}: the lash's lower edge at {lash_y}, over the white's top {white_y}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_open_smile_lifts_the_lower_lash_with_the_white() {
+        // Regression: the lower lash lifted whole while the white's lower
+        // edge lifted less up its sides, so the lash's corners floated over
+        // the lower iris. A lash point anywhere moves as the white's point
+        // there.
+        let l = Lids { eye: Bounds::new(80.0, 40.0, 120.0, 60.0), crease: 54.4 };
+        let pos = [[100.0, 60.0], [84.0, 55.0], [116.0, 52.0], [100.0, 61.5]];
+        let (lash, white) = (l.lower_lash(Side::Left, &pos), l.white(Side::Left, &pos));
+        assert_eq!(lash.keys[3].offsets, white.keys[3].offsets);
+        assert!(lash.keys[3].offsets[1][1] > -l.lift(84.0) + 0.5, "the corner lifts less than the middle");
     }
 
     #[test]
@@ -343,7 +394,7 @@ mod tests {
         let (crease, eye_h) = (60.0, 20.0);
         let pos = [[110.0, 44.0], [160.0, 44.0]];
         let l = Lids { eye: Bounds::new(90.0, crease - eye_h, 110.0, crease), crease };
-        let shut = &l.upper_lash(Side::Left, &pos, lash).keys[0].offsets;
+        let shut = &l.upper_lash(Side::Left, &pos, lash, |_| lash.y1).keys[0].offsets;
         assert!((shut[0][1] - shut[1][1]).abs() < 1e-4, "the tail moves as the box's end: {shut:?}");
         let mouth = Bounds::new(95.0, 100.0, 105.0, 104.0);
         let pos = [[105.0, 102.0], [200.0, 102.0]];

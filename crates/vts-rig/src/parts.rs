@@ -229,7 +229,7 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
             part.closes = Closes::WithEye(s);
         }
         Role::Lash(s) => {
-            part.morphs.push(lids(m, s).upper_lash(s, pos, layer.lbox));
+            part.morphs.push(lids(m, s).upper_lash(s, pos, layer.lbox, lower_edge(layer)));
         }
         Role::Iris(s) => {
             part.morphs.extend(motions::gaze(pos, m.iris_w[si(s)]));
@@ -298,6 +298,24 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
         }
         Role::Body | Role::Arm(_) | Role::Face | Role::Nose => {}
     }
+}
+
+/// A layer's drawn lower edge in each column of its landmark box: its
+/// lowest opaque pixel there (the box's bottom where a column has none),
+/// the box's end columns' past its ends.
+fn lower_edge(layer: &Layer<'_>) -> impl Fn(f32) -> f32 {
+    let b = layer.lbox;
+    let alpha = if layer.faint { CROP_ALPHA } else { OPAQUE_ALPHA };
+    let (x0, x1) = (b.x0 as u32, (b.x1 as u32).max(b.x0 as u32 + 1));
+    let edge: Vec<f32> = (x0..x1)
+        .map(|x| {
+            (b.y0 as u32..b.y1 as u32)
+                .rev()
+                .find(|&y| layer.img.get_pixel(x, y)[3] >= alpha)
+                .map_or(b.y1, |y| y as f32 + 1.0)
+        })
+        .collect();
+    move |x: f32| edge[(x.floor() - x0 as f32).clamp(0.0, (edge.len() - 1) as f32) as usize]
 }
 
 /// An eye's lids: its white's landmark box and its crease.
