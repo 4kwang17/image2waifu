@@ -13,12 +13,24 @@ pub struct RigArgs {
     /// `<name>.rig.json`.
     #[arg(short, long, value_name = "MODEL")]
     out: PathBuf,
+    /// The model's display name. Default: the model file's name without
+    /// `.vts.json`.
+    #[arg(long)]
+    name: Option<String>,
+    /// Texture resolution relative to the layers, in (0, 1], e.g. 0.5 for a
+    /// lighter web build; positions are unchanged.
+    #[arg(long, default_value_t = 1.0, value_name = "SCALE")]
+    texture_scale: f32,
 }
 
 pub fn run(args: &RigArgs) -> Result<()> {
     let set = LayerSet::load_dir(&args.layers)?;
-    let rigged = vts_rig::rig(&set, &vts_rig::Options::default())
-        .with_context(|| format!("cannot rig {}", args.layers.display()))?;
+    let options = vts_rig::Options {
+        name: args.name.clone().unwrap_or_else(|| model_stem(&args.out).to_owned()),
+        texture_scale: args.texture_scale,
+        ..vts_rig::Options::default()
+    };
+    let rigged = vts_rig::rig(&set, &options).with_context(|| format!("cannot rig {}", args.layers.display()))?;
     let model = &rigged.model;
     model.save(&args.out)?;
     let report = report_path(&args.out);
@@ -36,12 +48,16 @@ pub fn run(args: &RigArgs) -> Result<()> {
     Ok(())
 }
 
+/// A model file's name without `.vts.json` (or `.json`): `out/mika.vts.json` → `mika`.
+fn model_stem(model: &Path) -> &str {
+    let name = model.file_name().and_then(|n| n.to_str()).unwrap_or("character");
+    name.strip_suffix(".vts.json").or_else(|| name.strip_suffix(".json")).unwrap_or(name)
+}
+
 /// The report file beside a model: `out/mika.vts.json` → `out/mika.rig.json`,
 /// so models written to one directory keep their own reports.
 fn report_path(model: &Path) -> PathBuf {
-    let name = model.file_name().unwrap_or_default().to_string_lossy();
-    let stem = name.strip_suffix(".vts.json").or_else(|| name.strip_suffix(".json")).unwrap_or(&name);
-    model.with_file_name(format!("{stem}.rig.json"))
+    model.with_file_name(format!("{}.rig.json", model_stem(model)))
 }
 
 #[cfg(test)]
@@ -54,5 +70,12 @@ mod tests {
         assert_eq!(report_path(Path::new("mika-web.vts.json")), PathBuf::from("mika-web.rig.json"));
         assert_eq!(report_path(Path::new("out/mika.json")), PathBuf::from("out/mika.rig.json"));
         assert_eq!(report_path(Path::new("mika")), PathBuf::from("mika.rig.json"));
+    }
+
+    #[test]
+    fn the_model_is_named_after_its_file() {
+        assert_eq!(model_stem(Path::new("out/silver.vts.json")), "silver");
+        assert_eq!(model_stem(Path::new("mika-web.json")), "mika-web");
+        assert_eq!(model_stem(Path::new("..")), "character");
     }
 }

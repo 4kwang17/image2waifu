@@ -893,7 +893,8 @@ left empty is dropped. `L/R` means both sides.
   number of fold-check poses and the folds. `vts rig` prints it and writes it
   as JSON beside the model, `mika.vts.json` → `mika.rig.json`, so models
   written to one directory (e.g. a desktop and a half-scale web build) keep
-  their own reports.
+  their own reports. It names the model after its file (`mika`; `--name`
+  overrides) and passes `--texture-scale` through.
 - Warnings (this design's own thresholds) flag layers that rig but look
   wrong, so the "check motion" step looks at them; cleaning pixels is not the
   rigger's job: a layer with no pixel of alpha ≥ 128 (landmarks fall back to
