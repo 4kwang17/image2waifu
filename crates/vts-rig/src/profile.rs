@@ -154,6 +154,9 @@ pub const HAIR_BACK_HANG: f32 = 0.35;
 /// root.
 pub const HAIR_SIDE_HANG: f32 = 0.45;
 pub const SIDE_HANG_BAND: f32 = 0.2;
+/// Own: hair cut by the canvas's left or right edge stays on that edge,
+/// easing back to its own motion over this far in from it, hh.
+pub const FRAME_SIDE_BAND: f32 = 0.5;
 
 // --- 3.6 per-role motions ---------------------------------------------------
 

@@ -163,12 +163,13 @@ pub(crate) fn blush() -> Morph {
 }
 
 /// Hair sway: the tips swing `SWAY` hh at ±1, pinned at `top`, growing as
-/// `share^SWAY_CURVE` down to `bottom`.
-pub(crate) fn sway(param: &str, pos: &[[f32; 2]], top: f32, bottom: f32, hh: f32) -> Morph {
+/// `share^SWAY_CURVE` down to `bottom`, times `free(x)` (0 where the hair is
+/// held on a side of the frame, 3.5).
+pub(crate) fn sway(param: &str, pos: &[[f32; 2]], top: f32, bottom: f32, hh: f32, free: impl Fn(f32) -> f32) -> Morph {
     let span = (bottom - top).max(1e-3);
     morph_1d(param, &[-1.0, 1.0], pos, |v, p| {
         let share = ((p[1] - top) / span).clamp(0.0, 1.0).powf(SWAY_CURVE);
-        [v * SWAY * hh * share, 0.0]
+        [v * SWAY * hh * share * free(p[0]), 0.0]
     })
 }
 

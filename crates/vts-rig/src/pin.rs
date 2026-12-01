@@ -100,18 +100,57 @@ impl Pin<'_> {
         p
     }
 
-    /// The pin offset of rest point `p` at `pose`, blended by `share`.
-    fn offset(&self, p: [f32; 2], pose: &Pose, share: f32) -> [f32; 2] {
-        if share == 0.0 {
+    /// Where the head chain takes `p` at `pose` (the inverse of `unhead`).
+    fn head(&self, p: [f32; 2], pose: &Pose) -> [f32; 2] {
+        let m = self.m;
+        let (a, b) = (pose.get(param::ANGLE_X) / 30.0, pose.get(param::ANGLE_Y) / 30.0);
+        let f = self.turn.offset(self.family, p, a, b);
+        let s = rotate_about(
+            [p[0] + f[0], p[1] + f[1]],
+            [m.axis_x, m.chin_y],
+            pose.get(param::ANGLE_Z) / 30.0 * head_roll(self.has_body),
+        );
+        let (angle, offset) = self.upper(pose);
+        let q = rotate_about(s, body_pivot(m), angle);
+        [q[0] + offset[0], q[1] + offset[1]]
+    }
+
+    /// The pin offset of rest point `p` at `pose`: blended by `share` toward
+    /// the body, then held by `side` from moving in from a side of the
+    /// frame: `side < 0` holds it from moving right of its rest `x` (the
+    /// left edge), `side > 0` from moving left of it (the right edge), by
+    /// `|side|`. Moving out past the edge shows no gap, so it is left free:
+    /// held both ways, a turn's or a roll's large motion near the edge would
+    /// fold the band where the hold eases off.
+    fn offset(&self, p: [f32; 2], pose: &Pose, share: f32, side: f32) -> [f32; 2] {
+        if share == 0.0 && side == 0.0 {
             return [0.0, 0.0];
         }
-        let target = self.unhead(self.body(p, pose), pose);
-        [share * (target[0] - p[0]), share * (target[1] - p[1])]
+        let mut q = p;
+        if share != 0.0 {
+            let target = self.unhead(self.body(p, pose), pose);
+            q = [p[0] + share * (target[0] - p[0]), p[1] + share * (target[1] - p[1])];
+        }
+        if side != 0.0 {
+            let world = self.head(q, pose);
+            let inward = if side < 0.0 { world[0] > p[0] } else { world[0] < p[0] };
+            if inward {
+                q = self.unhead([world[0] + side.abs() * (p[0] - world[0]), world[1]], pose);
+            }
+        }
+        [q[0] - p[0], q[1] - p[1]]
     }
 
     /// The pin morphs over `pos`: `share(y)` for every motion but the roll,
-    /// `roll_share(y)` for the roll.
-    pub fn morphs(&self, pos: &[[f32; 2]], share: impl Fn(f32) -> f32, roll_share: impl Fn(f32) -> f32) -> Vec<Morph> {
+    /// `roll_share(y)` for the roll, and `side(x)` (signed as in `offset`)
+    /// holding the points at a side of the frame in every motion.
+    pub fn morphs(
+        &self,
+        pos: &[[f32; 2]],
+        share: impl Fn(f32) -> f32,
+        roll_share: impl Fn(f32) -> f32,
+        side: impl Fn(f32) -> f32,
+    ) -> Vec<Morph> {
         let mut out = Vec::new();
         // Turn x nod: one 2D morph, keyed like the turn warps.
         let mut keys = Vec::with_capacity(9);
@@ -122,7 +161,7 @@ impl Pin<'_> {
                     MorphKey::default()
                 } else {
                     MorphKey {
-                        offsets: pos.iter().map(|&p| self.offset(p, &pose, share(p[1]))).collect(),
+                        offsets: pos.iter().map(|&p| self.offset(p, &pose, share(p[1]), side(p[0]))).collect(),
                         opacity: None,
                     }
                 });
@@ -130,11 +169,15 @@ impl Pin<'_> {
         }
         out.push(Morph { axes: vec![axis(param::ANGLE_X, &HEAD_STOPS), axis(param::ANGLE_Y, &HEAD_STOPS)], keys });
         out.push(morph_1d(param::ANGLE_Z, &HEAD_STOPS, pos, |v, p| {
-            if v == 0.0 { [0.0, 0.0] } else { self.offset(p, &Pose::of(&[(param::ANGLE_Z, v)]), roll_share(p[1])) }
+            if v == 0.0 {
+                [0.0, 0.0]
+            } else {
+                self.offset(p, &Pose::of(&[(param::ANGLE_Z, v)]), roll_share(p[1]), side(p[0]))
+            }
         }));
         for b in self.motions().filter(|b| b.param != param::ANGLE_X && b.param != param::ANGLE_Z) {
             out.push(morph_1d(b.param, b.stops, pos, |v, p| {
-                if v == 0.0 { [0.0, 0.0] } else { self.offset(p, &Pose::of(&[(b.param, v)]), share(p[1])) }
+                if v == 0.0 { [0.0, 0.0] } else { self.offset(p, &Pose::of(&[(b.param, v)]), share(p[1]), side(p[0])) }
             }));
         }
         out

@@ -461,6 +461,49 @@ fn hair_cut_by_the_frame_stays_on_it() {
 }
 
 #[test]
+fn hair_cut_by_a_side_of_the_frame_stays_on_it() {
+    // Back hair running off the canvas's left edge and its bottom, as the
+    // silver set's does.
+    let mut set = full_set();
+    set.insert(Role::HairBack, layer(|i| rect(i, 0, 70, 320, H, [60, 40, 30, 255]))).unwrap();
+    let Rigged { model, report } = rigged(&set);
+    assert!(report.folds.is_empty(), "{:?}", report.folds);
+    let rig = Rig::new(model).unwrap();
+    let rest = pose(&rig, &[]);
+    let edge: Vec<usize> = part_points(&rig, &rest, "hair_back")
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[0].abs() < 0.01)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(edge.len() > 3);
+    let poses: [&[(&str, f32)]; 9] = [
+        &[(param::ANGLE_Z, 30.0)],
+        &[(param::ANGLE_Z, -30.0)],
+        &[(param::ANGLE_X, 30.0)],
+        &[(param::ANGLE_X, -30.0), (param::ANGLE_Y, 30.0)],
+        &[(param::BODY_ANGLE_X, 10.0)],
+        &[(param::BODY_ANGLE_Z, -10.0)],
+        &[(param::HAIR_BACK, 1.0)],
+        &[(param::HAIR_BACK, -1.0), (param::ANGLE_Z, 30.0)],
+        &[(param::BREATH, 1.0)],
+    ];
+    // The cut edge never moves in from the frame (moving out shows no gap).
+    for values in poses {
+        let frame = pose(&rig, values);
+        for &i in &edge {
+            let p = part_points(&rig, &frame, "hair_back")[i];
+            assert!(p[0] < 1.0, "{values:?}: edge vertex {i} at {p:?}");
+        }
+    }
+    // Away from the edge the hair still sways.
+    let sway = pose(&rig, &[(param::HAIR_BACK, 1.0)]);
+    let (r, s) = (part_points(&rig, &rest, "hair_back"), part_points(&rig, &sway, "hair_back"));
+    let moved = r.iter().zip(s).filter(|(a, _)| a[0] > 200.0 && a[1] > 400.0).map(|(a, b)| b[0] - a[0]);
+    assert!(moved.fold(0.0f32, f32::max) > 10.0);
+}
+
+#[test]
 fn missing_and_empty_optional_layers_are_dropped_with_a_reason() {
     let mut set = minimal_set();
     set.insert(Role::Nose, blank()).unwrap();

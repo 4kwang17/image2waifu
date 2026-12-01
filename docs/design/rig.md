@@ -725,6 +725,19 @@ on the frame (within a pixel) at every head and body key, and the hair above
 it still hangs. Bangs reaching the bottom get the same pin from the chin
 down.
 
+A hair layer whose crop reaches the canvas's left or right edge (`x0 ≤ 0`,
+`x1 ≥ W − 1`; silver's back hair runs off the left edge, whose straight cut
+swung into view on a roll and on every idle sway) is held on that side too,
+by `side(x) = smoothstep(0.5·hh, 0, x)` (mirrored for the right edge). Its
+sway (3.6) is scaled by `1 − side(x)`, and it gets the pin morphs above even
+when not cut at the bottom (bottom share 0, the roll share its own hang),
+each key then corrected so that where the key's motion would carry a point
+in from the edge, its world `x` moves back toward its rest `x` by
+`side(x)`: `C⁻¹((Pₓ + side·(pₓ − Pₓ), P_y)) − p`, `P = C(p + o)` the point
+with the bottom pin's offset `o`. Moving out past the edge shows no gap and
+is left free: held both ways, a roll's large motion near the edge folded
+the band where the hold eases off.
+
 ### 3.6 Per-role motions (part morphs, before the turn)
 
 `v` is the morph's parameter value at a key; offsets are `(dx, dy)` per
@@ -795,7 +808,8 @@ vertex at `(x, y)`. Per eye, `crease = eye.y0 + 0.6·eye_h` (the lid travels
 - **hair sway**: `ParamHairFront` (bangs), `ParamHairSide` (locks),
   `ParamHairBack` stops `[-1, 1]`: `dx = v·0.24·hh·share(y)`,
   `share = clamp((y − top)/(bottom − top), 0, 1)^1.4` over the crop (locks:
-  `top = root_y`).
+  `top = root_y`), times `1 − side(x)` on a layer cut by a side of the
+  frame (3.5).
 - **arms**: no motion of their own in v1; they ride `body_warp`.
 
 These morphs run before the turn warp, so a swayed vertex samples the turn
@@ -898,7 +912,8 @@ left empty is dropped. `L/R` means both sides.
 - Tests: synthetic layer sets (rectangles, as in `vts-layers`'s See-through
   tests) for each rule above (the white collapses at `EyeOpen 0`; the nose
   moves more than the plate at `AngleX 30`; physics outputs exist; every child
-  point lies inside its warp at every key; frame-cut hair stays on the frame; a curved mouth parts along
+  point lies inside its warp at every key; frame-cut hair stays on the frame,
+  and hair cut by a side never moves in from it; a curved mouth parts along
   its line, its corners stay shut and the interior's edges lie on the lips;
   a planted fold is found); the real sets when present (`sample-layers`,
   `silver-layers`): rig them, validate, evaluate every corner of the head,

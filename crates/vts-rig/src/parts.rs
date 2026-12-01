@@ -14,10 +14,10 @@ use crate::motions;
 use crate::pin::Pin;
 use crate::profile::{
     BODY_CELLS, BODY_WARP, BROW_TURN, CROP_ALPHA, Cells, EYE_TURN, FACE_CELLS, FACE_TURN, FEATURE_CELLS,
-    HAIR_BACK_CELLS, HAIR_BACK_HANG, HAIR_BACK_TURN, HAIR_FRONT_CELLS, HAIR_FRONT_TURN, HAIR_SIDE_CELLS,
-    HAIR_SIDE_HANG, Lattice, MOUTH_INNER_MIX, MOUTH_INNER_ROWS, MOUTH_INNER_TINT, MOUTH_OPEN_HEIGHT, MOUTH_OPEN_MAX,
-    MOUTH_TONGUE, MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX, MOUTH_TONGUE_RADII, MOUTH_TOP_BAND, MOUTH_TOP_SHADE, MOUTH_TURN,
-    MOUTH_UPPER_SHARE, NOSE_TURN, OPAQUE_ALPHA, ROLL_DEG, SIDE_HANG_BAND,
+    FRAME_SIDE_BAND, HAIR_BACK_CELLS, HAIR_BACK_HANG, HAIR_BACK_TURN, HAIR_FRONT_CELLS, HAIR_FRONT_TURN,
+    HAIR_SIDE_CELLS, HAIR_SIDE_HANG, Lattice, MOUTH_INNER_MIX, MOUTH_INNER_ROWS, MOUTH_INNER_TINT, MOUTH_OPEN_HEIGHT,
+    MOUTH_OPEN_MAX, MOUTH_TONGUE, MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX, MOUTH_TONGUE_RADII, MOUTH_TOP_BAND,
+    MOUTH_TOP_SHADE, MOUTH_TURN, MOUTH_UPPER_SHARE, NOSE_TURN, OPAQUE_ALPHA, ROLL_DEG, SIDE_HANG_BAND,
 };
 use crate::raster::{self, Coverage, luma};
 use crate::turn::{Family, Turn};
@@ -197,17 +197,29 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
     let hh = m.hh;
     // A hair layer cut by the canvas bottom: from `pin_top` down it blends
     // from the head's motion to the body's, its roll share rising from its
-    // own hang (`hang`) to all of it.
-    let cut = layer.crop.y1 >= m.height - 1.0;
+    // own hang (`hang`) to all of it. One cut by the left or right edge stays
+    // on that edge (`side`), easing back over `FRAME_SIDE_BAND`; its sway
+    // fades there too.
+    let bottom_cut = layer.crop.y1 >= m.height - 1.0;
+    let (left_cut, right_cut) = (layer.crop.x0 <= 0.5, layer.crop.x1 >= m.width - 0.5);
+    let cut = bottom_cut || left_cut || right_cut;
+    let band = FRAME_SIDE_BAND * hh;
+    // Signed: negative toward the left edge, positive toward the right.
+    let side = move |x: f32| {
+        let left = if left_cut { smoothstep(band, 0.0, x) } else { 0.0 };
+        let right = if right_cut { smoothstep(m.width - band, m.width, x) } else { 0.0 };
+        if left >= right { -left } else { right }
+    };
+    let free = move |x: f32| 1.0 - side(x).abs();
     let pin = |part: &mut PartBuild, pin_top: f32, hang: &dyn Fn(f32) -> f32| {
         let family = part.warp.family().expect("hair hangs from a head warp");
         let pin = Pin { m, turn: cx.turn, family, has_body: cx.has_body };
-        let share = |y: f32| smoothstep(pin_top, m.height, y);
+        let share = |y: f32| if bottom_cut { smoothstep(pin_top, m.height, y) } else { 0.0 };
         let roll = |y: f32| {
             let g = hang(y);
             g + (1.0 - g) * share(y)
         };
-        let morphs = pin.morphs(&part.pos, share, roll);
+        let morphs = pin.morphs(&part.pos, share, roll, side);
         part.morphs.extend(morphs);
     };
     match role {
@@ -234,14 +246,14 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
         }
         Role::Blush(_) => part.morphs.push(motions::blush()),
         Role::HairFront => {
-            part.morphs.push(motions::sway(param::HAIR_FRONT, pos, layer.crop.y0, layer.crop.y1, hh));
+            part.morphs.push(motions::sway(param::HAIR_FRONT, pos, layer.crop.y0, layer.crop.y1, hh, free));
             if cut {
                 pin(part, m.chin_y, &|_| 0.0);
             }
         }
         Role::HairSide(s) => {
             let root = m.root_y[si(s)].unwrap_or(layer.crop.y0);
-            part.morphs.push(motions::sway(param::HAIR_SIDE, pos, root, layer.crop.y1, hh));
+            part.morphs.push(motions::sway(param::HAIR_SIDE, pos, root, layer.crop.y1, hh, free));
             let band = root + SIDE_HANG_BAND * hh;
             let hang = |y: f32| HAIR_SIDE_HANG * smoothstep(root, band, y);
             if cut {
@@ -251,7 +263,7 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
             }
         }
         Role::HairBack => {
-            part.morphs.push(motions::sway(param::HAIR_BACK, pos, layer.crop.y0, layer.crop.y1, hh));
+            part.morphs.push(motions::sway(param::HAIR_BACK, pos, layer.crop.y0, layer.crop.y1, hh, free));
             let bottom = layer.crop.y1;
             let hang = |y: f32| if bottom > m.chin_y { HAIR_BACK_HANG * smoothstep(m.chin_y, bottom, y) } else { 0.0 };
             if cut {
