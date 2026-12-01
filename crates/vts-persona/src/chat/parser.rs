@@ -19,7 +19,7 @@
 //! docs/design/persona.md, section 4.3).
 
 use crate::emotion::Emotion;
-use crate::text::{is_emoji, speakable_len};
+use crate::text::{is_emoji, plain_marks, speakable_len};
 
 /// What the character's reply asks the host to do, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -176,7 +176,7 @@ impl ReplyParser {
     }
 
     fn text(&mut self, text: &str, out: &mut Vec<ReplyEvent>) {
-        let clean: String = text.chars().filter(|&c| !is_emoji(c) && c != '`').collect();
+        let clean: String = plain_marks(text).chars().filter(|&c| !is_emoji(c) && c != '`').collect();
         for c in clean.chars() {
             // Removed markers and emoji leave the spaces around them; keep one.
             if c == ' ' && (self.display.is_empty() || self.display.ends_with([' ', '\n'])) {
@@ -662,6 +662,8 @@ mod tests {
         q.push("[smile] 좋아. [sad] 근데 😀 [pause] 비가 와.");
         assert_eq!(q.display_text(), "좋아. 근데 비가 와.");
         assert_eq!(parse("2 * 3 = 6이야."), [speech("2 3 = 6이야.")]);
+        // ‼ is an emoji character but still ends the sentence.
+        assert_eq!(parse_split_everywhere("진짜야‼ 대박⏰ 이거 봐 ▶"), [speech("진짜야!!"), speech("대박 이거 봐")]);
         assert_eq!(parse("a < b 맞지?"), [speech("a b 맞지?")]);
     }
 

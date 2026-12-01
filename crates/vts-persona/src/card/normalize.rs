@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use super::schema::Schema;
 use super::validate::Issue;
 use crate::emotion::Emotion;
-use crate::text::is_emoji;
+use crate::text::{is_emoji, plain_marks};
 
 /// Tidies `value` in place to fit `schema`: unknown keys are dropped,
 /// missing ones filled with empty values (the validator then says what is
@@ -148,7 +148,7 @@ fn clean_item(s: &str, spoken: bool) -> String {
         }
     }
     if spoken {
-        t = t.chars().filter(|&c| !is_emoji(c)).collect::<String>().trim().to_owned();
+        t = plain_marks(&t).chars().filter(|&c| !is_emoji(c)).collect::<String>().trim().to_owned();
         for (open, close) in [('"', '"'), ('“', '”'), ('「', '」'), ('『', '』'), ('\'', '\''), ('‘', '’')]
         {
             let inner = t.strip_prefix(open).and_then(|r| r.strip_suffix(close));
@@ -238,7 +238,7 @@ mod tests {
             "backstory": "첫 줄.\n둘째 줄.",
             "speech_ko": {"level": "반말", "level_note": "", "first_person": "나", "endings": ["~거든"],
                           "catchphrases": [], "never_says": [],
-                          "examples": ["\"안녕! 😀\"", "「좋아」", "그래.\n응."]},
+                          "examples": ["\"안녕! 😀\"", "「좋아‼」", "그래.\n응."]},
             "speech_ja": {"politeness": "Desu-Masu", "politeness_note": "", "first_person": "わたし",
                           "endings": ["〜だよ"], "catchphrases": [], "never_says": [],
                           "examples": "やあ！\nうん。\nいいね。"},
@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(v["personality"]["traits"], json!(["다정함", "호기심"]));
         assert_eq!(v["backstory"], "첫 줄.\n둘째 줄.");
         assert_eq!(v["speech_ko"]["level"], "banmal");
-        assert_eq!(v["speech_ko"]["examples"], json!(["안녕!", "좋아", "그래. 응."]));
+        assert_eq!(v["speech_ko"]["examples"], json!(["안녕!", "좋아!!", "그래. 응."]));
         assert_eq!(v["speech_ja"]["politeness"], "desu_masu");
         assert_eq!(v["speech_ja"]["examples"], json!(["やあ！", "うん。", "いいね。"]));
         assert_eq!(v["voice"]["extra"], "");

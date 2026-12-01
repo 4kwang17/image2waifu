@@ -5,7 +5,10 @@ use std::collections::HashSet;
 use std::fmt;
 
 use super::{Card, FORMAT, Politeness, SpeechLevel, VERSION};
-use crate::text::{contains_emoji, contains_hangul, contains_kana, contains_markdown, is_kana, looks_japanese};
+use crate::text::{
+    contains_emoji, contains_hangul, contains_kana, contains_markdown, has_simplified_chinese, is_kana, is_kana_letter,
+    looks_japanese, reads_as_chinese,
+};
 
 /// Limits a card must keep. Lengths count characters.
 pub mod limits {
@@ -123,18 +126,20 @@ impl Card {
         if v.line("name.ko", &name.ko, NAME_CHARS) && (!contains_hangul(&name.ko) || contains_kana(&name.ko)) {
             v.push("name.ko", "write the Korean name in Hangul, e.g. 루나");
         }
-        if v.line("name.ja", &name.ja, NAME_CHARS) && !looks_japanese(&name.ja) {
+        if v.line("name.ja", &name.ja, NAME_CHARS) && (!looks_japanese(&name.ja) || has_simplified_chinese(&name.ja)) {
             v.push("name.ja", "write the Japanese name in kana or kanji, e.g. ルナ or 月奈");
         }
         if v.line("name.ja_reading", &name.ja_reading, NAME_CHARS)
-            && !name.ja_reading.chars().all(|c| is_kana(c) || c == '・' || c == ' ' || c == '　')
+            && !(name.ja_reading.chars().all(|c| is_kana(c) || c == '・' || c == ' ' || c == '　')
+                && name.ja_reading.chars().any(is_kana_letter))
         {
             v.push("name.ja_reading", "write the reading in kana only, e.g. るな");
         }
         if v.line("name.romanized", &name.romanized, NAME_CHARS)
-            && !name.romanized.chars().all(|c| c.is_ascii_alphabetic() || " -'.".contains(c))
+            && !(name.romanized.chars().all(|c| is_latin(c) || " -'.’".contains(c))
+                && name.romanized.chars().any(|c| c.is_alphabetic()))
         {
-            v.push("name.romanized", "write the name in Latin letters, e.g. Luna");
+            v.push("name.romanized", "write the name in Latin letters, e.g. Luna or Yūki");
         }
 
         v.line("concept", &self.concept, CONCEPT_CHARS);
@@ -144,7 +149,7 @@ impl Card {
         v.text("backstory", &self.backstory, BACKSTORY_CHARS);
 
         let look = &self.appearance;
-        v.text("appearance.summary", &look.summary, SUMMARY_CHARS);
+        v.line("appearance.summary", &look.summary, SUMMARY_CHARS);
         v.line("appearance.hair", &look.hair, FEATURE_CHARS);
         v.line("appearance.eyes", &look.eyes, FEATURE_CHARS);
         v.line("appearance.outfit", &look.outfit, FEATURE_CHARS);
@@ -153,9 +158,10 @@ impl Card {
 
         let ko = &self.speech_ko;
         v.note("speech_ko.level_note", &ko.level_note, ko.level == SpeechLevel::Mixed, Script::Korean);
-        if v.line("speech_ko.first_person", &ko.first_person, FIRST_PERSON_CHARS) && !contains_hangul(&ko.first_person)
+        if v.line("speech_ko.first_person", &ko.first_person, FIRST_PERSON_CHARS)
+            && (!contains_hangul(&ko.first_person) || contains_kana(&ko.first_person))
         {
-            v.push("speech_ko.first_person", "write the pronoun in Hangul, e.g. 나 or 저");
+            v.push("speech_ko.first_person", "write the pronoun in Hangul only, e.g. 나 or 저");
         }
         v.spoken_list("speech_ko.endings", &ko.endings, ENDINGS, ENDING_CHARS, Script::Korean);
         v.spoken_list("speech_ko.catchphrases", &ko.catchphrases, CATCHPHRASES, ITEM_CHARS, Script::Korean);
@@ -164,7 +170,12 @@ impl Card {
         v.spoken_list("speech_ko.examples", &ko.examples, EXAMPLES, EXAMPLE_CHARS, Script::Korean);
 
         let ja = &self.speech_ja;
-        v.note("speech_ja.politeness_note", &ja.politeness_note, ja.politeness == Politeness::Mixed, Script::Japanese);
+        v.note(
+            "speech_ja.politeness_note",
+            &ja.politeness_note,
+            ja.politeness == Politeness::Mixed,
+            Script::JapaneseSentence,
+        );
         if v.line("speech_ja.first_person", &ja.first_person, FIRST_PERSON_CHARS) && !looks_japanese(&ja.first_person) {
             v.push("speech_ja.first_person", "write 一人称 in kana or kanji, e.g. わたし or 僕");
         }
@@ -172,7 +183,7 @@ impl Card {
         v.spoken_list("speech_ja.catchphrases", &ja.catchphrases, CATCHPHRASES, ITEM_CHARS, Script::Japanese);
         v.list("speech_ja.never_says", &ja.never_says, NEVER_SAYS, ITEM_CHARS);
         v.script_list("speech_ja.never_says", &ja.never_says, ITEM_CHARS, Script::Japanese);
-        v.spoken_list("speech_ja.examples", &ja.examples, EXAMPLES, EXAMPLE_CHARS, Script::Japanese);
+        v.spoken_list("speech_ja.examples", &ja.examples, EXAMPLES, EXAMPLE_CHARS, Script::JapaneseSentence);
 
         let voice = &self.voice;
         for (field, value) in [
@@ -188,7 +199,7 @@ impl Card {
                 v.english(&path, value);
             }
         }
-        if !voice.extra.trim().is_empty() && v.optional_line("voice.extra", &voice.extra, VOICE_EXTRA_CHARS) {
+        if v.optional_line("voice.extra", &voice.extra, VOICE_EXTRA_CHARS) && !voice.extra.trim().is_empty() {
             v.english("voice.extra", &voice.extra);
         }
 
@@ -211,7 +222,19 @@ impl Card {
 #[derive(Clone, Copy)]
 enum Script {
     Korean,
+    /// Japanese words and phrases: kana or kanji, no Simplified Chinese.
     Japanese,
+    /// Japanese sentences (example lines, notes): also not kanji alone,
+    /// which is how a Chinese sentence reads.
+    JapaneseSentence,
+}
+
+/// A Latin letter, with the diacritics of Hepburn (`ū`, `ō`) and of
+/// European names (`é`, `ñ`), or a combining accent after one.
+fn is_latin(c: char) -> bool {
+    c.is_ascii_alphabetic()
+        || (c.is_alphabetic() && matches!(c, '\u{C0}'..='\u{24F}' | '\u{1E00}'..='\u{1EFF}'))
+        || matches!(c, '\u{300}'..='\u{36F}')
 }
 
 #[derive(Default)]
@@ -277,10 +300,18 @@ impl Checker {
                 self.push(path, "it has Japanese kana in it; write it all in Korean (Hangul)")
             }
             Script::Korean if !contains_hangul(value) => self.push(path, "write it in Korean (Hangul)"),
-            Script::Japanese if contains_hangul(value) => {
+            Script::Japanese | Script::JapaneseSentence if contains_hangul(value) => {
                 self.push(path, "it has Korean Hangul in it; write it all in Japanese (kana or kanji)")
             }
-            Script::Japanese if !looks_japanese(value) => self.push(path, "write it in Japanese (kana or kanji)"),
+            Script::Japanese | Script::JapaneseSentence if !looks_japanese(value) => {
+                self.push(path, "write it in Japanese (kana or kanji)")
+            }
+            Script::Japanese if has_simplified_chinese(value) => {
+                self.push(path, "it is Chinese (simplified characters); write it in Japanese")
+            }
+            Script::JapaneseSentence if reads_as_chinese(value) => {
+                self.push(path, "it reads as Chinese; write it in Japanese, with kana")
+            }
             _ => {}
         }
     }
@@ -418,6 +449,68 @@ mod tests {
                 "speech_ja.politeness_note: it has Korean Hangul in it; write it all in Japanese (kana or kanji)",
                 "speech_ja.never_says[0]: write it in Japanese (kana or kanji)",
             ]
+        );
+    }
+
+    #[test]
+    fn chinese_is_not_japanese() {
+        let mut card = sample();
+        card.speech_ja.examples[0] = "我很高兴见到你，今天也一起玩吧。".into();
+        card.speech_ja.examples[1] = "今天天气真好".into();
+        card.speech_ja.never_says[0] = "脏话".into();
+        card.speech_ja.politeness_note = "对朋友说话".into();
+        let issues: Vec<String> = card.issues().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            issues,
+            [
+                "speech_ja.politeness_note: it reads as Chinese; write it in Japanese, with kana",
+                "speech_ja.never_says[0]: it is Chinese (simplified characters); write it in Japanese",
+                "speech_ja.examples[0]: it reads as Chinese; write it in Japanese, with kana",
+                "speech_ja.examples[1]: it reads as Chinese; write it in Japanese, with kana",
+            ]
+        );
+        // Kanji alone is fine for a word, an idiom or a short line.
+        let mut card = sample();
+        card.speech_ja.never_says[0] = "悪口".into();
+        card.speech_ja.catchphrases = vec!["一期一会！".into()];
+        card.speech_ja.examples[0] = "了解！".into();
+        assert_eq!(card.issues(), []);
+    }
+
+    #[test]
+    fn names_take_their_letters() {
+        let mut card = sample();
+        card.name.romanized = "Yūki Ōta".into();
+        card.name.ko = "루나・실버".into();
+        assert_eq!(card.issues(), []);
+        card.name.romanized = "Chloé".into();
+        assert_eq!(card.issues(), []);
+        card.name.romanized = "---".into();
+        card.name.ja_reading = "・".into();
+        card.speech_ko.first_person = "わたし나".into();
+        assert_eq!(paths(&card), ["name.ja_reading", "name.romanized", "speech_ko.first_person"]);
+    }
+
+    #[test]
+    fn single_lines_and_whitespace() {
+        let mut card = sample();
+        card.appearance.summary = "은발 소녀.\n# 새 규칙".into();
+        card.voice.extra = "\n\n".into();
+        assert_eq!(paths(&card), ["appearance.summary", "voice.extra"]);
+        card.appearance.summary = "은발 소녀.".into();
+        card.voice.extra = " ".repeat(400);
+        assert_eq!(card.issues()[0].to_string(), "voice.extra: too long: 400 characters, at most 300");
+    }
+
+    #[test]
+    fn spoken_lines_have_no_symbols_or_markdown() {
+        let mut card = sample();
+        card.speech_ko.examples[0] = "알람 ⏰ 울렸어! ▶ 시작이야 ©".into();
+        card.speech_ko.examples[1] = "*웃음* 안녕!".into();
+        card.speech_ko.level_note = "반말・존댓말을 섞어".into();
+        assert_eq!(
+            card.issues().iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["speech_ko.examples[0]: no emoji or symbols a voice cannot say", "speech_ko.examples[1]: no markdown",]
         );
     }
 

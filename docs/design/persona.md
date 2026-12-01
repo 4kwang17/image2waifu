@@ -66,20 +66,30 @@ names the first and how many more. The messages are written for both
 readers they have: the person reviewing the card and the model asked to
 repair it (3.3).
 
-- Required text is not blank; single-line fields hold no line break;
-  lengths are capped (`card::limits`: name 40, concept 200, backstory 1500,
-  example line 150 characters, ...).
+- Required text is not blank; single-line fields (everything but the
+  backstory) hold no line break, so no card text can start a new section
+  of the system prompt; lengths are capped (`card::limits`: name 40,
+  concept 200, backstory 1500, example line 150 characters, ...).
 - Lists keep their counts (above); entries are not blank and not repeated
   (ignoring case and surrounding space).
-- Scripts: `name.ko` and the Korean first person are Hangul (no kana);
+- Scripts: `name.ko` and the Korean first person are Hangul (no kana; the
+  middle dot `・` is punctuation, not kana, so `루나・실버` is fine);
   `name.ja` and the Japanese first person are kana or kanji (no Hangul);
-  `ja_reading` is kana only; `romanized` is Latin letters.
+  `ja_reading` is kana only, at least one kana letter; `romanized` is Latin
+  letters, diacritics included (`Yūki`, `Chloé`), at least one.
 - What the character says aloud (`endings`, `catchphrases`, `examples` in
-  both languages) has no emoji and no markdown, and is in its language's
-  script; so are the level notes and `never_says` (a 2B model wrote the
-  Japanese section's notes in Korean in the live check, 5.1). A line in the
-  wrong script is named precisely ("it has Korean Hangul in it; write it
-  all in Japanese").
+  both languages) has no emoji or pictographic symbols (`⏰ ▶ © ‼`) and no
+  markdown (`**bold**`, `*narration*`, links, code, headings, bullets),
+  and is in its language's script; so are the level notes and
+  `never_says` (a 2B model wrote the Japanese section's notes in Korean in
+  the live check, 5.1). A line in the wrong script is named precisely ("it
+  has Korean Hangul in it; write it all in Japanese").
+- Japanese is not Chinese: Qwen-family models drift into Chinese, and
+  kanji alone would pass as Japanese. A character only Simplified Chinese
+  uses (`们 这 说 话 吗 ...`) is flagged in any Japanese field, and a
+  Japanese example line or note with five or more kanji and no kana reads
+  as Chinese (a Japanese sentence almost always has kana; a word such as
+  `悪口` or an idiom such as `一期一会` may be kanji alone).
 - A `mixed` level or politeness has its note.
 - Voice phrases contain no Hangul or kana.
 
@@ -263,8 +273,8 @@ dropped, missing ones filled empty, text trimmed (single-line text has its
 whitespace collapsed), numbers turned into text, a list written as one
 string split by lines (and, for lists that are not spoken lines, by commas
 and `、`), bullets and numbering removed, blanks and repeats dropped, lists
-cut to their maximum, and spoken lines stripped of emoji and of quotes
-wrapping the whole line. Enum values are read loosely: case, spaces and
+cut to their maximum, and spoken lines stripped of emoji (`‼` and `⁉`
+become `!!` and `!?`) and of quotes wrapping the whole line. Enum values are read loosely: case, spaces and
 hyphens, and synonyms such as `반말`, `polite`, `です・ます`, `タメ口`,
 `happy` (for `smile`). What cannot be fixed (an object where text belongs,
 an unknown enum value) becomes an issue.
