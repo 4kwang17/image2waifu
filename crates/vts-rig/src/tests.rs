@@ -221,10 +221,12 @@ fn the_nose_leads_the_plate_on_a_turn_and_the_back_hair_lags() {
     for sign in [1.0, -1.0] {
         let turned = pose(&rig, &[(param::ANGLE_X, 30.0 * sign)]);
         let dx = |id: &str| centroid(part_points(&rig, &turned, id))[0] - centroid(part_points(&rig, &rest, id))[0];
-        let (nose, face, eye, back) = (dx("nose"), dx("face"), dx("eye_L"), dx("hair_back"));
-        assert!(sign * face > 0.0, "the plate slides toward the turn");
-        assert!(sign * nose > sign * eye && sign * eye > sign * face, "nose {nose}, eye {eye}, face {face}");
-        assert!(sign * back > 0.0 && sign * back < sign * face, "back hair {back}, face {face}");
+        let (nose, face, mouth, back) = (dx("nose"), dx("face"), dx("mouth"), dx("hair_back"));
+        assert!(sign * face > 0.0, "the plate turns toward the turn");
+        assert!(sign * nose > sign * mouth && sign * mouth > sign * face, "nose {nose}, mouth {mouth}, face {face}");
+        // The back hair sits behind the centre: it moves the other way, the
+        // upper body's follow aside, so less than the face.
+        assert!(sign * back < 0.5 * sign * face, "back hair {back}, face {face}");
     }
     let up = pose(&rig, &[(param::ANGLE_Y, 30.0)]);
     let dy = |id: &str| centroid(part_points(&rig, &up, id))[1] - centroid(part_points(&rig, &rest, id))[1];
@@ -302,50 +304,42 @@ fn a_roll_turns_the_head_14_degrees_about_the_chin_and_the_hair_hangs() {
 }
 
 #[test]
-fn a_turn_slides_each_feature_by_its_depth() {
-    let Rigged { model, report } = rigged(&full_set());
+fn a_turn_moves_each_part_by_its_family_field_as_the_engine_evaluates_it() {
+    // The turn warps' lattices lie on their families' grids, so the engine
+    // moves every vertex by exactly `Turn::field` (which the frame pin
+    // inverts), plus the upper body's rigid follow, the same for all.
+    let set = full_set();
+    let Rigged { model, .. } = rigged(&set);
     let rig = Rig::new(model).unwrap();
-    let hh = report.measurements["hh"];
+    let mut dropped = Vec::new();
+    let layers = measure::Layers::collect(&set, &mut dropped).unwrap();
+    let m = measure::Measure::new(&layers).unwrap();
+    let turn = turn::Turn::new(&m);
     let rest = pose(&rig, &[]);
-    let turned = pose(&rig, &[(param::ANGLE_X, 30.0)]);
-    // The body follows the head's turn by 0.3 of its 0.10 hh slide.
-    let follow = 0.03 * hh;
-    // The fields are sampled on the warps' lattices: exact where they are
-    // affine (the eyes, the nose), within the lattice's sampling of the
-    // jaw's smoothstep on the face (two cells span it: 0.8 px at the chin).
-    let moves = |id: &str, want: &dyn Fn([f32; 2]) -> [f32; 2]| {
-        let tol = if id == "face" { 1.0 } else { 0.05 };
-        for (r, q) in part_points(&rig, &rest, id).iter().zip(part_points(&rig, &turned, id)) {
-            let w = want(*r);
-            assert!((q[0] - r[0] - w[0]).abs() < tol && (q[1] - r[1] - w[1]).abs() < tol, "{id}: {r:?} -> {q:?}");
+    let families = [
+        ("face", turn::Family::Face),
+        ("blush_L", turn::Family::Face),
+        ("eye_L", turn::Family::Eye(Side::Left)),
+        ("iris_R", turn::Family::Eye(Side::Right)),
+        ("brow_R", turn::Family::Brow(Side::Right)),
+        ("nose", turn::Family::Nose),
+        ("mouth", turn::Family::Mouth),
+        ("hair_front", turn::Family::HairFront),
+    ];
+    for (a, b) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 1.0)] {
+        let turned = pose(&rig, &[(param::ANGLE_X, 30.0 * a), (param::ANGLE_Y, 30.0 * b)]);
+        let mut follow: Option<[f32; 2]> = None;
+        for (id, fam) in families {
+            for (r, q) in part_points(&rig, &rest, id).iter().zip(part_points(&rig, &turned, id)) {
+                let f = turn.field(fam, *r, a, b);
+                let u = [q[0] - r[0] - f[0], q[1] - r[1] - f[1]];
+                let first = *follow.get_or_insert(u);
+                assert!(
+                    (u[0] - first[0]).abs() < 0.02 && (u[1] - first[1]).abs() < 0.02,
+                    "{id} at ({a}, {b}): {r:?} -> {q:?}, field {f:?}, follow {u:?} vs {first:?}"
+                );
+            }
         }
-    };
-    // Turning toward the viewer's right, eye_L (centre x 245) is far: it
-    // slides 0.21 hh and narrows to 0.8 of its width about its centre; the
-    // near eye_R (centre x 155) slides 0.23 hh and widens to 1.1.
-    moves("eye_L", &|p| [0.21 * hh - 0.2 * (p[0] - 245.0) + follow, 0.0]);
-    moves("eye_R", &|p| [0.23 * hh + 0.1 * (p[0] - 155.0) + follow, 0.0]);
-    // The nose slides 0.32 hh and its tip swings 6° to the far side about
-    // the top of its box (x 200, y 235).
-    moves("nose", &|p| {
-        let o = geom::rotation_offset(p, [200.0, 235.0], -6.0);
-        [0.32 * hh + o[0] + follow, o[1]]
-    });
-    // The face plate slides 0.12 hh above the mouth row, its jaw leading by
-    // up to 0.10 hh at the chin.
-    let chin = report.measurements["chin_y"];
-    let mouth_y = report.measurements["mouth_y"];
-    moves("face", &|p| [(0.12 + 0.10 * geom::smoothstep(mouth_y, chin, p[1])) * hh + follow, 0.0]);
-    // Looking down drops the eyes 0.2175 hh, the nose 0.2775, the plate
-    // 0.18 at its top easing to 0.135 at the chin.
-    let down = pose(&rig, &[(param::ANGLE_Y, -30.0)]);
-    let drop = |id: &str| centroid(part_points(&rig, &down, id))[1] - centroid(part_points(&rig, &rest, id))[1];
-    assert!((drop("eye_L") - 0.2175 * hh).abs() < 0.05, "{}", drop("eye_L"));
-    assert!((drop("nose") - 0.2775 * hh).abs() < 0.05, "{}", drop("nose"));
-    let face_top = report.measurements["face_top"];
-    for (r, q) in part_points(&rig, &rest, "face").iter().zip(part_points(&rig, &down, "face")) {
-        let t = ((r[1] - face_top) / (chin - face_top)).clamp(0.0, 1.0);
-        assert!((q[1] - r[1] - (0.18 + (0.135 - 0.18) * t) * hh).abs() < 0.3, "{r:?} -> {q:?}");
     }
 }
 
@@ -1074,7 +1068,8 @@ fn the_fold_check_reports_collapse_and_skips_intended_closures() {
     let found = checks::fold_check(&rig, &closes);
     let line = |id: &str| found.folds.iter().find(|f| f.starts_with(&format!("{id}: "))).cloned();
     let nose = line("nose").expect("the nose collapses");
-    assert!(nose.contains("collapses to 0.05"), "{nose}");
+    // 0.05 by the squeeze, less where the turn's projection narrows it too.
+    assert!(nose.contains("collapses to 0.0"), "{nose}");
     // A flip in an open eye is reported; the whites, lower lashes and the
     // mouth interior closing by design are not, though they would be.
     assert!(line("eye_R").is_some_and(|l| l.contains("flips")), "{:?}", found.folds);

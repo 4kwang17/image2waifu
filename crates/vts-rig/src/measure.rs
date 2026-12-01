@@ -13,8 +13,8 @@ use vts_layers::{LayerSet, Role, Side};
 use crate::RigError;
 use crate::geom::Bounds;
 use crate::profile::{
-    CHIN_BAND, CROP_ALPHA, IRIS_FALLBACK, MIN_FACE_PX, OPAQUE_ALPHA, SHOULDER_FALLBACK, SHOULDER_SPAN,
-    SIDE_ROOT_FALLBACK,
+    CHIN_BAND, CROP_ALPHA, HEAD_DEPTH, HEAD_EAR_CLEAR, HEAD_HEIGHT, HEAD_WIDTH, IRIS_FALLBACK, MIN_FACE_PX,
+    OPAQUE_ALPHA, SHOULDER_FALLBACK, SHOULDER_SPAN, SIDE_ROOT_FALLBACK,
 };
 use crate::raster::{alpha_box, luma};
 
@@ -115,6 +115,15 @@ impl<'a> Layers<'a> {
     }
 }
 
+/// The head ellipsoid the turn projects onto (3.5): centre and semi-axes on
+/// the canvas, and its depth at the centre, pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Head {
+    pub c: [f32; 2],
+    pub r: [f32; 2],
+    pub depth: f32,
+}
+
 /// The measurements of 3.2.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Measure {
@@ -146,6 +155,9 @@ pub(crate) struct Measure {
     pub shoulder_y: f32,
     /// Where each side lock leaves the bangs.
     pub root_y: [Option<f32>; 2],
+    /// Half the face's widest row above the ears.
+    pub head_half_w: f32,
+    pub head: Head,
 }
 
 impl Measure {
@@ -185,6 +197,17 @@ impl Measure {
         };
         let shoulder_y =
             layers.get(Role::Body).and_then(|l| shoulder(l.img, l.crop, SHOULDER_SPAN * face_w)).unwrap_or(fallback);
+        // The head: the face's widest row above the ears (a face too short
+        // for that band falls back to most of its box), centred between its
+        // top and the chin.
+        let band_bottom = eye_y - HEAD_EAR_CLEAR * hh;
+        let head_half_w = widest_row(face_layer.img, face, face.y0, band_bottom).unwrap_or(0.8 * face_w) / 2.0;
+        let span = (chin_y - face.y0).max(hh);
+        let head = Head {
+            c: [axis_x, chin_y - span / 2.0],
+            r: [HEAD_WIDTH * head_half_w, HEAD_HEIGHT * span / 2.0],
+            depth: HEAD_DEPTH * head_half_w,
+        };
         let hair_front = layers.get(Role::HairFront);
         let root_y = Side::BOTH.map(|s| {
             layers.get(Role::HairSide(s)).map(|lock| {
@@ -213,6 +236,8 @@ impl Measure {
             body,
             shoulder_y,
             root_y,
+            head_half_w,
+            head,
         })
     }
 
@@ -243,6 +268,11 @@ impl Measure {
             ("eye_R_h", self.eye[1].h()),
             ("iris_L_w", self.iris_w[0]),
             ("iris_R_w", self.iris_w[1]),
+            ("head_half_w", self.head_half_w),
+            ("head_cy", self.head.c[1]),
+            ("head_rx", self.head.r[0]),
+            ("head_ry", self.head.r[1]),
+            ("head_depth", self.head.depth),
         ];
         if let Some(n) = self.nose {
             out.extend([("nose_x", n.cx()), ("nose_top", n.y0), ("nose_w", n.w()), ("nose_h", n.h())]);
@@ -390,6 +420,20 @@ fn chin(img: &RgbaImage, face: Bounds, axis_x: f32, band: f32) -> Option<f32> {
     let x1 = ((axis_x + band).ceil().max(0.0) as u32).min(img.width().saturating_sub(1));
     let (y0, y1) = (face.y0 as u32, face.y1 as u32);
     (y0..y1).rev().find(|&y| (x0..=x1).any(|x| opaque(img, x, y))).map(|y| y as f32 + 1.0)
+}
+
+/// The widest span, leftmost to rightmost opaque pixel, of the rows of
+/// `img` from `top` to `bottom` within `face`'s columns; `None` when no row
+/// there has one.
+fn widest_row(img: &RgbaImage, face: Bounds, top: f32, bottom: f32) -> Option<f32> {
+    let (x0, x1) = (face.x0 as u32, (face.x1 as u32).min(img.width()));
+    let rows = top.max(0.0) as u32..(bottom.min(img.height() as f32).max(0.0) as u32);
+    rows.filter_map(|y| {
+        let left = (x0..x1).find(|&x| opaque(img, x, y))?;
+        let right = (x0..x1).rev().find(|&x| opaque(img, x, y))?;
+        Some((right + 1 - left) as f32)
+    })
+    .reduce(f32::max)
 }
 
 /// The top edge of the first body row whose opaque span exceeds `span`.

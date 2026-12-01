@@ -13,7 +13,7 @@
 //! | `atlas` | 3.3 | sprites packed into aligned, gapped pages; UVs |
 //! | `parts` | 3.3, 3.6 | one part per layer, with its motions and masks |
 //! | `motions` | 3.5, 3.6 | blink, gaze, brows, mouth, blush, sway, hang |
-//! | `turn` | 3.5 | turn and nod parallax per feature family |
+//! | `turn` | 3.5 | turn and nod as a pseudo-3D projection onto the head |
 //! | `body` | 3.7 | body and breath, stated once for warp and head |
 //! | `deformers` | 3.4 | the tree and each warp's covering rect |
 //! | `physics` | 3.7 | hair springs |
@@ -138,8 +138,7 @@ pub fn rig(layers: &LayerSet, options: &Options) -> Result<Rigged, RigError> {
     report.measurements = m.entries().into_iter().collect();
     report.warnings = inspect::warnings(&set, &m);
 
-    let brows = Side::BOTH.map(|s| set.get(Role::Brow(s)).map(|l| l.lbox));
-    let turn = turn::Turn::new(&m, brows);
+    let turn = turn::Turn::new(&m);
     // A body layer always meshes: its crop box holds paint.
     let has_body = set.has(Role::Body);
     let context = parts::Context { layers: &set, m: &m, turn: &turn, has_body };

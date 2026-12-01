@@ -30,9 +30,9 @@ use crate::turn::{Family, Turn};
 /// The turn warp is inverted by fixed-point iteration until a step moves
 /// less than this many pixels, ...
 const UNHEAD_STEP: f32 = 1e-3;
-/// ... or after this many steps (the fields' gradients are at most about
-/// 0.63, so 24 steps shrink the error by 1e-5).
-const UNHEAD_MAX_STEPS: usize = 32;
+/// ... or after this many steps (the turn fields' gradients stay below
+/// about 0.7, so 64 steps shrink any error by 1e-10).
+const UNHEAD_MAX_STEPS: usize = 64;
 
 /// The head chain of one hair part and the body it should rest on.
 pub(crate) struct Pin<'a> {
@@ -135,12 +135,13 @@ impl Pin<'_> {
         let r = rotate_about([q[0] - offset[0], q[1] - offset[1]], pivot, -angle);
         // head: about the chin.
         let s = rotate_about(r, [m.axis_x, m.chin_y], -pose.get(param::ANGLE_Z) / 30.0 * head_roll(self.has_body));
-        // The turn warp: p + field(p) = s, by fixed-point iteration (the
-        // field's gradient is below 1), until it settles.
+        // The turn warp, as the engine evaluates it (its lattice lies on
+        // the family's grid): p + field(p) = s, by fixed-point iteration
+        // (the field's gradient is below 1), until it settles.
         let (a, b) = (pose.get(param::ANGLE_X) / 30.0, pose.get(param::ANGLE_Y) / 30.0);
         let mut p = s;
         for _ in 0..UNHEAD_MAX_STEPS {
-            let f = self.turn.offset(self.family, p, a, b);
+            let f = self.turn.field(self.family, p, a, b);
             let next = [s[0] - f[0], s[1] - f[1]];
             let step = (next[0] - p[0]).abs().max((next[1] - p[1]).abs());
             p = next;
@@ -155,7 +156,7 @@ impl Pin<'_> {
     fn head(&self, p: [f32; 2], pose: &Pose) -> [f32; 2] {
         let m = self.m;
         let (a, b) = (pose.get(param::ANGLE_X) / 30.0, pose.get(param::ANGLE_Y) / 30.0);
-        let f = self.turn.offset(self.family, p, a, b);
+        let f = self.turn.field(self.family, p, a, b);
         let s = rotate_about(
             [p[0] + f[0], p[1] + f[1]],
             [m.axis_x, m.chin_y],
@@ -346,7 +347,7 @@ mod tests {
         let mut dropped = Vec::new();
         let layers = Layers::collect(&set, &mut dropped).unwrap();
         let m = Measure::new(&layers).unwrap();
-        let turn = Turn::new(&m, [None, None]);
+        let turn = Turn::new(&m);
         let pin = Pin { m: &m, turn: &turn, family: Family::HairFront, has_body: true };
         let mut worst = 0.0f32;
         for ax in [-30.0, 30.0] {

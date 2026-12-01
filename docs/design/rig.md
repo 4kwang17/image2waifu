@@ -649,15 +649,15 @@ Deformers, parents first:
 body_warp       warp      root        members: body, arm_L/R          body motion (3.7)                     [body]
 upper_body      rotation  root        pivot (axis_x, H)               carries everything above the neck (3.7)
 └ head          rotation  upper_body  pivot (axis_x, chin_y)          AngleZ roll (3.5)
-  ├ face_turn        warp  head       members: face, blush_L/R                cells hh/6 (4..12)
-  ├ eye_L_turn       warp  head       members: eye_L, iris_L, lash_lower_L, lash_L   hh/8 (2..8)
-  ├ eye_R_turn       warp  head       members: eye_R, iris_R, lash_lower_R, lash_R   hh/8 (2..8)
-  ├ brow_L_turn      warp  head       members: brow_L                         2 × 2
-  ├ brow_R_turn      warp  head       members: brow_R                         2 × 2
-  ├ nose_turn        warp  head       members: nose                           2 × 2
-  ├ mouth_turn       warp  head       members: mouth_inner, mouth             3 × 2
-  ├ hair_front_turn  warp  head       members: hair_front, hair_side_L/R      hh/6 (3..12)
-  └ hair_back_turn   warp  head       members: hair_back                      hh/4 (3..10)
+  ├ face_turn        warp  head       members: face, blush_L/R                grid hh/10
+  ├ eye_L_turn       warp  head       members: eye_L, iris_L, lash_lower_L, lash_L   hh/16
+  ├ eye_R_turn       warp  head       members: eye_R, iris_R, lash_lower_R, lash_R   hh/16
+  ├ brow_L_turn      warp  head       members: brow_L                         hh/12
+  ├ brow_R_turn      warp  head       members: brow_R                         hh/12
+  ├ nose_turn        warp  head       members: nose                           hh/16
+  ├ mouth_turn       warp  head       members: mouth_inner, mouth             hh/16
+  ├ hair_front_turn  warp  head       members: hair_front, hair_side_L/R      hh/8
+  └ hair_back_turn   warp  head       members: hair_back                      hh/3
 ```
 
 (`H` is the canvas height.) The head does **not** hang from `body_warp`: the
@@ -675,14 +675,20 @@ for every member vertex `(x, y)`, the box
 `[x + Σₘ minₖ dx, x + Σₘ maxₖ dx] × [y + Σₘ minₖ dy, y + Σₘ maxₖ dy]` (sum
 over the vertex's morphs `m`, min/max over each morph's keys `k`); then grown
 by `0.05·hh`. So no child point is ever outside its warp, whatever the
-parameter combination. A lattice has
-`cols = clamp(⌈rect.width / cell⌉, min, max)` columns, likewise rows.
+parameter combination. `body_warp` has
+`cols = clamp(⌈rect.width / cell⌉, min, max)` columns, likewise rows. A
+turn warp's lattice lies on its family's grid (3.5): lines through the
+head's centre, `cell` apart (the table's `hh/k`, coarser if the canvas
+would need more than 160 cells across twice its larger side), and its rect
+grows outward to whole cells of it, so its control points are grid points.
 
 **Turn keys.** Every `*_turn` warp carries one 2D morph: axes `AngleX` stops
 `[-30, 0, 30]` and `AngleY` stops `[-30, 0, 30]`; key `i + 3j` (i over X, j
-over Y) holds, for each control point `p`, `turn(p, X[i]) + nod(p, Y[j])`
-from 3.5. Key 4 (rest) is zero. The fields are linear on each side of rest
-and the turn and nod add, so the 9 keys carry them exactly.
+over Y) holds, for each control point `p`, the projection offset of 3.5 at
+`a = X[i]/30`, `b = Y[j]/30`, the corners turning and pitching together.
+Key 4 (rest) is zero. Between keys the engine blends linearly, a chord of
+the rotation's arc (at half a turn a point 180 px from the axis lands
+about 4 px inside the arc), which does not show.
 
 **Stops.** Every morph whose parameter rests inside its range uses a stop at
 the rest value with an all-zero key (e.g. `[-10, 0, 10]`): a rotation's
@@ -691,37 +697,72 @@ at rest.
 
 ### 3.5 Head turn, nod and roll
 
-A turn is parallax, not a reshaped face: the face plate slides, features in
-front of it lead it by their depth, the front hair rides the face, the back
-hair (the far side of the head) follows a little. Let `a = AngleX/30` and
-`b = AngleY/30`, each `−1, 0` or `1` at a key; `σ = sign(a)`. "Far" is the
-side the head turns toward: a feature with centre `cx` is far when
-`σ·(cx − axis_x) > 0`. `smoothstep(e0, e1, y) = s²(3 − 2s)` with
-`s = clamp((y − e0)/(e1 − e0), 0, 1)` (`e0 > e1` allowed).
+*(Revised after the first visual review: v1's turn was translation
+parallax, the plate sliding `0.12·hh` with every feature sliding over it by
+its depth; the user found turns and nods flat, since the face's outline
+never changed.)* A turn is a pseudo-3D projection, this design's own. The
+head is an ellipsoid fitted to the face; each turn warp's control points
+are lifted onto their family's surface, rotated, and projected back
+orthographically, and that projection, less the rest point, is the key's
+offset (`turn.rs`).
 
-`turn(p, X) = (a · T(p) · hh, 0)` plus the extras below; `nod(p, Y) =
-(0, U(p)·hh)` when `b = 1` (looking up; negative is up), `(0, D(p)·hh)` when
-`b = −1`, zero at `b = 0`.
+**The head.** `half_w` is half the face's widest opaque row (leftmost to
+rightmost pixel of alpha ≥ 128) from its top down to `0.25·hh` above the
+eye row, where ears usually start (silver 184 px, the sample 182.5; without
+such rows `0.4·face_w`). The ellipse is centred at `axis_x` midway between
+the face's top and the chin, with semi-axes `R_x = 1.1·half_w` and
+`R_y = 1.15·(chin_y − face_top)/2` (span at least `hh`), so the face's own
+edges sit inside its rim, where the surface still has depth; its depth at
+the centre is `R_z = 0.8·half_w`. For a point `p`, `(u, v)` are its offsets
+from the centre over the semi-axes and `r = √(u² + v²)`.
 
-| family | `T` | `U` (look up) | `D` (look down) | extra on the turn |
-|---|---|---|---|---|
-| face plate | `0.12 + 0.10·smoothstep(mouth_y, chin_y, y)` | `−0.10` | `0.18 + (0.135 − 0.18)·t`, `t = clamp((y − face_top)/(chin_y − face_top), 0, 1)` | — |
-| eye | `0.21` far, `0.23` near | `−0.16` | `0.2175` | `dx += |a|·(k − 1)·(x − cx_eye)`, `k = 0.8` far, `1.1` near |
-| brow | `0.21` far, `0.23` near | `−0.16` | `0.2175` | — |
-| nose | `0.32` | `−0.22` | `0.2775` | rotation by `θ = −6°·a` about `(nose_at.x, nose_top)`: the tip swings to the far side |
-| mouth | `0.22` | `−0.16` | `0.2175` | — |
-| hair_front | `0.12 − 0.084·smoothstep(inner, outer, |x − axis_x|)` (`0.12` if `outer ≤ inner`) | `y ≥ face_top`: `−0.10`; above: `−0.10 + 0.05·c` | `y ≥ face_top`: `0.18`; above: `0.18 − 0.126·c` | — |
-| hair_back | `0.036` | `−0.03` | `0.054` | — |
+**The surface.** `z(p) = R_z·g(r)`, `g` a sphere `√(1 − r²)` out to
+`r = 0.8`, then a cubic easing to 0 with a level tangent at `r = 1.3`. A
+sphere's slope grows without bound at its rim, where the turned far side
+folds over itself; the easing keeps the slope under 1.6 (the far side
+keeps 0.4 of its width at a full turn) and meets the flat outside
+smoothly. Past `r = 1.3` a point moves as the point where its ray from the
+centre meets the `r = 1.3` ellipse does, at depth 0: the field stays
+bounded and smooth however far a lattice reaches (bangs falling to the
+shoulders do not shrink toward the head).
 
-Here `mouth_y = mouth_c.y` (with a chin measured at or above it, a
-degenerate face, the plate gets no jaw lead rather than a reversed ramp that
-made the forehead lead), `inner` is the larger distance from `axis_x` to
-an eye box's outer edge, `outer` half the `hair_front` crop width, and
-`c = smoothstep(face_top, hair_top, y)` with `hair_top` the top of the
-`hair_front` crop (the cap eases from the plate's motion to its own). A
-transition squeezed into too little room would fold the lattice, so
-`T = 0.12` everywhere when `outer − inner < 0.2·hh`, and `c = 0` everywhere
-when `face_top − hair_top < 0.15·hh`.
+**Families** (depths in shares of `R_z`):
+
+| warp | surface |
+|---|---|
+| `face_turn` | the surface |
+| `eye_*_turn` | the surface `+ 0.03` |
+| `brow_*_turn` | `+ 0.06` (the brow ridge) |
+| `mouth_turn` | `+ 0.05` |
+| `nose_turn` | `+ 0.08` at the top of the nose box, rising (smoothstep) to `+ 0.25` at its bottom: the tip leads the bridge |
+| `hair_front_turn` | `1.15·z(p)`: over the forehead the bangs ride in front of it and lead it; beside the cheeks, where the surface has turned away, a lock moves as the cheek's edge does *(revised: on a 10 % larger ellipse the locks led the cheeks' edges and slid over the near cheek)* |
+| `hair_back_turn` | every point moves as the point `0.15·R_z` behind the centre does: the other way from the face, the same everywhere |
+
+**The rotation.** With `a = AngleX/30` and `b = AngleY/30` at a key, yaw
+`θ = 25°·a` and pitch `φ = 15°·b` (the angles the picture shows, not the
+parameter's 30; tuned by eye). A point at `(x, y, z)` from the centre
+pitches first, `y₁ = y·cos φ − z·sin φ`, `z₁ = y·sin φ + z·cos φ` (a
+positive pitch raises the front), then turns, `x₂ = x·cos θ + z₁·sin θ` (a
+positive yaw carries the front to the viewer's right), and lands at
+`(x₂, y₁)`. So at a turn the front moves most, the near half of the face
+widens and the far half narrows (the far eye to about 0.75 of its width,
+the near one to 1.07), the face's outline moves with the surface under it,
+the near side uncovers the hair behind it, and the nose leads; at a nod the
+features shift on the sphere while the forehead and the chin foreshorten.
+On silver at `AngleX 30` the face's centre moves 61 px, its far edge 13 px
+and the nose 75 px (v1: 23, 23 and 62).
+
+**Lattices.** Every turn warp's lattice lies on its family's grid (3.4), so
+the field the engine evaluates, bilinear between control points that are
+grid points, is known before the warp's rect is: `Turn::field` is that
+field, and the frame pin below inverts it exactly (it inverted the
+analytic field before, about 0.6 px off on bangs). The grids are fine
+where the surface curves (the face `hh/10`, about 25 × 25 cells; the bangs
+`hh/8`) and on small features (`hh/16`), coarse on the even back hair. A
+test checks that no key of any family, alone or blended halfway with its
+neighbours, leaves a lattice cell under 0.2 of its area out to 600 px from
+the centre, and the fold check (3.9) finds no fold in any part of either
+real set.
 
 **Roll.** `head` carries a rotation morph on `AngleZ`, stops `[-30, 0, 30]`,
 angles `−R, 0, R` with `R = 12.8°` with a body (`upper_body` adds the other
@@ -749,10 +790,11 @@ that blend it from its own motion to the body's. At a pose, the part alone
 would take a vertex at `p` to `f = p + h + d`, `h` its hang above (about its
 own pivot: a lock still turns about its root) and `d` its sway (3.6). The
 pin takes it to `f + share(y)·(C⁻¹(B(p) + d) − f)`, where `C` is the part's
-head chain at that pose (its turn warp's field, the head roll,
-`upper_body`), inverted exactly for the rotations and by fixed-point
-iteration for the warp (until a step moves under 0.001 px; four fixed steps
-left 1.4 px on the bangs' steepest field), and `B` is where `body_warp`
+head chain at that pose (its turn warp's field as the engine evaluates it,
+`Turn::field`; the head roll; `upper_body`), inverted exactly for the
+rotations and by fixed-point iteration for the warp (until a step moves
+under 0.001 px, at most 64 steps; the fields' gradients stay under about
+0.7; four fixed steps left 1.4 px on v1's steepest bangs field), and `B` is where `body_warp`
 takes `p` (its row weight `w(y)` to the crop's bottom; without a body,
 nowhere). The sway is added in the world, so a swaying cut edge slides along
 the frame instead of tipping up with the roll. `share =
@@ -1001,7 +1043,12 @@ sides.
   whites, the face) keep their base opacity.
 - Tests: synthetic layer sets (rectangles, as in `vts-layers`'s See-through
   tests) for each rule above (the white collapses at `EyeOpen 0`; the nose
-  moves more than the plate at `AngleX 30`; physics outputs exist; every child
+  moves more than the plate at `AngleX 30`; the projection is the identity
+  at rest, mirrors left and right, narrows the far half and widens the near
+  one, keeps a lock beside a cheek with the cheek, foreshortens on a nod,
+  stays bounded far away and folds no lattice cell at any key or halfway
+  between; the engine moves every head part by exactly `Turn::field`;
+  physics outputs exist; every child
   point lies inside its warp at every key; frame-cut back hair, bangs and
   locks stay on the frame, with and without a body, between keys and at
   every pair of motions, hair cut by a side never moves in from it, a cut
@@ -1389,9 +1436,7 @@ Frame cuts beyond hair (3.5): a side hold for a body and arms cut by a side
 of the frame (silver's body moves in from its right edge by about 20 px at
 `BodyAngleX ±10` and 49 px with every angle at its extreme), and a hold for
 parts cut by the canvas top (tall hair, an ahoge or a hat; looking down
-moves the plate 0.18 hh). The pin inverts the turn warps' analytic fields,
-not the bilinear lattices the engine evaluates (exact on the back hair's
-constant field; about 0.6 px on bangs cut by the bottom).
+moves the plate 0.18 hh).
 
 Layer mapping (3.1): nose or mouth shading that See-through also left baked
 into `face.png` makes the matte fade the feature there, so the shading stays

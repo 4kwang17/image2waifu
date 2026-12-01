@@ -15,9 +15,9 @@ use crate::geom::{Bounds, cells_for};
 use crate::measure::Measure;
 use crate::motions::axis;
 use crate::parts::{PartBuild, WarpId};
-use crate::profile::{HEAD_STOPS, Lattice, WARP_GROW, head_roll};
+use crate::profile::{BODY_WARP, HEAD_STOPS, Lattice, WARP_GROW, head_roll};
 use crate::report::WarpSummary;
-use crate::turn::Turn;
+use crate::turn::{Grid, Turn};
 
 pub(crate) const UPPER_BODY: &str = "upper_body";
 pub(crate) const HEAD: &str = "head";
@@ -59,7 +59,9 @@ pub(crate) struct Tree {
 pub(crate) fn build(parts: &[PartBuild], m: &Measure, turn: &Turn, has_body: bool) -> Tree {
     let mut tree = Tree { deformers: Vec::new(), warps: Vec::new() };
     if has_body {
-        tree.warp(WarpId::BodyWarp, None, parts, m, |points| body::body_warp_morphs(m, points));
+        tree.warp(WarpId::BodyWarp, None, parts, m, Layout::Cells(BODY_WARP), |points| {
+            body::body_warp_morphs(m, points)
+        });
     }
     tree.deformers.push(Deformer::Rotation(RotationDeformer {
         id: UPPER_BODY.to_owned(),
@@ -82,9 +84,16 @@ pub(crate) fn build(parts: &[PartBuild], m: &Measure, turn: &Turn, has_body: boo
     }));
     for id in WarpId::TURNS {
         let family = id.family().expect("head warps have a family");
-        tree.warp(id, Some(HEAD), parts, m, |points| vec![turn.morph(family, points)]);
+        tree.warp(id, Some(HEAD), parts, m, Layout::Grid(turn.grid(family)), |points| vec![turn.morph(family, points)]);
     }
     tree
+}
+
+/// How a warp's lattice is cut: about so many cells per `hh` over its rect,
+/// or on a fixed grid (its rect grown to whole cells of it).
+enum Layout {
+    Cells(Lattice),
+    Grid(Grid),
 }
 
 impl Tree {
@@ -95,17 +104,25 @@ impl Tree {
         parent: Option<&str>,
         parts: &[PartBuild],
         m: &Measure,
+        layout: Layout,
         morphs: impl FnOnce(&[[f32; 2]]) -> Vec<Morph>,
     ) {
         let Some(rect) = parts.iter().filter(|p| p.warp == id).map(reach).reduce(Bounds::union) else {
             return;
         };
-        let rect = rect.grow(WARP_GROW * m.hh);
-        let (cols, rows) = match id.lattice() {
-            Lattice::Fixed(c, r) => (c, r),
-            Lattice::ByHead(cells) => {
+        let mut rect = rect.grow(WARP_GROW * m.hh);
+        let (cols, rows) = match layout {
+            Layout::Cells(Lattice::Fixed(c, r)) => (c, r),
+            Layout::Cells(Lattice::ByHead(cells)) => {
                 let cell = m.hh / cells.per_hh;
                 (cells_for(rect.w(), cell, cells.min, cells.max), cells_for(rect.h(), cell, cells.min, cells.max))
+            }
+            Layout::Grid(grid) => {
+                // Whole cells of the grid, so the control points sit on it.
+                let (x0, cols) = grid.span(0, rect.x0, rect.x1);
+                let (y0, rows) = grid.span(1, rect.y0, rect.y1);
+                rect = Bounds::new(x0, y0, x0 + f32::from(cols) * grid.cell, y0 + f32::from(rows) * grid.cell);
+                (cols, rows)
             }
         };
         let mut warp = WarpDeformer {

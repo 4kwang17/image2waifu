@@ -13,11 +13,10 @@ use crate::mesh::{self, GridMesh};
 use crate::motions;
 use crate::pin::{Own, Pin};
 use crate::profile::{
-    BODY_CELLS, BODY_WARP, BROW_TURN, CROP_ALPHA, Cells, EYE_TURN, FACE_CELLS, FACE_TURN, FEATURE_CELLS,
-    FRAME_SIDE_BAND, HAIR_BACK_CELLS, HAIR_BACK_HANG, HAIR_BACK_TURN, HAIR_FRONT_CELLS, HAIR_FRONT_TURN,
-    HAIR_SIDE_CELLS, HAIR_SIDE_HANG, Lattice, MOUTH_INNER_MIX, MOUTH_INNER_ROWS, MOUTH_INNER_TINT, MOUTH_OPEN_HEIGHT,
-    MOUTH_OPEN_MAX, MOUTH_TONGUE, MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX, MOUTH_TONGUE_RADII, MOUTH_TOP_BAND,
-    MOUTH_TOP_SHADE, MOUTH_TURN, MOUTH_UPPER_SHARE, NOSE_TURN, OPAQUE_ALPHA, ROLL_DEG, SIDE_HANG_BAND,
+    BODY_CELLS, CROP_ALPHA, Cells, FACE_CELLS, FEATURE_CELLS, FRAME_SIDE_BAND, HAIR_BACK_CELLS, HAIR_BACK_HANG,
+    HAIR_FRONT_CELLS, HAIR_SIDE_CELLS, HAIR_SIDE_HANG, MOUTH_INNER_MIX, MOUTH_INNER_ROWS, MOUTH_INNER_TINT,
+    MOUTH_OPEN_HEIGHT, MOUTH_OPEN_MAX, MOUTH_TONGUE, MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX, MOUTH_TONGUE_RADII,
+    MOUTH_TOP_BAND, MOUTH_TOP_SHADE, MOUTH_UPPER_SHARE, OPAQUE_ALPHA, ROLL_DEG, SIDE_HANG_BAND,
 };
 use crate::raster::{self, Coverage, luma};
 use crate::turn::{Family, Turn};
@@ -61,19 +60,6 @@ impl WarpId {
             WarpId::MouthTurn => "mouth_turn",
             WarpId::HairFrontTurn => "hair_front_turn",
             WarpId::HairBackTurn => "hair_back_turn",
-        }
-    }
-
-    pub fn lattice(self) -> Lattice {
-        match self {
-            WarpId::BodyWarp => BODY_WARP,
-            WarpId::FaceTurn => FACE_TURN,
-            WarpId::EyeTurn(_) => EYE_TURN,
-            WarpId::BrowTurn(_) => BROW_TURN,
-            WarpId::NoseTurn => NOSE_TURN,
-            WarpId::MouthTurn => MOUTH_TURN,
-            WarpId::HairFrontTurn => HAIR_FRONT_TURN,
-            WarpId::HairBackTurn => HAIR_BACK_TURN,
         }
     }
 

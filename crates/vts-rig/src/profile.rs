@@ -87,63 +87,64 @@ pub enum Lattice {
 }
 
 pub const BODY_WARP: Lattice = Lattice::ByHead(cells(4.0, 2, 8));
-pub const FACE_TURN: Lattice = Lattice::ByHead(cells(6.0, 4, 12));
-pub const EYE_TURN: Lattice = Lattice::ByHead(cells(8.0, 2, 8));
-pub const BROW_TURN: Lattice = Lattice::Fixed(2, 2);
-pub const NOSE_TURN: Lattice = Lattice::Fixed(2, 2);
-pub const MOUTH_TURN: Lattice = Lattice::Fixed(3, 2);
-pub const HAIR_FRONT_TURN: Lattice = Lattice::ByHead(cells(6.0, 3, 12));
-pub const HAIR_BACK_TURN: Lattice = Lattice::ByHead(cells(4.0, 3, 10));
 
 // --- 3.5 head turn, nod and roll -------------------------------------------
 
 /// `AngleX` / `AngleY` / `AngleZ` stops of every turn, nod and roll morph.
 pub const HEAD_STOPS: [f32; 3] = [-30.0, 0.0, 30.0];
 
-/// One parallax family at the head's extremes, hh: `turn` along `AngleX`
-/// (far and near side), `up` at `AngleY` +30, `down` at -30 (screen y,
-/// + down).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Depth {
-    pub far: f32,
-    pub near: f32,
-    pub up: f32,
-    pub down: f32,
-}
-
-/// The face plate slides `FACE_SLIDE`, its jaw (from the mouth row to the
-/// chin) leading by up to `FACE_CHIN_LEAD`.
-pub const FACE_SLIDE: f32 = 0.12;
-pub const FACE_CHIN_LEAD: f32 = 0.10;
-pub const FACE_UP: f32 = -0.10;
-/// Looking down, the plate's top drops this far and its chin `FACE_DOWN_CHIN`.
-pub const FACE_DOWN_TOP: f32 = 0.18;
-pub const FACE_DOWN_CHIN: f32 = 0.135;
-pub const EYE: Depth = Depth { far: 0.21, near: 0.23, up: -0.16, down: 0.2175 };
-/// At a full turn the far eye narrows to this share of its width, the near
-/// eye widens to `EYE_NEAR_SCALE`, each about its own centre.
-pub const EYE_FAR_SCALE: f32 = 0.8;
-pub const EYE_NEAR_SCALE: f32 = 1.1;
-pub const BROW: Depth = Depth { far: 0.21, near: 0.23, up: -0.16, down: 0.2175 };
-pub const NOSE: Depth = Depth { far: 0.32, near: 0.32, up: -0.22, down: 0.2775 };
-/// At a full turn the nose tip swings this many degrees to the far side.
-pub const NOSE_SWING_DEG: f32 = 6.0;
-pub const MOUTH: Depth = Depth { far: 0.22, near: 0.22, up: -0.16, down: 0.2175 };
-/// The bangs ride the face plate; past the eyes their sides follow less, by
-/// up to `HAIR_FRONT_EDGE_DROP`.
-pub const HAIR_FRONT_SLIDE: f32 = 0.12;
-pub const HAIR_FRONT_EDGE_DROP: f32 = 0.084;
-pub const HAIR_FRONT_UP: f32 = -0.10;
-pub const HAIR_FRONT_DOWN: f32 = 0.18;
-/// On the cap (above the face's top) the nod eases by these at the crown.
-pub const HAIR_CAP_UP: f32 = 0.05;
-pub const HAIR_CAP_DOWN: f32 = -0.126;
-/// A transition squeezed into less room than this would fold the lattice:
-/// the bangs' edge drop needs `outer - inner` of at least this, hh.
-pub const HAIR_EDGE_MIN: f32 = 0.2;
-/// ... and the cap needs `face_top - hair_top` of at least this, hh.
-pub const HAIR_CAP_MIN: f32 = 0.15;
-pub const HAIR_BACK: Depth = Depth { far: 0.036, near: 0.036, up: -0.03, down: 0.054 };
+/// Own: `AngleX` ±30 turns the head's surface this far, degrees (the angle
+/// the picture shows, not the parameter's), and `AngleY` ±30 pitches it
+/// `NOD_PITCH_DEG`.
+pub const TURN_YAW_DEG: f32 = 25.0;
+pub const NOD_PITCH_DEG: f32 = 15.0;
+/// Own: the head ellipsoid. Its half-width is `HEAD_WIDTH` times half the
+/// face's widest row above the ears, its half-height `HEAD_HEIGHT` times
+/// half the span from the face's top to the chin (centred between them),
+/// and its depth `HEAD_DEPTH` times half that widest row: the face's edges
+/// then sit inside the rim, where the surface still has depth, so the
+/// outline moves with it.
+pub const HEAD_WIDTH: f32 = 1.1;
+pub const HEAD_HEIGHT: f32 = 1.15;
+pub const HEAD_DEPTH: f32 = 0.8;
+/// Own: the face's width is measured on rows down to this far above the
+/// eye row, hh, where ears usually start.
+pub const HEAD_EAR_CLEAR: f32 = 0.25;
+/// Own: the surface is a sphere out to `SURFACE_SPHERE` of the ellipse's
+/// radius, then eases to flat at `SURFACE_EDGE` (`turn::surface_depth`);
+/// past that, points move as the edge does on their ray.
+pub const SURFACE_SPHERE: f32 = 0.8;
+pub const SURFACE_EDGE: f32 = 1.3;
+/// Own: features lie this far in front of the face's surface, in shares
+/// of the head's depth, so they lead it on a turn: the eyes a little, the
+/// brows on the brow ridge, the mouth on the lips, the nose most, its tip
+/// more than its top.
+pub const EYE_LIFT: f32 = 0.03;
+pub const BROW_LIFT: f32 = 0.06;
+pub const MOUTH_LIFT: f32 = 0.05;
+pub const NOSE_LIFT_TOP: f32 = 0.08;
+pub const NOSE_LIFT_TIP: f32 = 0.25;
+/// Own: the bangs lie on a shell this much deeper than the face's surface
+/// (the same ellipse), so they ride in front of the forehead and lead it,
+/// while locks beside the cheeks, where the surface has turned away, move
+/// as the cheeks' edges do.
+pub const HAIR_SHELL: f32 = 0.15;
+/// Own: the back hair moves as a point this far behind the head's centre
+/// does (a share of its depth): the other way from the face.
+pub const HAIR_BACK_DEPTH: f32 = 0.15;
+/// Own: each turn warp's lattice is a grid of cells about `hh / x` wide,
+/// fine where the surface curves (the face, the bangs) and on small
+/// features, coarse on the back hair (whose field is even).
+pub const FACE_GRID: f32 = 10.0;
+pub const EYE_GRID: f32 = 16.0;
+pub const BROW_GRID: f32 = 12.0;
+pub const NOSE_GRID: f32 = 16.0;
+pub const MOUTH_GRID: f32 = 16.0;
+pub const HAIR_FRONT_GRID: f32 = 8.0;
+pub const HAIR_BACK_GRID: f32 = 3.0;
+/// No turn lattice is cut finer than twice the canvas's larger side over
+/// this many cells.
+pub const MAX_HEAD_CELLS: u16 = 160;
 
 /// `AngleZ` ±30 rolls the head this far in the world.
 pub const ROLL_DEG: f32 = 14.0;

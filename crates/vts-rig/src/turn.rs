@@ -1,159 +1,243 @@
-//! Head turn and nod parallax (`docs/design/rig.md` 3.5): the face plate
-//! slides, features in front of it lead it by their depth, the bangs ride
-//! it, the back hair follows a little. Every `*_turn` warp carries one 2D
-//! morph on `AngleX × AngleY` whose keys are these fields at the extremes.
+//! Head turn and nod as a pseudo-3D projection (`docs/design/rig.md` 3.5).
 //!
-//! Ported from Iki's `packages/editor/src/auto-rig/profile.ts` (`TURN`,
-//! `NOD`) and the turn fields of `fields.ts` / `head.ts`, reduced to the
-//! closed forms of rig.md 3.5.
+//! The head is an ellipsoid fitted to the face (`Measure::head`). Every
+//! control point of a turn warp is lifted onto its family's surface (the
+//! face; a feature a little in front of it, the nose most; the bangs on a
+//! shell in front of the face), rotated by the key's yaw and pitch about the head's
+//! centre and projected back orthographically. The far half of the face
+//! narrows and the near half widens, the far eye compresses, the outline
+//! moves with the surface under it, and a nod foreshortens the forehead and
+//! the chin, because that is what a turned curved surface looks like. The
+//! back hair sits behind the centre and moves the other way.
+//!
+//! Points far from the head are not on it: past `SURFACE_EDGE` a point
+//! moves as the point of the edge ellipse on its ray from the centre does,
+//! so the field stays bounded and smooth and a lattice reaching the
+//! shoulders does not shrink toward the head.
+//!
+//! Every `*_turn` warp carries one 2D morph on `AngleX × AngleY` whose keys
+//! are these fields at the extremes. The lattice is laid on a fixed grid
+//! per family (`Turn::grid`), so the field the engine evaluates (bilinear
+//! between the control points) is known before the warp's rect is: the
+//! frame pin (`pin.rs`) inverts exactly that field (`Turn::field`).
+//!
+//! This design's own: Iki's turn (`profile.ts` `TURN`/`NOD`) is the
+//! translation parallax this replaces.
 
-use vts_layers::Side;
 use vts_model::{Morph, MorphKey, param};
 
-use crate::geom::{Bounds, rotation_offset, smoothstep};
-use crate::measure::{Measure, si};
+use crate::geom::smoothstep;
+use crate::measure::{Head, Measure};
 use crate::motions::axis;
 use crate::profile::{
-    BROW, Depth, EYE, EYE_FAR_SCALE, EYE_NEAR_SCALE, FACE_CHIN_LEAD, FACE_DOWN_CHIN, FACE_DOWN_TOP, FACE_SLIDE,
-    FACE_UP, HAIR_BACK, HAIR_CAP_DOWN, HAIR_CAP_MIN, HAIR_CAP_UP, HAIR_EDGE_MIN, HAIR_FRONT_DOWN, HAIR_FRONT_EDGE_DROP,
-    HAIR_FRONT_SLIDE, HAIR_FRONT_UP, HEAD_STOPS, MOUTH, NOSE, NOSE_SWING_DEG,
+    BROW_GRID, BROW_LIFT, EYE_GRID, EYE_LIFT, FACE_GRID, HAIR_BACK_DEPTH, HAIR_BACK_GRID, HAIR_FRONT_GRID, HAIR_SHELL,
+    HEAD_STOPS, MAX_HEAD_CELLS, MOUTH_GRID, MOUTH_LIFT, NOD_PITCH_DEG, NOSE_GRID, NOSE_LIFT_TIP, NOSE_LIFT_TOP,
+    SURFACE_EDGE, SURFACE_SPHERE, TURN_YAW_DEG,
 };
 
-/// Which parallax a turn warp carries.
+/// Which surface a turn warp's points lie on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Family {
     Face,
-    Eye(Side),
-    Brow(Side),
+    Eye(vts_layers::Side),
+    Brow(vts_layers::Side),
     Nose,
     Mouth,
     HairFront,
     HairBack,
 }
 
-/// The bangs' turn falls off past the eyes; their cap eases its nod.
+/// The depth profile of the head's surface over its normalized radius `r`
+/// (0 at the centre, 1 on the ellipse): a sphere, `√(1 − r²)`, out to
+/// `SURFACE_SPHERE`, then a cubic easing to 0 with a level tangent at
+/// `SURFACE_EDGE`. A sphere's slope grows without bound at its rim, where a
+/// turned far side would fold over itself; the easing keeps the slope
+/// below about 1.6 (the far side then still keeps 0.4 of its width at a
+/// 25° turn) and makes the depth meet the flat outside smoothly.
+pub(crate) fn surface_depth(r: f32) -> f32 {
+    let (rs, re) = (SURFACE_SPHERE, SURFACE_EDGE);
+    if r <= rs {
+        return (1.0 - r * r).max(0.0).sqrt();
+    }
+    if r >= re {
+        return 0.0;
+    }
+    let g0 = (1.0 - rs * rs).sqrt();
+    let m0 = -rs / g0;
+    let l = re - rs;
+    let t = (r - rs) / l;
+    let (t2, t3) = (t * t, t * t * t);
+    (2.0 * t3 - 3.0 * t2 + 1.0) * g0 + (t3 - 2.0 * t2 + t) * l * m0
+}
+
+/// An ellipsoid: centre and semi-axes on the canvas, and its depth at the
+/// centre (all pixels).
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Bangs {
-    inner: f32,
-    outer: f32,
-    top: f32,
-    /// The edge transition has too little room: slide everywhere alike.
-    flat_edge: bool,
-    /// The cap has too little room: no easing.
-    flat_cap: bool,
+struct Shell {
+    c: [f32; 2],
+    r: [f32; 2],
+    depth: f32,
+}
+
+impl Shell {
+    /// The point of the surface whose motion `p` takes and its depth: `p`
+    /// itself inside the edge ellipse, else where the ray from the centre
+    /// through `p` meets the edge ellipse (depth 0 there).
+    fn lift(&self, p: [f32; 2]) -> ([f32; 2], f32) {
+        let (u, v) = ((p[0] - self.c[0]) / self.r[0], (p[1] - self.c[1]) / self.r[1]);
+        let r = (u * u + v * v).sqrt();
+        if r <= SURFACE_EDGE {
+            return (p, self.depth * surface_depth(r));
+        }
+        let k = SURFACE_EDGE / r;
+        ([self.c[0] + (p[0] - self.c[0]) * k, self.c[1] + (p[1] - self.c[1]) * k], 0.0)
+    }
+}
+
+/// Where the point `rel` (from the head's centre) at depth `z` (toward the
+/// viewer) appears after pitching by `pitch` and then turning by `yaw`
+/// (radians): pitch about the screen's horizontal axis, a positive pitch
+/// raising the front; yaw about the vertical axis, a positive yaw carrying
+/// the front to the viewer's right. Orthographic: depth is dropped.
+fn rotate(rel: [f32; 2], z: f32, yaw: f32, pitch: f32) -> [f32; 2] {
+    let (sp, cp) = pitch.sin_cos();
+    let (sy, cy) = yaw.sin_cos();
+    let y1 = rel[1] * cp - z * sp;
+    let z1 = rel[1] * sp + z * cp;
+    [rel[0] * cy + z1 * sy, y1]
+}
+
+/// A turn warp's lattice: control points on `origin + cell · (i, j)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Grid {
+    pub origin: [f32; 2],
+    pub cell: f32,
+}
+
+impl Grid {
+    /// The smallest whole-cell span of the grid holding `lo..=hi` along
+    /// axis `k`: its first line and its number of cells (at least 1).
+    pub fn span(&self, k: usize, lo: f32, hi: f32) -> (f32, u16) {
+        let o = self.origin[k];
+        let first = ((lo - o) / self.cell).floor();
+        let last = ((hi - o) / self.cell).ceil().max(first + 1.0);
+        (o + first * self.cell, (last - first) as u16)
+    }
 }
 
 /// The turn and nod fields of one head.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Turn {
-    axis_x: f32,
+    head: Head,
     hh: f32,
-    mouth_y: f32,
-    chin_y: f32,
-    face_top: f32,
-    eye_cx: [f32; 2],
-    brow_cx: [f32; 2],
-    nose_pivot: [f32; 2],
-    bangs: Option<Bangs>,
+    /// The nose's rows: its lift grows from the top of its box to the tip.
+    nose_rows: Option<[f32; 2]>,
+    /// The largest canvas side, which bounds every lattice's extent.
+    extent: f32,
 }
 
 impl Turn {
-    pub fn new(m: &Measure, brows: [Option<Bounds>; 2]) -> Self {
-        let inner = (m.eye[0].x1 - m.axis_x).max(m.axis_x - m.eye[1].x0);
-        let bangs = m.hair_front.map(|h| {
-            let outer = h.w() / 2.0;
-            Bangs {
-                inner,
-                outer,
-                top: h.y0,
-                flat_edge: outer - inner < HAIR_EDGE_MIN * m.hh,
-                flat_cap: m.face_top - h.y0 < HAIR_CAP_MIN * m.hh,
-            }
-        });
-        Self {
-            axis_x: m.axis_x,
-            hh: m.hh,
-            mouth_y: m.mouth.cy(),
-            chin_y: m.chin_y,
-            face_top: m.face_top,
-            eye_cx: [m.eye[0].cx(), m.eye[1].cx()],
-            brow_cx: [0, 1].map(|i| brows[i].map_or(m.eye[i].cx(), |b| b.cx())),
-            nose_pivot: m.nose.map_or([m.axis_x, m.eye_y], |n| [n.cx(), n.y0]),
-            bangs,
-        }
+    pub fn new(m: &Measure) -> Self {
+        Self { head: m.head, hh: m.hh, nose_rows: m.nose.map(|n| [n.y0, n.y1]), extent: m.width.max(m.height) }
     }
 
-    /// Whether family `fam`'s turn moves every point of a row alike. The
-    /// bangs' turn falls off across their edge band (unless it is too narrow
-    /// for it), an eye's narrows or widens it, a nose's swings it.
+    /// Whether family `fam`'s turn moves every point alike (the back
+    /// hair's): only then do its turn's pin pairs with the slides stay
+    /// smooth across a row (`pin.rs`).
     pub fn even_turn(&self, fam: Family) -> bool {
-        match fam {
-            Family::HairFront => self.bangs.is_none_or(|b| b.flat_edge),
-            Family::Eye(_) | Family::Nose => false,
-            Family::Face | Family::Brow(_) | Family::Mouth | Family::HairBack => true,
+        fam == Family::HairBack
+    }
+
+    /// The surface a family's points lie on.
+    fn shell(&self, fam: Family) -> Shell {
+        let h = self.head;
+        let shell = Shell { c: h.c, r: h.r, depth: h.depth };
+        if fam == Family::HairFront {
+            // In front of the face by a share of its depth there: the bangs
+            // over the forehead lead it, while a lock beside a cheek, where
+            // the surface has turned away, moves as the cheek's edge does
+            // (on a larger ellipse it slid over the near cheek).
+            Shell { depth: h.depth * (1.0 + HAIR_SHELL), ..shell }
+        } else {
+            shell
         }
     }
 
-    /// Whether a feature centred at `cx` is on the side the head turns
-    /// toward (`a` the turn, `−1..1`).
-    fn far(&self, cx: f32, a: f32) -> bool {
-        a.signum() * (cx - self.axis_x) > 0.0
+    /// How far in front of the face's surface a feature lies at `p`, pixels.
+    fn lift(&self, fam: Family, p: [f32; 2]) -> f32 {
+        let share = match fam {
+            Family::Eye(_) => EYE_LIFT,
+            Family::Brow(_) => BROW_LIFT,
+            Family::Mouth => MOUTH_LIFT,
+            Family::Nose => match self.nose_rows {
+                Some([top, tip]) => {
+                    NOSE_LIFT_TOP + (NOSE_LIFT_TIP - NOSE_LIFT_TOP) * smoothstep(top, tip.max(top + 1.0), p[1])
+                }
+                None => NOSE_LIFT_TOP,
+            },
+            Family::Face | Family::HairFront | Family::HairBack => 0.0,
+        };
+        share * self.head.depth
     }
 
-    /// `turn(p, a) + nod(p, b)` for control point `p` of a warp of family
-    /// `fam`, with `a = AngleX / 30` and `b = AngleY / 30` each `−1, 0, 1`.
+    /// The control-point offset of family `fam` at `p` for the key at
+    /// `AngleX = 30·a`, `AngleY = 30·b` (`a`, `b` in `−1..=1`): `p` lifted
+    /// onto its surface, rotated by `a` times the yaw and `b` times the
+    /// pitch, projected back, less where it was.
     pub fn offset(&self, fam: Family, p: [f32; 2], a: f32, b: f32) -> [f32; 2] {
-        let [x, y] = p;
-        let depth = |d: Depth, cx: f32| Depth { far: if self.far(cx, a) { d.far } else { d.near }, ..d };
-        // (T, U, D) for this family at p, and any extra offset of the turn.
-        let (t, up, down, extra) = match fam {
-            Family::Face => {
-                // The jaw (mouth row to chin) leads; a chin measured above the
-                // mouth (a degenerate face) has no jaw, rather than a reversed
-                // ramp that would make the forehead lead.
-                let jaw = if self.chin_y > self.mouth_y { smoothstep(self.mouth_y, self.chin_y, y) } else { 0.0 };
-                let t = FACE_SLIDE + FACE_CHIN_LEAD * jaw;
-                let k = ((y - self.face_top) / (self.chin_y - self.face_top).max(1e-3)).clamp(0.0, 1.0);
-                (t, FACE_UP, FACE_DOWN_TOP + (FACE_DOWN_CHIN - FACE_DOWN_TOP) * k, [0.0, 0.0])
-            }
-            Family::Eye(side) => {
-                let cx = self.eye_cx[si(side)];
-                let d = depth(EYE, cx);
-                let k = if self.far(cx, a) { EYE_FAR_SCALE } else { EYE_NEAR_SCALE };
-                (d.far, d.up, d.down, [a.abs() * (k - 1.0) * (x - cx), 0.0])
-            }
-            Family::Brow(side) => {
-                let d = depth(BROW, self.brow_cx[si(side)]);
-                (d.far, d.up, d.down, [0.0, 0.0])
-            }
-            Family::Nose => (NOSE.far, NOSE.up, NOSE.down, rotation_offset(p, self.nose_pivot, -NOSE_SWING_DEG * a)),
-            Family::Mouth => (MOUTH.far, MOUTH.up, MOUTH.down, [0.0, 0.0]),
-            Family::HairFront => {
-                let (t, c) = match self.bangs {
-                    Some(h) => {
-                        let t = if h.flat_edge {
-                            HAIR_FRONT_SLIDE
-                        } else {
-                            HAIR_FRONT_SLIDE
-                                - HAIR_FRONT_EDGE_DROP * smoothstep(h.inner, h.outer, (x - self.axis_x).abs())
-                        };
-                        (t, if h.flat_cap { 0.0 } else { smoothstep(self.face_top, h.top, y) })
-                    }
-                    None => (HAIR_FRONT_SLIDE, 0.0),
-                };
-                (t, HAIR_FRONT_UP + HAIR_CAP_UP * c, HAIR_FRONT_DOWN + HAIR_CAP_DOWN * c, [0.0, 0.0])
-            }
-            Family::HairBack => (HAIR_BACK.far, HAIR_BACK.up, HAIR_BACK.down, [0.0, 0.0]),
+        if a == 0.0 && b == 0.0 {
+            return [0.0, 0.0];
+        }
+        let (yaw, pitch) = ((a * TURN_YAW_DEG).to_radians(), (b * NOD_PITCH_DEG).to_radians());
+        let c = self.head.c;
+        if fam == Family::HairBack {
+            // A point behind the centre: every point of the back hair moves
+            // as it does, the other way from the face.
+            return rotate([0.0, 0.0], -HAIR_BACK_DEPTH * self.head.depth, yaw, pitch);
+        }
+        let (q, z) = self.shell(fam).lift(p);
+        let rel = [q[0] - c[0], q[1] - c[1]];
+        let moved = rotate(rel, z + self.lift(fam, p), yaw, pitch);
+        [moved[0] - rel[0], moved[1] - rel[1]]
+    }
+
+    /// The grid a family's lattice is laid on: lines through the head's
+    /// centre, about `hh / per_hh` apart (coarser if the canvas would need
+    /// more than `MAX_HEAD_CELLS` a side).
+    pub fn grid(&self, fam: Family) -> Grid {
+        let per_hh = match fam {
+            Family::Face => FACE_GRID,
+            Family::Eye(_) => EYE_GRID,
+            Family::Brow(_) => BROW_GRID,
+            Family::Nose => NOSE_GRID,
+            Family::Mouth => MOUTH_GRID,
+            Family::HairFront => HAIR_FRONT_GRID,
+            Family::HairBack => HAIR_BACK_GRID,
         };
-        let nod = if b > 0.0 {
-            up
-        } else if b < 0.0 {
-            down
-        } else {
-            0.0
+        let cell = (self.hh / per_hh).max(2.0 * self.extent / f32::from(MAX_HEAD_CELLS)).max(1.0);
+        Grid { origin: self.head.c, cell }
+    }
+
+    /// The field a turn warp of family `fam` applies at `p`, as the engine
+    /// evaluates it: the bilinear blend of `offset` at the corners of `p`'s
+    /// grid cell (the lattice's control points sit on the grid).
+    pub fn field(&self, fam: Family, p: [f32; 2], a: f32, b: f32) -> [f32; 2] {
+        if a == 0.0 && b == 0.0 {
+            return [0.0, 0.0];
+        }
+        let g = self.grid(fam);
+        let (fx, fy) = ((p[0] - g.origin[0]) / g.cell, (p[1] - g.origin[1]) / g.cell);
+        let (i, j) = (fx.floor(), fy.floor());
+        let (s, t) = (fx - i, fy - j);
+        let at = |di: f32, dj: f32| {
+            self.offset(fam, [g.origin[0] + (i + di) * g.cell, g.origin[1] + (j + dj) * g.cell], a, b)
         };
-        let (extra, t) = if a == 0.0 { ([0.0, 0.0], 0.0) } else { (extra, t) };
-        [a * t * self.hh + extra[0], nod * b.abs() * self.hh + extra[1]]
+        let (o00, o10, o01, o11) = (at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0));
+        [0, 1].map(|k| {
+            let top = o00[k] + (o10[k] - o00[k]) * s;
+            let bottom = o01[k] + (o11[k] - o01[k]) * s;
+            top + (bottom - top) * t
+        })
     }
 
     /// The warp's turn × nod morph over its control points.
@@ -178,32 +262,218 @@ impl Turn {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use vts_layers::Side;
 
-    fn turn(mouth_y: f32, chin_y: f32) -> Turn {
+    use super::*;
+    use crate::geom::doubled_area;
+
+    /// A head 200 px wide (semi-axes 110 x 150) centred at (500, 400).
+    fn turn() -> Turn {
         Turn {
-            axis_x: 100.0,
-            hh: 100.0,
-            mouth_y,
-            chin_y,
-            face_top: 0.0,
-            eye_cx: [130.0, 70.0],
-            brow_cx: [130.0, 70.0],
-            nose_pivot: [100.0, 60.0],
-            bangs: None,
+            head: Head { c: [500.0, 400.0], r: [110.0, 150.0], depth: 80.0 },
+            hh: 120.0,
+            nose_rows: Some([420.0, 440.0]),
+            extent: 1000.0,
+        }
+    }
+
+    const FAMILIES: [Family; 7] = [
+        Family::Face,
+        Family::Eye(Side::Left),
+        Family::Brow(Side::Right),
+        Family::Nose,
+        Family::Mouth,
+        Family::HairFront,
+        Family::HairBack,
+    ];
+
+    const KEYS: [(f32, f32); 8] =
+        [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+
+    #[test]
+    fn the_depth_profile_is_a_sphere_easing_smoothly_to_flat() {
+        assert_eq!(surface_depth(0.0), 1.0);
+        assert!((surface_depth(0.6) - 0.8).abs() < 1e-6);
+        assert_eq!(surface_depth(SURFACE_EDGE), 0.0);
+        assert_eq!(surface_depth(5.0), 0.0);
+        // Continuous, falling, and never steeper than about 1.6.
+        let mut last = surface_depth(0.0);
+        let step = 1e-3;
+        let mut r = step;
+        while r < SURFACE_EDGE + 0.1 {
+            let g = surface_depth(r);
+            assert!(g <= last + 1e-6, "rises at {r}");
+            assert!((last - g) / step < 1.62, "slope {} at {r}", (last - g) / step);
+            last = g;
+            r += step;
         }
     }
 
     #[test]
-    fn the_jaw_leads_the_plate_and_a_chin_above_the_mouth_has_no_jaw() {
-        let t = turn(150.0, 200.0);
-        let forehead = t.offset(Family::Face, [100.0, 20.0], 1.0, 0.0)[0];
-        let chin = t.offset(Family::Face, [100.0, 200.0], 1.0, 0.0)[0];
-        assert!((forehead - FACE_SLIDE * 100.0).abs() < 1e-3 && (chin - 22.0).abs() < 1e-3, "{forehead} {chin}");
-        let t = turn(200.0, 150.0);
-        for y in [20.0, 150.0, 175.0, 260.0] {
-            let dx = t.offset(Family::Face, [100.0, y], 1.0, 0.0)[0];
-            assert!((dx - FACE_SLIDE * 100.0).abs() < 1e-3, "y {y}: {dx}");
+    fn no_turn_moves_nothing() {
+        let t = turn();
+        for fam in FAMILIES {
+            for p in [[500.0, 400.0], [420.0, 300.0], [900.0, 950.0]] {
+                assert_eq!(t.offset(fam, p, 0.0, 0.0), [0.0, 0.0]);
+                assert_eq!(t.field(fam, p, 0.0, 0.0), [0.0, 0.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_mirrors_the_other_way() {
+        let t = turn();
+        for fam in FAMILIES {
+            for p in [[430.0, 330.0], [560.0, 470.0], [380.0, 610.0], [700.0, 200.0]] {
+                let mirror = [1000.0 - p[0], p[1]];
+                for b in [-1.0, 0.0, 1.0] {
+                    let (o, m) = (t.offset(fam, p, 1.0, b), t.offset(fam, mirror, -1.0, b));
+                    assert!((o[0] + m[0]).abs() < 1e-3 && (o[1] - m[1]).abs() < 1e-3, "{fam:?} {p:?}: {o:?} {m:?}");
+                    let (o, m) = (t.field(fam, p, 1.0, b), t.field(fam, mirror, -1.0, b));
+                    assert!((o[0] + m[0]).abs() < 1e-3 && (o[1] - m[1]).abs() < 1e-3, "{fam:?} {p:?}: {o:?} {m:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_far_half_narrows_and_the_near_half_widens() {
+        // Turning to the viewer's right: the right half of the face is far.
+        let t = turn();
+        let x = |p: [f32; 2]| p[0] + t.offset(Family::Face, p, 1.0, 0.0)[0];
+        let (left, centre, right) = (x([400.0, 400.0]), x([500.0, 400.0]), x([600.0, 400.0]));
+        assert!(right - centre < 0.75 * 100.0, "far half {}", right - centre);
+        assert!(centre - left > 1.05 * 100.0, "near half {}", centre - left);
+        // The outline moves with the surface: the far edge less than the
+        // centre, the near edge less still (it is nearer the rim).
+        assert!(centre - 500.0 > right - 600.0 && right - 600.0 > 0.0);
+        // A far eye's width shrinks, a near one's grows.
+        let eye = |x0: f32, x1: f32| {
+            let f = |x: f32| x + t.offset(Family::Eye(Side::Left), [x, 380.0], 1.0, 0.0)[0];
+            f(x1) - f(x0)
+        };
+        assert!(eye(530.0, 570.0) < 0.85 * 40.0 && eye(430.0, 470.0) > 40.0);
+    }
+
+    #[test]
+    fn features_lead_the_face_the_nose_most_and_the_back_hair_goes_the_other_way() {
+        let t = turn();
+        let dx = |fam, p| t.offset(fam, p, 1.0, 0.0)[0];
+        let p = [500.0, 430.0];
+        let face = dx(Family::Face, p);
+        assert!(face > 0.0);
+        assert!(dx(Family::Eye(Side::Left), p) > face);
+        assert!(dx(Family::Mouth, p) > face);
+        assert!(dx(Family::Nose, p) > dx(Family::Mouth, p) && dx(Family::Nose, p) > dx(Family::Brow(Side::Left), p));
+        // The nose's tip leads its top.
+        assert!(dx(Family::Nose, [500.0, 440.0]) > dx(Family::Nose, [500.0, 420.0]));
+        // The bangs ride a larger shell, in front of the forehead.
+        assert!(dx(Family::HairFront, [500.0, 300.0]) > dx(Family::Face, [500.0, 300.0]));
+        assert!(dx(Family::HairBack, p) < 0.0);
+        // Looking up raises the face and the nose more.
+        let up = |fam| t.offset(fam, p, 0.0, 1.0)[1];
+        assert!(up(Family::Nose) < up(Family::Face) && up(Family::Face) < 0.0);
+        assert!(t.offset(Family::HairBack, p, 0.0, 1.0)[1] > 0.0);
+    }
+
+    #[test]
+    fn a_lock_beside_a_cheek_moves_as_the_cheek_does() {
+        // Regression: on a larger shell the bangs' locks beside the cheeks
+        // led the cheeks' edges and slid over the near cheek on a turn. On
+        // the face's own ellipse they lead by a share of the depth there,
+        // which has nearly run out at the edge (a 10 % larger shell led it
+        // by about 10 px here).
+        let t = turn();
+        let dx = |fam, p| t.offset(fam, p, -1.0, 0.0)[0];
+        let (cheek, forehead) = ([500.0 - 0.95 * 110.0, 440.0], [500.0, 300.0]);
+        let lead = |p| dx(Family::HairFront, p) - dx(Family::Face, p);
+        assert!(lead(forehead).abs() > 2.0 * lead(cheek).abs(), "{} {}", lead(forehead), lead(cheek));
+        assert!(lead(cheek).abs() < 2.0, "{}", lead(cheek));
+    }
+
+    #[test]
+    fn a_nod_foreshortens_the_forehead_and_the_chin() {
+        let t = turn();
+        let y = |p: [f32; 2], b: f32| p[1] + t.offset(Family::Face, p, 0.0, b)[1];
+        for b in [-1.0, 1.0] {
+            let (top, bottom) = (y([500.0, 300.0], b), y([500.0, 500.0], b));
+            assert!(bottom - top < 200.0, "b {b}: {}", bottom - top);
+        }
+    }
+
+    #[test]
+    fn far_points_move_as_the_edge_on_their_ray() {
+        let t = turn();
+        let edge = [500.0 + SURFACE_EDGE * 110.0, 400.0];
+        for fam in [Family::Face, Family::Eye(Side::Left)] {
+            let o = t.offset(fam, [900.0, 400.0], 1.0, 1.0);
+            let e = t.offset(fam, edge, 1.0, 1.0);
+            assert!((o[0] - e[0]).abs() < 1e-3 && (o[1] - e[1]).abs() < 1e-3);
+        }
+        // Bounded however far.
+        let o = t.offset(Family::Face, [5000.0, 9000.0], 1.0, -1.0);
+        assert!(o[0].abs() < 30.0 && o[1].abs() < 30.0, "{o:?}");
+    }
+
+    #[test]
+    fn the_field_is_bilinear_between_grid_points() {
+        let t = turn();
+        for fam in FAMILIES {
+            let g = t.grid(fam);
+            // On a grid point it is the offset.
+            let p = [g.origin[0] + 3.0 * g.cell, g.origin[1] - 2.0 * g.cell];
+            let (f, o) = (t.field(fam, p, 1.0, -1.0), t.offset(fam, p, 1.0, -1.0));
+            assert!((f[0] - o[0]).abs() < 1e-3 && (f[1] - o[1]).abs() < 1e-3);
+            // Midway along an edge, the mean of its ends.
+            let q = [p[0] + 0.5 * g.cell, p[1]];
+            let r = t.offset(fam, [p[0] + g.cell, p[1]], 1.0, -1.0);
+            let f = t.field(fam, q, 1.0, -1.0);
+            assert!((f[0] - (o[0] + r[0]) / 2.0).abs() < 1e-3 && (f[1] - (o[1] + r[1]) / 2.0).abs() < 1e-3);
+        }
+        let g = Grid { origin: [500.0, 400.0], cell: 20.0 };
+        assert_eq!(g.span(0, 455.0, 541.0), (440.0, 6));
+        assert_eq!(g.span(1, 400.0, 400.0), (400.0, 1));
+    }
+
+    #[test]
+    fn no_key_folds_a_lattice() {
+        // Every cell of a lattice over the head and well past it keeps at
+        // least a fifth of its area at every key, alone and blended halfway
+        // with its neighbours.
+        let t = turn();
+        for fam in FAMILIES {
+            let g = t.grid(fam);
+            let n = (600.0 / g.cell).ceil() as i32;
+            let at = |i: i32, j: i32, a: f32, b: f32| {
+                let p = [g.origin[0] + i as f32 * g.cell, g.origin[1] + j as f32 * g.cell];
+                let o = t.offset(fam, p, a, b);
+                [p[0] + o[0], p[1] + o[1]]
+            };
+            let rest = g.cell * g.cell;
+            let mut keys: Vec<(f32, f32)> = KEYS.to_vec();
+            keys.extend([(0.5, 0.0), (0.5, 0.5), (-0.5, 1.0)]);
+            for (a, b) in keys {
+                let blend = |i, j| {
+                    // A morph blends keys: midway poses lie between them.
+                    let (fa, fb) = (a.abs().ceil() * a.signum(), b.abs().ceil() * b.signum());
+                    let (wa, wb) = (if fa == 0.0 { 0.0 } else { a / fa }, if fb == 0.0 { 0.0 } else { b / fb });
+                    let p = at(i, j, 0.0, 0.0);
+                    let (x, y, xy) = (at(i, j, fa, 0.0), at(i, j, 0.0, fb), at(i, j, fa, fb));
+                    [0, 1].map(|k| {
+                        p[k] + wa * (1.0 - wb) * (x[k] - p[k])
+                            + (1.0 - wa) * wb * (y[k] - p[k])
+                            + wa * wb * (xy[k] - p[k])
+                    })
+                };
+                for i in -n..n {
+                    for j in -n..n {
+                        let (p00, p10, p01, p11) = (blend(i, j), blend(i + 1, j), blend(i, j + 1), blend(i + 1, j + 1));
+                        for area in [doubled_area(p00, p10, p11), doubled_area(p00, p11, p01)] {
+                            assert!(area / rest > 0.2, "{fam:?} key ({a}, {b}) cell ({i}, {j}): {}", area / rest);
+                        }
+                    }
+                }
+            }
         }
     }
 }
