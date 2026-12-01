@@ -47,11 +47,15 @@ pub struct ChunkOptions {
     /// A chunk that grows past this many characters without a sentence end
     /// is cut at soft punctuation (`,` `、`) or a space.
     pub max_chars: usize,
+    /// Drop short parenthesised asides, `(웃음)`, `（笑）`, `(^^)`: stage
+    /// directions a voice would read out (models write them despite the
+    /// prompt).
+    pub strip_asides: bool,
 }
 
 impl Default for ChunkOptions {
     fn default() -> Self {
-        Self { min_chars: 3, max_chars: 120 }
+        Self { min_chars: 3, max_chars: 120, strip_asides: true }
     }
 }
 
@@ -59,6 +63,8 @@ impl Default for ChunkOptions {
 const MAX_TAG: usize = 40;
 /// A `*narration*` longer than this is not narration.
 const MAX_NARRATION: usize = 80;
+/// A parenthesised aside longer than this (characters inside) is speech.
+const MAX_ASIDE: usize = 16;
 /// Longest pause a marker can ask for, seconds.
 pub const MAX_PAUSE: f32 = 5.0;
 /// `[pause]` without a number.
@@ -131,7 +137,12 @@ impl ReplyParser {
                 }
                 return;
             }
-            let Some(at) = self.input.find(['[', '［', '<', '*']) else {
+            let specials: &[char] = if self.chunker.options.strip_asides {
+                &['[', '［', '<', '*', '(', '（']
+            } else {
+                &['[', '［', '<', '*']
+            };
+            let Some(at) = self.input.find(specials) else {
                 let text = std::mem::take(&mut self.input);
                 self.text(&text, out);
                 return;
@@ -230,6 +241,17 @@ fn markup(s: &str, finishing: bool) -> Markup {
                 }
             }
             Markup::Literal(one)
+        }
+        '(' | '（' => {
+            for (n, (i, c)) in s.char_indices().skip(1).enumerate() {
+                match c {
+                    ')' | '）' => return Markup::Skip(i + c.len_utf8()),
+                    '\n' | '(' | '（' => return Markup::Literal(one),
+                    _ if n >= MAX_ASIDE => return Markup::Literal(one),
+                    _ => {}
+                }
+            }
+            if finishing { Markup::Literal(one) } else { Markup::Wait }
         }
         '*' => {
             if s.starts_with("**") {
@@ -644,8 +666,26 @@ mod tests {
     }
 
     #[test]
+    fn asides_are_dropped() {
+        let events = parse_split_everywhere(
+            "（笑） お前はいいの？ 좋아 (웃음) 정말이야! (이건 아주 긴 괄호 속 이야기라서 그대로 읽어) 끝.",
+        );
+        assert_eq!(
+            events,
+            [
+                speech("お前はいいの？"),
+                speech("좋아 정말이야!"),
+                speech("(이건 아주 긴 괄호 속 이야기라서 그대로 읽어) 끝.")
+            ]
+        );
+        let keep = ChunkOptions { strip_asides: false, ..ChunkOptions::default() };
+        assert_eq!(parse_reply("좋아 (웃음) 정말이야!", keep), [speech("좋아 (웃음) 정말이야!")]);
+        assert_eq!(parse("열린 괄호 (끝"), [speech("열린 괄호 (끝")]);
+    }
+
+    #[test]
     fn long_text_is_cut_at_soft_punctuation() {
-        let options = ChunkOptions { min_chars: 3, max_chars: 20 };
+        let options = ChunkOptions { min_chars: 3, max_chars: 20, strip_asides: true };
         let text = "오늘은 정말 날씨가 좋아서, 산책을 나가 볼까 생각했는데, 비가 올 것 같기도 하고 잘 모르겠어";
         let events = parse_reply(text, options);
         assert_eq!(

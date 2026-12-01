@@ -48,7 +48,7 @@ One JSON file, `*.persona.json`, indented so people can read and edit it.
 | `speech_ja` | `politeness` (`desu_masu` です・ます / `tameguchi` タメ口 / `mixed`), `politeness_note`, `first_person` (一人称), `endings` (語尾), `catchphrases` (口癖), `never_says`, `examples` (3 to 5 lines) |
 | `voice` | `gender`, `age`, `pitch`, `timbre`, `pace`, `emotion`, `extra`: short English phrases (1.4) |
 | `default_language` | `ko` or `ja`: what the character speaks unless the user picks the other |
-| `expressions` | `default` (the resting expression) and, per expression (`smile`, `sad`, `angry`, `surprised`, `shy`, `eyes_closed`), when the character shows it; empty means rarely |
+| `expressions` | `default` (the resting expression) and, per expression (`smile`, `laugh`, `sad`, `angry`, `surprised`, `shy`, `eyes_closed`), what brings it on; empty means rarely (`laugh` came with the rig's laughing expression and may be missing from older cards) |
 
 Descriptive text (concept, personality, backstory, appearance, expression
 hints) is written in the card's default language, the language the user
@@ -76,7 +76,10 @@ repair it (3.3).
   `ja_reading` is kana only; `romanized` is Latin letters.
 - What the character says aloud (`endings`, `catchphrases`, `examples` in
   both languages) has no emoji and no markdown, and is in its language's
-  script.
+  script; so are the level notes and `never_says` (a 2B model wrote the
+  Japanese section's notes in Korean in the live check, 5.1). A line in the
+  wrong script is named precisely ("it has Korean Hangul in it; write it
+  all in Japanese").
 - A `mixed` level or politeness has its note.
 - Voice phrases contain no Hangul or kana.
 
@@ -249,14 +252,20 @@ an unknown enum value) becomes an issue.
 
 ### 3.3 Repair
 
-When issues remain, the sections they are in (top-level keys, in schema
-order) are regenerated in one structured call whose schema has only those
-sections; the prompt shows the card and lists the issues. The picture goes
-along only when `appearance` is among them. The new sections are tidied and
-put in place; the rest is untouched. Up to `max_repairs` (2) rounds; then
-`PersonaError::Invalid` carries the card as far as it got and the issues,
-for the user to fix by hand or refine. `Draft` reports how the JSON was
-obtained, the rounds taken and which issues they fixed.
+When issues remain, the broken fields are rewritten in one structured call
+(`repair_targets`): each issue's section and field
+(`speech_ja.examples[1]` → `speech_ja.examples`; the whole section when the
+issue is about the section), and the schema is the card schema pruned to
+those fields (`Schema::prune`), nested as in the card. The prompt shows the
+card with those fields replaced by `<to rewrite>` (a small model copies a
+broken value it can see), lists the issues, and restates the language of
+each section involved (Korean only, Japanese only with no Korean, English
+voice phrases). The picture goes along only when an `appearance` field is
+broken. The new fields are tidied and put in place; everything else is
+untouched. Up to `max_repairs` (2) rounds; then `PersonaError::Invalid`
+carries the card as far as it got and the issues, for the user to fix by
+hand or refine. `Draft` reports how the JSON was obtained, the rounds taken
+and which issues they fixed.
 
 ### 3.4 Refine
 
@@ -265,12 +274,13 @@ part of the card at `path`: a section (`voice`), a field
 (`speech_ko.examples`) or one list entry (`speech_ko.examples[2]`; the index
 one past the end adds an entry, within the list's maximum). `format`,
 `version` and `default_language` are not regenerated (they are settings).
-The prompt carries the whole card for context, the current value and the
-user's words; the schema is `{"value": <the schema at path>}`. The reply is
-tidied, spliced in at `path`, and checked for issues within `path` (issues
-elsewhere in a hand-edited card are not this call's business). If it
-breaks rules the model gets one more turn with the reasons; then
-`Invalid`. Everything outside `path` is byte-for-byte what it was, so a
+The prompt carries the card for context with `path` replaced by
+`<to rewrite>`, the old value quoted once as the one the user turned down,
+and the user's words last; the schema is `{"value": <the schema at path>}`.
+The reply is tidied, spliced in at `path`, and checked for issues within
+`path` (issues elsewhere in a hand-edited card are not this call's
+business). If it breaks rules, or is the old value handed back, the model
+gets one more turn with the reasons; then `Invalid`. Everything outside `path` is byte-for-byte what it was, so a
 refine never undoes an earlier fix.
 
 ## 4. Chat runtime core (`vts_persona::chat`)
@@ -325,12 +335,13 @@ to:
 | Marker | Event | Host action |
 |---|---|---|
 | `[neutral]` | `Expression(Neutral)` | `Puppet::stop_expression()` |
-| `[smile]` `[sad]` `[angry]` `[surprised]` `[shy]` `[eyes_closed]` | `Expression(e)` | `Puppet::play_expression(e.expression_id())`; a missing expression falls back (`Emotion::fallback`: shy → smile, others → neutral) |
+| `[smile]` `[laugh]` `[sad]` `[angry]` `[surprised]` `[shy]` `[eyes_closed]` | `Expression(e)` | `Puppet::play_expression(e.expression_id())`; a missing expression falls back (`Emotion::fallback`: shy and laugh → smile, others → neutral) |
 | `[pause 1.5]` | `Pause(1.5)` | wait before the next speech (`[pause]` is 0.5 s; at most 5 s) |
 | anything else in brackets | `UnknownTag(text)` | nothing; never spoken |
 
-The expression ids are exactly the auto-rigger's (rig.md 3.8; a unit test
-checks them against `vts_rig::profile::EXPRESSIONS`). Markers are read
+The expression ids are exactly the auto-rigger's (a unit test reads them
+from the table in rig.md 3.8, the contract `vts_rig::profile::EXPRESSIONS`
+follows, so the crate's tests do not build the rigger). Markers are read
 loosely: any case, full-width brackets `［］`, spaces or hyphens for
 underscores, synonyms (`happy`, `blush`, `surprise`, ...), `pause: 2`,
 `wait 500ms`, `delay 1` (AIRI's `DELAY`).
@@ -349,7 +360,11 @@ possible `<|` the same way); longer, broken by a line or another `[`, it is
 text. `<think>...</think>` is dropped, held back across deltas.
 `*narration*` (an asterisk followed by text and a closing asterisk on the
 same line within 80 characters) is dropped, `**bold**` keeps its words,
-and a lone `*` is dropped. Emoji are dropped. A marker first flushes the
+and a lone `*` is dropped. A short parenthesised aside (at most 16
+characters inside, one line: `(웃음)`, `（笑）`, `(^^)`) is dropped too
+(`ChunkOptions::strip_asides`, on by default): a 2B model wrote `（笑）` in
+most Japanese replies despite the prompt, and a voice would read it out.
+Emoji are dropped. A marker first flushes the
 speech held so far, so the expression changes where it was written.
 
 **Chunks.** Speech is cut after a sentence end: `. ! ? 。 ！ ？ … ‥ ～ ~ ．`
@@ -396,6 +411,36 @@ history.
 - `tests/live.rs` talks to a real server when `VTS_LLM_BASE_URL` and
   `VTS_LLM_MODEL` are set (`VTS_LLM_API_KEY`, `VTS_LLM_IMAGE` optional) and
   passes as skipped otherwise.
+
+### 5.1 Live check (Qwen3-VL-2B-Instruct)
+
+Run on the RTX 5070 laptop (8 GB) with Qwen3-VL-2B-Instruct in bf16 behind a
+throwaway OpenAI-compatible server (stdlib `http.server` and transformers
+4.57.3: `transformers serve` needs the `openai` package and `AutoProcessor`
+needs torchvision for the video processor, so the image processor and
+tokenizer are used directly). The server answers `json_schema` with 400 and
+ignores `json_object`, as servers without constrained decoding do. On the
+two test pictures (a silver-haired girl with a lantern, drafted in Korean;
+a black-haired girl in glasses, drafted in Japanese):
+
+- The client fell back to `json_object` and remembered it; a draft took
+  20 to 30 s (2.3k to 2.5k prompt tokens with the 768 px picture, 1.0k to
+  1.3k out), a repair round about 5 s, a chat reply a few seconds,
+  streamed. `tests/live.rs` passes against it.
+- Both cards validated after one repair round. What a 2B model gets wrong
+  shaped the design: it wrote voice phrases and the Japanese section's
+  notes in Korean (so notes and `never_says` are script-checked, 1.2, and
+  repair prompts restate each section's language, 3.3); it copied example
+  values from schema descriptions verbatim (so the voice descriptions carry
+  none); repairing whole sections redid good fields and re-broke them (so
+  repair rewrites only the broken fields, with them blanked out); refine
+  handed the old value back (so the old value is quoted once and an
+  unchanged answer gets one retry, 3.4); it wrote `（笑）` in Japanese
+  replies (so short asides are dropped, 4.4).
+- It misreads colours (silver hair as blonde or white, violet eyes as
+  teal) and its lines are plain: the review loop is needed, and refine
+  fixed the hair. A 7B-class vision model (Qwen2.5-VL-7B, Gemma 3 12B) or a
+  cloud model is the recommended drafter.
 
 ## 6. Deferred
 

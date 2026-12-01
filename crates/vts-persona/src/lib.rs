@@ -30,7 +30,7 @@ pub mod text;
 pub use crate::card::{Card, CardError, Issue, Language, ValidationError};
 pub use crate::draft::{
     Draft, DraftHints, DraftOptions, PersonaError, Refine, Refined, draft, draft_messages, refine, refine_messages,
-    repair_messages,
+    repair_messages, repair_targets,
 };
 pub use crate::emotion::Emotion;
 #[cfg(feature = "image")]

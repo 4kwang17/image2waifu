@@ -91,7 +91,10 @@ native-sounding Korean and Japanese, and keep everything suitable for a general 
 /// The messages that ask for a draft.
 pub fn draft_messages(image: &ImageInput, hints: &DraftHints) -> Vec<Message> {
     let lang = hints.language.unwrap_or(Language::Korean).english_name();
-    let mut text = String::from("Draft the character card for the character in this picture.\n");
+    let mut text = String::from(
+        "Draft the character card for the character in this picture. Look closely at the colours of the hair, eyes \
+         and clothes and at what the character holds or wears.\n",
+    );
     if let Some(name) = hints.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         text.push_str(&format!(
             "The character's name is {name}. Write it in Hangul, in Japanese, as a kana reading and in Latin letters.\n"
@@ -128,22 +131,21 @@ pub fn draft<T: Transport>(
     let mut fixed = Vec::new();
     while !issues.is_empty() && repairs < options.max_repairs {
         repairs += 1;
-        let sections = sections_of(&issues);
-        let wrapper = Schema::wrap(sections.iter().filter_map(|s| Some((*s, section_schema(&schema, s)?))).collect());
-        let with_image = sections.contains(&"appearance").then_some(image);
-        let request = ChatRequest::new(repair_messages(&body, &issues, &sections, with_image))
+        let targets = repair_targets(&issues);
+        let Some(wrapper) = schema.prune(&targets) else { break };
+        let with_image = targets.iter().any(|t| t.section() == "appearance").then_some(image);
+        let request = ChatRequest::new(repair_messages(&body, &issues, &targets, language, with_image))
             .temperature(options.repair_temperature)
             .max_tokens(options.max_tokens);
         let reply = client.structured(&request, &wrapper.to_json_schema("card_repair"))?;
         structural.clear();
-        for section in &sections {
-            let Some(sub) = section_schema(&schema, section) else { continue };
-            let mut value = reply.value.get(*section).cloned().unwrap_or(Value::Null);
-            if value.is_null() {
+        for target in &targets {
+            let (Some(sub), Some(value)) = (schema.at(target), target.get(&reply.value)) else {
                 continue; // left out: keep what was there
-            }
-            structural.extend(normalize(&mut value, &sub, section));
-            body[*section] = value;
+            };
+            let mut value = value.clone();
+            structural.extend(normalize(&mut value, sub, &target.to_string()));
+            target.set(&mut body, value);
         }
         let now = assess(&body, language, &structural);
         fixed.extend(issues.iter().filter(|i| !now.contains(i)).cloned());
@@ -158,10 +160,6 @@ pub fn draft<T: Transport>(
         repairs,
     })?;
     Ok(Draft { card, mode, repairs, fixed })
-}
-
-fn section_schema(schema: &Schema, section: &str) -> Option<Schema> {
-    schema.at(&section.parse().ok()?).cloned()
 }
 
 /// The card's body with `format`, `version` and `default_language`.
@@ -193,19 +191,65 @@ fn assess(body: &Value, language: Language, structural: &[Issue]) -> Vec<Issue> 
     issues
 }
 
-/// The card sections the issues are in, in schema order.
-fn sections_of(issues: &[Issue]) -> Vec<&'static str> {
-    SECTIONS.iter().copied().filter(|s| issues.iter().any(|i| i.is_within(s))).collect()
+/// The fields to regenerate for `issues`: each issue's section and field
+/// (`speech_ja.examples[1]` → `speech_ja.examples`), or its section when
+/// the issue is about the section itself, in schema order. Only what is
+/// broken is rewritten, so a repair cannot spoil what was fine.
+pub fn repair_targets(issues: &[Issue]) -> Vec<FieldPath> {
+    let mut targets: Vec<FieldPath> = Vec::new();
+    for issue in issues {
+        let Ok(path) = issue.path.parse::<FieldPath>() else { continue };
+        if !SECTIONS.contains(&path.section()) {
+            continue;
+        }
+        let field = path.keys(2);
+        if !targets.iter().any(|t| field.is_within(t)) {
+            targets.retain(|t| !t.is_within(&field));
+            targets.push(field);
+        }
+    }
+    let order = |p: &FieldPath| SECTIONS.iter().position(|s| *s == p.section()).unwrap_or(usize::MAX);
+    targets.sort_by_key(order);
+    targets
 }
 
-/// The messages that ask to repair some sections of a card.
-pub fn repair_messages(body: &Value, issues: &[Issue], sections: &[&str], image: Option<&ImageInput>) -> Vec<Message> {
-    let card = serde_json::to_string_pretty(body).unwrap_or_default();
-    let keys = sections.join(", ");
+/// The language rule for a part of a card, restated in repair prompts
+/// (small models drift into the card's main language).
+fn language_rule(section: &str, language: Language) -> String {
+    match section {
+        "speech_ko" => "speech_ko: Korean (Hangul) only.".into(),
+        "speech_ja" => "speech_ja: Japanese (kana and kanji) only, no Korean.".into(),
+        "voice" => "voice: short English phrases only, no Korean or Japanese.".into(),
+        "name" => "name: ko in Hangul, ja in kana or kanji, ja_reading in kana, romanized in Latin letters.".into(),
+        other => format!("{other}: {}.", language.english_name()),
+    }
+}
+
+/// The messages that ask to rewrite the broken fields of a card. The card
+/// is shown with those fields blanked out (small models copy a value they
+/// can see), then the rules each one broke.
+pub fn repair_messages(
+    body: &Value,
+    issues: &[Issue],
+    targets: &[FieldPath],
+    language: Language,
+    image: Option<&ImageInput>,
+) -> Vec<Message> {
+    let mut shown = body.clone();
+    for target in targets {
+        target.set(&mut shown, Value::String("<to rewrite>".into()));
+    }
+    let names: Vec<String> = targets.iter().map(ToString::to_string).collect();
+    let mut sections: Vec<&str> = targets.iter().map(FieldPath::section).collect();
+    sections.dedup();
+    let rules: Vec<String> = sections.iter().map(|s| format!("- {}", language_rule(s, language))).collect();
     let text = format!(
-        "Here is a character card:\n{card}\n\nThese fields break the card's rules:\n{}\n\nRewrite the sections {keys} \
-         so they follow the rules; keep what was already fine. Reply with a JSON object with exactly the keys {keys}.",
-        issues.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n")
+        "Here is a character card:\n{}\n\nRewrite the fields marked <to rewrite>: {}. Their last values broke these \
+         rules:\n{}\n\nLanguages:\n{}\n\nReply with a JSON object holding only those fields, nested as in the card.",
+        serde_json::to_string_pretty(&shown).unwrap_or_default(),
+        names.join(", "),
+        issues.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n"),
+        rules.join("\n"),
     );
     let user = match image {
         Some(image) => Message::user_with_image(image.clone(), text),
@@ -227,19 +271,28 @@ pub struct Refine {
     pub image: Option<ImageInput>,
 }
 
-/// The messages that ask to regenerate one part of a card.
+/// The messages that ask to regenerate one part of a card. The card is
+/// shown with that part blanked out and the old value is quoted once, as
+/// the one the user turned down, with the user's words last: small models
+/// otherwise copy the old value back.
 pub fn refine_messages(card: &Card, path: &FieldPath, current: &Value, refine: &Refine) -> Vec<Message> {
     let mut body = serde_json::to_value(card).unwrap_or(Value::Null);
     if let Value::Object(map) = &mut body {
         map.remove("format");
         map.remove("version");
     }
+    path.set(&mut body, Value::String("<to rewrite>".into()));
     let lang = card.default_language.english_name();
-    let current = if current.is_null() { "(none yet: add one)".to_owned() } else { current.to_string() };
+    let old = if current.is_null() {
+        "There is no value yet: add one.".to_owned()
+    } else {
+        format!("The user turned down this value:\n{current}")
+    };
     let text = format!(
-        "Here is a character card:\n{}\n\nThe user reviewed `{path}` (now: {current}) and asks for this change:\n{}\n\n\
-         Write a new value for `{path}` only. Follow the request and the field's description, keep it consistent with \
-         the rest of the card, and write descriptive text in {lang}. Reply with a JSON object {{\"value\": ...}}.",
+        "Here is a character card:\n{}\n\nRewrite `{path}`. {old}\n\nWhat the user wants instead:\n{}\n\n\
+         Write a new value for `{path}` that does what the user asks. Follow the field's description, keep it \
+         consistent with the rest of the card, and write descriptive text in {lang}. Reply with a JSON object \
+         {{\"value\": ...}}.",
         serde_json::to_string_pretty(&body).unwrap_or_default(),
         refine.feedback.trim()
     );
@@ -252,7 +305,8 @@ pub fn refine_messages(card: &Card, path: &FieldPath, current: &Value, refine: &
 
 /// Regenerates the part of `card` at `refine.path` from the user's
 /// feedback. Everything else stays exactly as it was. If the new value
-/// breaks the rules the model gets one more try with the reasons.
+/// breaks the rules, or is the old one handed back, the model gets one more
+/// try with the reasons.
 pub fn refine<T: Transport>(
     client: &Client<T>,
     card: &Card,
@@ -282,6 +336,9 @@ pub fn refine<T: Transport>(
         let reply = client.structured(&request, &wrapper.to_json_schema("card_field"))?;
         let mut after = reply.value.get("value").cloned().unwrap_or(Value::Null);
         let mut issues = normalize(&mut after, &sub, &path_text);
+        if after == before {
+            issues.push(Issue::new(&path_text, "unchanged: write a new value that does what the user asks"));
+        }
         let mut value = original.clone();
         path.set(&mut value, after.clone());
         match Card::from_value_unchecked(value) {
@@ -374,10 +431,28 @@ mod tests {
         let sent = c.transport().bodies();
         let schema = &sent[1]["response_format"]["json_schema"]["schema"];
         assert_eq!(schema["required"], serde_json::json!(["speech_ko", "voice"]));
+        assert_eq!(schema["properties"]["speech_ko"]["required"], serde_json::json!(["examples"]));
+        assert_eq!(schema["properties"]["voice"]["required"], serde_json::json!(["timbre"]));
         let prompt = sent[1]["messages"][1]["content"].as_str().unwrap();
         assert!(prompt.contains("- speech_ko.examples: needs 3 to 5 entries, found 1"), "{prompt}");
+        assert!(prompt.contains("\"timbre\": \"<to rewrite>\"") && !prompt.contains("맑은 목소리"), "{prompt}");
+        assert!(prompt.contains("- voice: short English phrases only"), "{prompt}");
         // No picture needed for speech and voice.
         assert!(sent[1]["messages"][1]["content"].is_string());
+    }
+
+    #[test]
+    fn repair_targets_are_the_broken_fields() {
+        let issues = [
+            Issue::new("voice.timbre", "x"),
+            Issue::new("speech_ja.examples[1]", "x"),
+            Issue::new("speech_ja.examples[2]", "x"),
+            Issue::new("name", "expected an object"),
+            Issue::new("name.ko", "x"),
+            Issue::new("", "x"),
+        ];
+        let targets: Vec<String> = repair_targets(&issues).iter().map(ToString::to_string).collect();
+        assert_eq!(targets, ["name", "speech_ja.examples", "voice.timbre"]);
     }
 
     #[test]
@@ -406,6 +481,11 @@ mod tests {
             Refine { path: "speech_ko.examples".parse().unwrap(), feedback: "더 다정하게".into(), image: None };
         let r = refine(&c, &card, &request, &DraftOptions::default()).unwrap();
         assert_eq!(r.before, serde_json::to_value(&card.speech_ko.examples).unwrap());
+        // The old value is quoted once, outside the card.
+        let sent = c.transport().bodies();
+        let prompt = sent[0]["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(prompt.matches(&card.speech_ko.examples[0]).count(), 1, "{prompt}");
+        assert!(prompt.contains("\"examples\": \"<to rewrite>\""), "{prompt}");
         assert_eq!(r.after, new_lines["value"]);
         let mut expected = card.clone();
         expected.speech_ko.examples = serde_json::from_value(new_lines["value"].clone()).unwrap();
@@ -429,6 +509,23 @@ mod tests {
         let sent = c.transport().bodies();
         let retry = sent[1]["messages"].as_array().unwrap();
         assert!(retry[3]["content"].as_str().unwrap().contains("speech_ko.examples[3]: write it in Korean (Hangul)"));
+    }
+
+    #[test]
+    fn refine_retries_when_the_old_value_comes_back() {
+        let card = sample();
+        let old = serde_json::json!({ "value": card.concept });
+        let c = client(Scripted::new().content(&old.to_string()).content(r#"{"value": "별을 지키는 등불지기"}"#));
+        let request = Refine { path: "concept".parse().unwrap(), feedback: "더 짧게".into(), image: None };
+        let r = refine(&c, &card, &request, &DraftOptions::default()).unwrap();
+        assert_eq!(r.card.concept, "별을 지키는 등불지기");
+        let sent = c.transport().bodies();
+        let retry = sent[1]["messages"].as_array().unwrap();
+        assert!(retry[3]["content"].as_str().unwrap().contains("concept: unchanged"));
+
+        let c = client(Scripted::new().content(&old.to_string()).content(&old.to_string()));
+        let e = refine(&c, &card, &request, &DraftOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("unchanged"), "{e}");
     }
 
     #[test]

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub enum Emotion {
     Neutral,
     Smile,
+    Laugh,
     Sad,
     Angry,
     Surprised,
@@ -21,9 +22,10 @@ pub enum Emotion {
 
 impl Emotion {
     /// Every emotion, neutral first.
-    pub const ALL: [Emotion; 7] = [
+    pub const ALL: [Emotion; 8] = [
         Emotion::Neutral,
         Emotion::Smile,
+        Emotion::Laugh,
         Emotion::Sad,
         Emotion::Angry,
         Emotion::Surprised,
@@ -36,6 +38,7 @@ impl Emotion {
         match self {
             Emotion::Neutral => "neutral",
             Emotion::Smile => "smile",
+            Emotion::Laugh => "laugh",
             Emotion::Sad => "sad",
             Emotion::Angry => "angry",
             Emotion::Surprised => "surprised",
@@ -63,7 +66,7 @@ impl Emotion {
     /// may lack the brows `sad` and `angry` rest on.
     pub fn fallback(self) -> Emotion {
         match self {
-            Emotion::Shy => Emotion::Smile,
+            Emotion::Shy | Emotion::Laugh => Emotion::Smile,
             _ => Emotion::Neutral,
         }
     }
@@ -75,9 +78,8 @@ impl Emotion {
             name.trim().chars().map(|c| if c == '-' || c == ' ' { '_' } else { c.to_ascii_lowercase() }).collect();
         Some(match key.as_str() {
             "neutral" | "normal" | "calm" | "default" | "idle" | "none" => Emotion::Neutral,
-            "smile" | "smiling" | "happy" | "joy" | "glad" | "laugh" | "laughing" | "grin" | "excited" => {
-                Emotion::Smile
-            }
+            "smile" | "smiling" | "happy" | "joy" | "glad" | "grin" | "pleased" => Emotion::Smile,
+            "laugh" | "laughing" | "laughter" | "haha" | "giggle" | "excited" | "delighted" => Emotion::Laugh,
             "sad" | "sadness" | "cry" | "crying" | "upset" | "lonely" | "disappointed" => Emotion::Sad,
             "angry" | "anger" | "mad" | "annoyed" | "pout" | "pouting" | "irritated" => Emotion::Angry,
             "surprised" | "surprise" | "shocked" | "shock" | "astonished" | "wow" => Emotion::Surprised,
@@ -113,16 +115,25 @@ mod tests {
     #[test]
     fn aliases_and_case() {
         assert_eq!(Emotion::from_tag("Happy"), Some(Emotion::Smile));
+        assert_eq!(Emotion::from_tag("Laughing"), Some(Emotion::Laugh));
+        assert_eq!(Emotion::Laugh.fallback(), Emotion::Smile);
         assert_eq!(Emotion::from_tag(" BLUSH "), Some(Emotion::Shy));
         assert_eq!(Emotion::from_tag("eyes-closed"), Some(Emotion::EyesClosed));
         assert_eq!(Emotion::from_tag("eyes closed"), Some(Emotion::EyesClosed));
         assert_eq!(Emotion::from_tag("dance"), None);
     }
 
-    /// The tags name exactly the expressions the auto-rigger builds.
+    /// The tags name exactly the expressions the auto-rigger builds: the
+    /// ids in the table of docs/design/rig.md, section 3.8, the contract
+    /// `vts_rig::profile::EXPRESSIONS` follows. (Read from the document so
+    /// this crate's tests do not build the rigger.)
     #[test]
     fn expression_ids_are_the_rigs() {
-        let rig: Vec<&str> = vts_rig::profile::EXPRESSIONS.iter().map(|spec| spec.0).collect();
+        let rig_md = include_str!("../../../docs/design/rig.md");
+        let section = rig_md.split("### 3.8 Expressions").nth(1).expect("rig.md 3.8");
+        let section = section.split("\n### ").next().unwrap();
+        let rig: Vec<&str> =
+            section.lines().filter_map(|l| l.strip_prefix("| `")).filter_map(|l| l.split('`').next()).collect();
         let ours: Vec<&str> = Emotion::ALL.iter().filter_map(|e| e.expression_id()).collect();
         assert_eq!(ours, rig);
         for id in rig {

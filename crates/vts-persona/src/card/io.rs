@@ -132,6 +132,13 @@ mod tests {
     }
 
     #[test]
+    fn cards_written_before_laugh_still_read() {
+        let mut value = serde_json::to_value(sample()).unwrap();
+        value["expressions"].as_object_mut().unwrap().remove("laugh");
+        assert_eq!(Card::from_json(&value.to_string()).unwrap().expressions.laugh, "");
+    }
+
+    #[test]
     fn header_errors_come_first() {
         let mut value = serde_json::to_value(sample()).unwrap();
         value["version"] = 2.into();

@@ -96,6 +96,32 @@ impl Schema {
         JsonSchema::new(name, self.to_json())
     }
 
+    /// This object schema with only the properties on `paths` (a path that
+    /// ends at a property keeps all of it). `None` when no path is in the
+    /// schema.
+    pub fn prune(&self, paths: &[FieldPath]) -> Option<Schema> {
+        self.prune_at(paths, 0)
+    }
+
+    fn prune_at(&self, paths: &[FieldPath], depth: usize) -> Option<Schema> {
+        if paths.iter().any(|p| p.segments.len() == depth) {
+            return Some(self.clone());
+        }
+        let Schema::Object { properties, description } = self else { return None };
+        let kept: Vec<(&'static str, Schema)> = properties
+            .iter()
+            .filter_map(|(key, sub)| {
+                let below: Vec<FieldPath> = paths
+                    .iter()
+                    .filter(|p| matches!(p.segments.get(depth), Some(Segment::Key(k)) if k == key))
+                    .cloned()
+                    .collect();
+                if below.is_empty() { None } else { Some((*key, sub.prune_at(&below, depth + 1)?)) }
+            })
+            .collect();
+        (!kept.is_empty()).then(|| Schema::Object { properties: kept, description: description.clone() })
+    }
+
     /// An object schema with the given properties (a wrapper for a part of
     /// a card).
     pub fn wrap(properties: Vec<(&'static str, Schema)>) -> Schema {
@@ -342,17 +368,16 @@ pub fn card_schema(language: Language) -> Schema {
             (
                 "voice",
                 Schema::object(
-                    "The character's voice for a voice designer, as short English phrases.",
+                    // No example values: small models copy them verbatim.
+                    "The character's voice for a voice designer, as short English phrases chosen for this character \
+                     from the picture and personality.",
                     vec![
-                        ("gender", Schema::text("In English, e.g. Female.")),
-                        ("age", Schema::text("The age the voice sounds, in English, e.g. sounds about 17 years old.")),
-                        ("pitch", Schema::text("In English, e.g. high pitch with lively rises.")),
-                        ("timbre", Schema::text("In English, e.g. clear, bright and slightly airy timbre.")),
-                        ("pace", Schema::text("In English, e.g. brisk, light pace.")),
-                        (
-                            "emotion",
-                            Schema::text("The usual emotional colour, in English, e.g. cheerful, warm underneath."),
-                        ),
+                        ("gender", Schema::text("Female, Male or another short phrase, in English.")),
+                        ("age", Schema::text("How old the voice sounds, in English.")),
+                        ("pitch", Schema::text("How high or low the voice is and how it moves, in English.")),
+                        ("timbre", Schema::text("The voice's colour and texture, in English.")),
+                        ("pace", Schema::text("How fast the character speaks, in English.")),
+                        ("emotion", Schema::text("The usual emotional colour of the voice, in English.")),
                         ("extra", Schema::text("Anything else about the voice, in English, or empty.")),
                     ],
                 ),
@@ -360,7 +385,10 @@ pub fn card_schema(language: Language) -> Schema {
             (
                 "expressions",
                 Schema::object(
-                    format!("When the character shows each facial expression, in {lang}; empty if rarely."),
+                    format!(
+                        "For each facial expression, the situations that bring it on (what happens, not how the face \
+                         looks), in {lang}; empty if the character rarely shows it."
+                    ),
                     vec![
                         (
                             "default",
@@ -370,11 +398,12 @@ pub fn card_schema(language: Language) -> Schema {
                                     .into(),
                             },
                         ),
-                        ("smile", Schema::text(format!("When the character smiles, in {lang}."))),
-                        ("sad", Schema::text(format!("When the character looks sad, in {lang}."))),
-                        ("angry", Schema::text(format!("When the character looks angry or sulks, in {lang}."))),
-                        ("surprised", Schema::text(format!("When the character looks surprised, in {lang}."))),
-                        ("shy", Schema::text(format!("When the character blushes, in {lang}."))),
+                        ("smile", Schema::text(format!("What makes the character smile, in {lang}."))),
+                        ("laugh", Schema::text(format!("What makes the character laugh out loud, in {lang}."))),
+                        ("sad", Schema::text(format!("What makes the character sad, in {lang}."))),
+                        ("angry", Schema::text(format!("What makes the character angry or sulk, in {lang}."))),
+                        ("surprised", Schema::text(format!("What surprises the character, in {lang}."))),
+                        ("shy", Schema::text(format!("What makes the character blush, in {lang}."))),
                         ("eyes_closed", Schema::text(format!("When the character closes the eyes, in {lang}."))),
                     ],
                 ),
@@ -442,6 +471,18 @@ impl fmt::Display for FieldPath {
 }
 
 impl FieldPath {
+    /// The path cut to its first `n` keys, list indices dropped:
+    /// `speech_ko.examples[2]` → `speech_ko.examples` for 2.
+    pub fn keys(&self, n: usize) -> FieldPath {
+        let segments = self.segments.iter().filter(|s| matches!(s, Segment::Key(_))).take(n).cloned().collect();
+        FieldPath { segments }
+    }
+
+    /// Whether `self` is `other` or inside it.
+    pub fn is_within(&self, other: &FieldPath) -> bool {
+        self.segments.starts_with(&other.segments)
+    }
+
     /// The top-level section the path is in, e.g. `speech_ko`.
     pub fn section(&self) -> &str {
         match self.segments.first() {
@@ -583,6 +624,22 @@ mod tests {
         assert!(schema.at(&"voice.accent".parse().unwrap()).is_none());
         assert!(schema.at(&"speech_ko.examples[5]".parse().unwrap()).is_none());
         assert!(schema.at(&"concept[0]".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn prune_keeps_the_paths() {
+        let schema = card_schema(Language::Korean);
+        let paths: Vec<FieldPath> =
+            ["speech_ja.examples", "voice", "speech_ja.endings"].iter().map(|p| p.parse().unwrap()).collect();
+        let pruned: Value = serde_json::from_str(&schema.prune(&paths).unwrap().to_json()).unwrap();
+        assert_eq!(pruned["required"], serde_json::json!(["speech_ja", "voice"]));
+        assert_eq!(pruned["properties"]["speech_ja"]["required"], serde_json::json!(["endings", "examples"]));
+        assert_eq!(pruned["properties"]["voice"]["required"].as_array().unwrap().len(), 7);
+        assert!(schema.prune(&["nothing".parse().unwrap()]).is_none());
+        let p: FieldPath = "speech_ko.examples[2]".parse().unwrap();
+        assert_eq!(p.keys(2).to_string(), "speech_ko.examples");
+        assert_eq!(p.keys(1).to_string(), "speech_ko");
+        assert!(p.is_within(&p.keys(1)) && !p.keys(1).is_within(&p));
     }
 
     #[test]

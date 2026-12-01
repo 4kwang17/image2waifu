@@ -247,6 +247,10 @@ pub struct ExpressionHints {
     /// The resting face: usually neutral, smile for a sunny character.
     pub default: Emotion,
     pub smile: String,
+    /// Added after the first cards were written, so older cards without it
+    /// still read.
+    #[serde(default)]
+    pub laugh: String,
     pub sad: String,
     pub angry: String,
     pub surprised: String,
@@ -260,6 +264,7 @@ impl ExpressionHints {
         match emotion {
             Emotion::Neutral => "",
             Emotion::Smile => &self.smile,
+            Emotion::Laugh => &self.laugh,
             Emotion::Sad => &self.sad,
             Emotion::Angry => &self.angry,
             Emotion::Surprised => &self.surprised,

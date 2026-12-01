@@ -292,6 +292,7 @@ fn korean_default_hint(e: Emotion) -> &'static str {
     match e {
         Emotion::Neutral => "평소 얼굴",
         Emotion::Smile => "기쁘거나 즐거울 때",
+        Emotion::Laugh => "소리 내어 웃을 때",
         Emotion::Sad => "슬프거나 서운할 때",
         Emotion::Angry => "화나거나 삐쳤을 때",
         Emotion::Surprised => "놀랐을 때",
@@ -304,6 +305,7 @@ fn japanese_default_hint(e: Emotion) -> &'static str {
     match e {
         Emotion::Neutral => "ふだんの顔",
         Emotion::Smile => "嬉しいとき、楽しいとき",
+        Emotion::Laugh => "声を出して笑うとき",
         Emotion::Sad => "悲しいとき、寂しいとき",
         Emotion::Angry => "怒ったとき、すねたとき",
         Emotion::Surprised => "驚いたとき",

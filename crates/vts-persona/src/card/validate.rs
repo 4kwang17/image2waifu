@@ -152,7 +152,7 @@ impl Card {
         v.line("appearance.apparent_age", &look.apparent_age, ITEM_CHARS);
 
         let ko = &self.speech_ko;
-        v.note("speech_ko.level_note", &ko.level_note, ko.level == SpeechLevel::Mixed, "mixed");
+        v.note("speech_ko.level_note", &ko.level_note, ko.level == SpeechLevel::Mixed, Script::Korean);
         if v.line("speech_ko.first_person", &ko.first_person, FIRST_PERSON_CHARS) && !contains_hangul(&ko.first_person)
         {
             v.push("speech_ko.first_person", "write the pronoun in Hangul, e.g. 나 or 저");
@@ -160,16 +160,18 @@ impl Card {
         v.spoken_list("speech_ko.endings", &ko.endings, ENDINGS, ENDING_CHARS, Script::Korean);
         v.spoken_list("speech_ko.catchphrases", &ko.catchphrases, CATCHPHRASES, ITEM_CHARS, Script::Korean);
         v.list("speech_ko.never_says", &ko.never_says, NEVER_SAYS, ITEM_CHARS);
+        v.script_list("speech_ko.never_says", &ko.never_says, ITEM_CHARS, Script::Korean);
         v.spoken_list("speech_ko.examples", &ko.examples, EXAMPLES, EXAMPLE_CHARS, Script::Korean);
 
         let ja = &self.speech_ja;
-        v.note("speech_ja.politeness_note", &ja.politeness_note, ja.politeness == Politeness::Mixed, "mixed");
+        v.note("speech_ja.politeness_note", &ja.politeness_note, ja.politeness == Politeness::Mixed, Script::Japanese);
         if v.line("speech_ja.first_person", &ja.first_person, FIRST_PERSON_CHARS) && !looks_japanese(&ja.first_person) {
             v.push("speech_ja.first_person", "write 一人称 in kana or kanji, e.g. わたし or 僕");
         }
         v.spoken_list("speech_ja.endings", &ja.endings, ENDINGS, ENDING_CHARS, Script::Japanese);
         v.spoken_list("speech_ja.catchphrases", &ja.catchphrases, CATCHPHRASES, ITEM_CHARS, Script::Japanese);
         v.list("speech_ja.never_says", &ja.never_says, NEVER_SAYS, ITEM_CHARS);
+        v.script_list("speech_ja.never_says", &ja.never_says, ITEM_CHARS, Script::Japanese);
         v.spoken_list("speech_ja.examples", &ja.examples, EXAMPLES, EXAMPLE_CHARS, Script::Japanese);
 
         let voice = &self.voice;
@@ -193,6 +195,7 @@ impl Card {
         let hints = &self.expressions;
         for (field, value) in [
             ("smile", &hints.smile),
+            ("laugh", &hints.laugh),
             ("sad", &hints.sad),
             ("angry", &hints.angry),
             ("surprised", &hints.surprised),
@@ -258,12 +261,36 @@ impl Checker {
         true
     }
 
-    /// The note that says when a mixed level applies.
-    fn note(&mut self, path: &str, value: &str, required: bool, level: &str) {
+    /// The note that says when a mixed level applies, in its language.
+    fn note(&mut self, path: &str, value: &str, required: bool, script: Script) {
         if required && value.trim().is_empty() {
-            self.push(path, format!("say when each level is used (the level is {level:?})"));
-        } else {
-            self.optional_line(path, value, limits::NOTE_CHARS);
+            self.push(path, "say when each level is used (the level is \"mixed\")");
+        } else if self.optional_line(path, value, limits::NOTE_CHARS) && !value.trim().is_empty() {
+            self.script(path, value, script);
+        }
+    }
+
+    /// `value` is written in `script`'s language.
+    fn script(&mut self, path: &str, value: &str, script: Script) {
+        match script {
+            Script::Korean if contains_kana(value) => {
+                self.push(path, "it has Japanese kana in it; write it all in Korean (Hangul)")
+            }
+            Script::Korean if !contains_hangul(value) => self.push(path, "write it in Korean (Hangul)"),
+            Script::Japanese if contains_hangul(value) => {
+                self.push(path, "it has Korean Hangul in it; write it all in Japanese (kana or kanji)")
+            }
+            Script::Japanese if !looks_japanese(value) => self.push(path, "write it in Japanese (kana or kanji)"),
+            _ => {}
+        }
+    }
+
+    /// Every entry `list` accepted is written in `script`'s language.
+    fn script_list(&mut self, path: &str, items: &[String], max: usize, script: Script) {
+        for (i, item) in items.iter().enumerate() {
+            if !(item.trim().is_empty() || item.contains('\n') || item.chars().count() > max) {
+                self.script(&format!("{path}[{i}]"), item, script);
+            }
         }
     }
 
@@ -310,11 +337,7 @@ impl Checker {
             } else if contains_markdown(item) {
                 self.push(at, "no markdown");
             } else {
-                match script {
-                    Script::Korean if !contains_hangul(item) => self.push(at, "write it in Korean (Hangul)"),
-                    Script::Japanese if !looks_japanese(item) => self.push(at, "write it in Japanese (kana or kanji)"),
-                    _ => {}
-                }
+                self.script(&at, item, script);
             }
         }
     }
@@ -366,7 +389,7 @@ mod tests {
         card.speech_ko.examples[1] = "좋아 😀".into();
         card.speech_ko.examples[2] = "Hello there".into();
         card.speech_ja.examples[0] = "**やった**".into();
-        card.speech_ja.examples[1] = "안녕".into();
+        card.speech_ja.examples[1] = "今日は、彼女が来셨어요。".into();
         let issues: Vec<String> = card.issues().iter().map(ToString::to_string).collect();
         assert_eq!(
             issues,
@@ -374,7 +397,26 @@ mod tests {
                 "speech_ko.examples[1]: no emoji or symbols a voice cannot say",
                 "speech_ko.examples[2]: write it in Korean (Hangul)",
                 "speech_ja.examples[0]: no markdown",
-                "speech_ja.examples[1]: write it in Japanese (kana or kanji)",
+                "speech_ja.examples[1]: it has Korean Hangul in it; write it all in Japanese (kana or kanji)",
+            ]
+        );
+    }
+
+    #[test]
+    fn notes_and_never_says_are_in_their_language() {
+        let mut card = sample();
+        card.speech_ko.level_note = "polite first".into();
+        card.speech_ko.never_says[0] = "swearing".into();
+        card.speech_ja.politeness_note = "相手によって 달라".into();
+        card.speech_ja.never_says[0] = "swearing".into();
+        let issues: Vec<String> = card.issues().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            issues,
+            [
+                "speech_ko.level_note: write it in Korean (Hangul)",
+                "speech_ko.never_says[0]: write it in Korean (Hangul)",
+                "speech_ja.politeness_note: it has Korean Hangul in it; write it all in Japanese (kana or kanji)",
+                "speech_ja.never_says[0]: write it in Japanese (kana or kanji)",
             ]
         );
     }
