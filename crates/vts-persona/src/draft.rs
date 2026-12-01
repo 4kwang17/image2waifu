@@ -1,0 +1,454 @@
+//! The persona stage's review loop: a vision model drafts the whole card
+//! from the picture in one schema-constrained call; what breaks the card's
+//! rules is repaired section by section; and [`refine`] regenerates one
+//! field or section from the user's feedback, leaving the rest untouched.
+
+use serde_json::{Map, Value};
+
+use crate::card::normalize::normalize;
+use crate::card::schema::{FieldPath, FieldPathError, SECTIONS, Schema, card_schema};
+use crate::card::{Card, FORMAT, Issue, Language, VERSION};
+use crate::llm::{ChatRequest, Client, ImageInput, LlmError, Message, StructuredMode, Transport};
+
+/// What the user tells the drafter. Everything is optional.
+#[derive(Debug, Clone, Default)]
+pub struct DraftHints {
+    /// The character's name, in any script.
+    pub name: Option<String>,
+    /// The vibe the user wants, in their own words.
+    pub vibe: Option<String>,
+    /// The character's usual language; the card's descriptive text is
+    /// written in it. Korean if unset.
+    pub language: Option<Language>,
+}
+
+/// Knobs for drafting and refining.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DraftOptions {
+    /// Repair rounds after the draft.
+    pub max_repairs: u32,
+    pub temperature: f32,
+    pub repair_temperature: f32,
+    /// Reply length limit for the draft; a card in two languages runs to
+    /// 1500-2500 tokens.
+    pub max_tokens: u32,
+}
+
+impl Default for DraftOptions {
+    fn default() -> Self {
+        Self { max_repairs: 2, temperature: 0.7, repair_temperature: 0.3, max_tokens: 4096 }
+    }
+}
+
+/// A drafted card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draft {
+    pub card: Card,
+    /// How the server gave JSON.
+    pub mode: StructuredMode,
+    /// Repair rounds it took.
+    pub repairs: u32,
+    /// What the repairs fixed, for the review log.
+    pub fixed: Vec<Issue>,
+}
+
+/// A refined card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refined {
+    pub card: Card,
+    pub path: FieldPath,
+    /// The value at `path` before and after (`null` before for a list line
+    /// that was added).
+    pub before: Value,
+    pub after: Value,
+}
+
+/// Why drafting or refining failed.
+#[derive(Debug, thiserror::Error)]
+pub enum PersonaError {
+    #[error(transparent)]
+    Llm(#[from] LlmError),
+    #[error(transparent)]
+    Path(#[from] FieldPathError),
+    #[error("{0:?} is not a part of a card a model writes; regenerate one of {sections}", sections = SECTIONS.join(", "))]
+    UnknownPath(String),
+    /// The model's card still breaks rules after the repair rounds. `value`
+    /// is the card as far as it got, for the user to fix by hand.
+    #[error("the card still breaks {} rule(s) after {repairs} repair round(s): {}", issues.len(), list(issues))]
+    Invalid { value: Value, issues: Vec<Issue>, repairs: u32 },
+}
+
+fn list(issues: &[Issue]) -> String {
+    issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+}
+
+const SYSTEM: &str = "You design characters for AI VTubers who stream in Korean and Japanese. From a character \
+picture you write a character card: what the picture shows, a name, a personality and backstory that fit the \
+picture, how the character talks in Korean and in Japanese, a voice description and when each facial expression \
+shows. Describe the appearance only from what is visible; invent the rest so it fits the picture. Write natural, \
+native-sounding Korean and Japanese, and keep everything suitable for a general audience. You answer with JSON.";
+
+/// The messages that ask for a draft.
+pub fn draft_messages(image: &ImageInput, hints: &DraftHints) -> Vec<Message> {
+    let lang = hints.language.unwrap_or(Language::Korean).english_name();
+    let mut text = String::from("Draft the character card for the character in this picture.\n");
+    if let Some(name) = hints.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        text.push_str(&format!(
+            "The character's name is {name}. Write it in Hangul, in Japanese, as a kana reading and in Latin letters.\n"
+        ));
+    }
+    if let Some(vibe) = hints.vibe.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        text.push_str(&format!("The user wants this vibe: {vibe}\n"));
+    }
+    text.push_str(&format!(
+        "The character usually speaks {lang}. Write the appearance, concept, personality, backstory and expression \
+         hints in {lang}. Write speech_ko in Korean and speech_ja in Japanese; the example lines are what this \
+         character would say to viewers on a live stream. Write the voice as short English phrases."
+    ));
+    vec![Message::system(SYSTEM), Message::user_with_image(image.clone(), text)]
+}
+
+/// Drafts a card from a picture, then repairs what breaks the rules.
+pub fn draft<T: Transport>(
+    client: &Client<T>,
+    image: &ImageInput,
+    hints: &DraftHints,
+    options: &DraftOptions,
+) -> Result<Draft, PersonaError> {
+    let language = hints.language.unwrap_or(Language::Korean);
+    let schema = card_schema(language);
+    let request =
+        ChatRequest::new(draft_messages(image, hints)).temperature(options.temperature).max_tokens(options.max_tokens);
+    let reply = client.structured(&request, &schema.to_json_schema("character_card"))?;
+    let mode = reply.mode;
+    let mut body = reply.value;
+    let mut structural = normalize(&mut body, &schema, "");
+    let mut issues = assess(&body, language, &structural);
+    let mut repairs = 0;
+    let mut fixed = Vec::new();
+    while !issues.is_empty() && repairs < options.max_repairs {
+        repairs += 1;
+        let sections = sections_of(&issues);
+        let wrapper = Schema::wrap(sections.iter().filter_map(|s| Some((*s, section_schema(&schema, s)?))).collect());
+        let with_image = sections.contains(&"appearance").then_some(image);
+        let request = ChatRequest::new(repair_messages(&body, &issues, &sections, with_image))
+            .temperature(options.repair_temperature)
+            .max_tokens(options.max_tokens);
+        let reply = client.structured(&request, &wrapper.to_json_schema("card_repair"))?;
+        structural.clear();
+        for section in &sections {
+            let Some(sub) = section_schema(&schema, section) else { continue };
+            let mut value = reply.value.get(*section).cloned().unwrap_or(Value::Null);
+            if value.is_null() {
+                continue; // left out: keep what was there
+            }
+            structural.extend(normalize(&mut value, &sub, section));
+            body[*section] = value;
+        }
+        let now = assess(&body, language, &structural);
+        fixed.extend(issues.iter().filter(|i| !now.contains(i)).cloned());
+        issues = now;
+    }
+    if !issues.is_empty() {
+        return Err(PersonaError::Invalid { value: with_header(body, language), issues, repairs });
+    }
+    let card = Card::from_value_unchecked(with_header(body, language)).map_err(|e| PersonaError::Invalid {
+        value: Value::Null,
+        issues: vec![Issue::new("", e.to_string())],
+        repairs,
+    })?;
+    Ok(Draft { card, mode, repairs, fixed })
+}
+
+fn section_schema(schema: &Schema, section: &str) -> Option<Schema> {
+    schema.at(&section.parse().ok()?).cloned()
+}
+
+/// The card's body with `format`, `version` and `default_language`.
+fn with_header(body: Value, language: Language) -> Value {
+    let mut map = Map::new();
+    map.insert("format".into(), FORMAT.into());
+    map.insert("version".into(), VERSION.into());
+    if let Value::Object(fields) = body {
+        map.extend(fields);
+    }
+    map.insert("default_language".into(), language.code().into());
+    Value::Object(map)
+}
+
+/// Every issue of a card body: what tidying could not fix, then the rules
+/// it breaks.
+fn assess(body: &Value, language: Language, structural: &[Issue]) -> Vec<Issue> {
+    let mut issues = structural.to_vec();
+    match Card::from_value_unchecked(with_header(body.clone(), language)) {
+        Ok(card) => {
+            for issue in card.issues() {
+                if !issues.iter().any(|i| i.path == issue.path) {
+                    issues.push(issue);
+                }
+            }
+        }
+        Err(e) => issues.push(Issue::new("", e.to_string())),
+    }
+    issues
+}
+
+/// The card sections the issues are in, in schema order.
+fn sections_of(issues: &[Issue]) -> Vec<&'static str> {
+    SECTIONS.iter().copied().filter(|s| issues.iter().any(|i| i.is_within(s))).collect()
+}
+
+/// The messages that ask to repair some sections of a card.
+pub fn repair_messages(body: &Value, issues: &[Issue], sections: &[&str], image: Option<&ImageInput>) -> Vec<Message> {
+    let card = serde_json::to_string_pretty(body).unwrap_or_default();
+    let keys = sections.join(", ");
+    let text = format!(
+        "Here is a character card:\n{card}\n\nThese fields break the card's rules:\n{}\n\nRewrite the sections {keys} \
+         so they follow the rules; keep what was already fine. Reply with a JSON object with exactly the keys {keys}.",
+        issues.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n")
+    );
+    let user = match image {
+        Some(image) => Message::user_with_image(image.clone(), text),
+        None => Message::user(text),
+    };
+    vec![Message::system(SYSTEM), user]
+}
+
+/// A request to regenerate one part of a card.
+#[derive(Debug, Clone)]
+pub struct Refine {
+    /// What to regenerate: a section (`voice`), a field
+    /// (`speech_ko.examples`) or one list entry (`speech_ko.examples[2]`;
+    /// one past the end adds an entry).
+    pub path: FieldPath,
+    /// What the user wants changed, in their words.
+    pub feedback: String,
+    /// The picture, for changes that need it (appearance).
+    pub image: Option<ImageInput>,
+}
+
+/// The messages that ask to regenerate one part of a card.
+pub fn refine_messages(card: &Card, path: &FieldPath, current: &Value, refine: &Refine) -> Vec<Message> {
+    let mut body = serde_json::to_value(card).unwrap_or(Value::Null);
+    if let Value::Object(map) = &mut body {
+        map.remove("format");
+        map.remove("version");
+    }
+    let lang = card.default_language.english_name();
+    let current = if current.is_null() { "(none yet: add one)".to_owned() } else { current.to_string() };
+    let text = format!(
+        "Here is a character card:\n{}\n\nThe user reviewed `{path}` (now: {current}) and asks for this change:\n{}\n\n\
+         Write a new value for `{path}` only. Follow the request and the field's description, keep it consistent with \
+         the rest of the card, and write descriptive text in {lang}. Reply with a JSON object {{\"value\": ...}}.",
+        serde_json::to_string_pretty(&body).unwrap_or_default(),
+        refine.feedback.trim()
+    );
+    let user = match &refine.image {
+        Some(image) => Message::user_with_image(image.clone(), text),
+        None => Message::user(text),
+    };
+    vec![Message::system(SYSTEM), user]
+}
+
+/// Regenerates the part of `card` at `refine.path` from the user's
+/// feedback. Everything else stays exactly as it was. If the new value
+/// breaks the rules the model gets one more try with the reasons.
+pub fn refine<T: Transport>(
+    client: &Client<T>,
+    card: &Card,
+    refine: &Refine,
+    options: &DraftOptions,
+) -> Result<Refined, PersonaError> {
+    let path = &refine.path;
+    let path_text = path.to_string();
+    if !SECTIONS.contains(&path.section()) {
+        return Err(PersonaError::UnknownPath(path_text));
+    }
+    let schema = card_schema(card.default_language);
+    let sub = schema.at(path).cloned().ok_or_else(|| PersonaError::UnknownPath(path_text.clone()))?;
+    let original = serde_json::to_value(card).map_err(|e| LlmError::InvalidRequest(e.to_string()))?;
+    let before = path.get(&original).cloned().unwrap_or(Value::Null);
+    // Only an index one past the end of a list may be new.
+    let mut probe = original.clone();
+    if !path.set(&mut probe, Value::Null) {
+        return Err(PersonaError::UnknownPath(path_text));
+    }
+    let wrapper = Schema::wrap(vec![("value", sub.clone())]);
+    let mut messages = refine_messages(card, path, &before, refine);
+    let mut last_issues = Vec::new();
+    for attempt in 0..2 {
+        let request =
+            ChatRequest::new(messages.clone()).temperature(options.temperature).max_tokens(options.max_tokens);
+        let reply = client.structured(&request, &wrapper.to_json_schema("card_field"))?;
+        let mut after = reply.value.get("value").cloned().unwrap_or(Value::Null);
+        let mut issues = normalize(&mut after, &sub, &path_text);
+        let mut value = original.clone();
+        path.set(&mut value, after.clone());
+        match Card::from_value_unchecked(value) {
+            Ok(new_card) => {
+                for issue in new_card.issues() {
+                    if issue.is_within(&path_text) && !issues.iter().any(|i| i.path == issue.path) {
+                        issues.push(issue);
+                    }
+                }
+                if issues.is_empty() {
+                    return Ok(Refined { card: new_card, path: path.clone(), before, after });
+                }
+            }
+            Err(e) => issues.push(Issue::new(&path_text, e.to_string())),
+        }
+        if attempt == 0 {
+            messages.push(Message::assistant(serde_json::json!({ "value": after }).to_string()));
+            messages.push(Message::user(format!(
+                "That value breaks the card's rules:\n{}\nWrite it again so it follows them.",
+                issues.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n")
+            )));
+        }
+        last_issues = issues;
+    }
+    Err(PersonaError::Invalid { value: original, issues: last_issues, repairs: 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::tests::sample;
+    use crate::llm::{Endpoint, Scripted};
+
+    fn client(t: Scripted) -> Client<Scripted> {
+        Client::with_transport(Endpoint::new("http://h/v1", "vision"), t)
+    }
+
+    fn image() -> ImageInput {
+        ImageInput::from_bytes(b"\x89PNG\r\n\x1a\n").unwrap()
+    }
+
+    /// The sample card's body, as a model would write it.
+    fn body() -> Value {
+        let mut v = serde_json::to_value(sample()).unwrap();
+        let map = v.as_object_mut().unwrap();
+        for key in ["format", "version", "default_language"] {
+            map.remove(key);
+        }
+        v
+    }
+
+    #[test]
+    fn draft_messages_carry_the_picture_and_hints() {
+        let hints =
+            DraftHints { name: Some("루미".into()), vibe: Some("cozy".into()), language: Some(Language::Japanese) };
+        let m = draft_messages(&image(), &hints);
+        assert!(m[1].has_image());
+        let text = m[1].text();
+        assert!(
+            text.contains("name is 루미") && text.contains("vibe: cozy") && text.contains("usually speaks Japanese")
+        );
+    }
+
+    #[test]
+    fn a_good_draft_needs_no_repair() {
+        let c = client(Scripted::new().content(&body().to_string()));
+        let d = draft(&c, &image(), &DraftHints::default(), &DraftOptions::default()).unwrap();
+        assert_eq!(d.card, sample());
+        assert_eq!((d.mode, d.repairs), (StructuredMode::JsonSchema, 0));
+        let sent = c.transport().bodies();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["response_format"]["json_schema"]["name"], "character_card");
+        assert_eq!(sent[0]["messages"][1]["content"][0]["type"], "image_url");
+    }
+
+    #[test]
+    fn repairs_only_the_broken_sections() {
+        let mut broken = body();
+        broken["speech_ko"]["examples"] = serde_json::json!(["안녕!"]);
+        broken["voice"]["timbre"] = "맑은 목소리".into();
+        let fixed_ko = body()["speech_ko"].clone();
+        let fixed_voice = body()["voice"].clone();
+        let repair = serde_json::json!({"speech_ko": fixed_ko, "voice": fixed_voice});
+        let c = client(Scripted::new().content(&broken.to_string()).content(&repair.to_string()));
+        let d = draft(&c, &image(), &DraftHints::default(), &DraftOptions::default()).unwrap();
+        assert_eq!(d.card, sample());
+        assert_eq!(d.repairs, 1);
+        let fixed: Vec<&str> = d.fixed.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(fixed, ["speech_ko.examples", "voice.timbre"]);
+        let sent = c.transport().bodies();
+        let schema = &sent[1]["response_format"]["json_schema"]["schema"];
+        assert_eq!(schema["required"], serde_json::json!(["speech_ko", "voice"]));
+        let prompt = sent[1]["messages"][1]["content"].as_str().unwrap();
+        assert!(prompt.contains("- speech_ko.examples: needs 3 to 5 entries, found 1"), "{prompt}");
+        // No picture needed for speech and voice.
+        assert!(sent[1]["messages"][1]["content"].is_string());
+    }
+
+    #[test]
+    fn gives_up_with_the_issues_and_the_card_so_far() {
+        let mut broken = body();
+        broken["name"]["ko"] = "Lumi".into();
+        let still =
+            serde_json::json!({"name": {"ko": "Lumi", "ja": "ルミ", "ja_reading": "るみ", "romanized": "Lumi"}});
+        let c = client(Scripted::new().content(&broken.to_string()).content(&still.to_string()));
+        let options = DraftOptions { max_repairs: 1, ..DraftOptions::default() };
+        let e = draft(&c, &image(), &DraftHints::default(), &options).unwrap_err();
+        let PersonaError::Invalid { value, issues, repairs } = e else { panic!("{e}") };
+        assert_eq!(repairs, 1);
+        assert_eq!(issues, [Issue::new("name.ko", "write the Korean name in Hangul, e.g. 루나")]);
+        assert_eq!(value["format"], "vts-persona");
+        assert_eq!(value["name"]["ko"], "Lumi");
+    }
+
+    #[test]
+    fn refine_changes_one_field_only() {
+        let card = sample();
+        let new_lines =
+            serde_json::json!({"value": ["오늘도 와 줬구나!", "등불 켤게!", "별 보러 갈래?", "차 한 잔 할래?"]});
+        let c = client(Scripted::new().content(&new_lines.to_string()));
+        let request =
+            Refine { path: "speech_ko.examples".parse().unwrap(), feedback: "더 다정하게".into(), image: None };
+        let r = refine(&c, &card, &request, &DraftOptions::default()).unwrap();
+        assert_eq!(r.before, serde_json::to_value(&card.speech_ko.examples).unwrap());
+        assert_eq!(r.after, new_lines["value"]);
+        let mut expected = card.clone();
+        expected.speech_ko.examples = serde_json::from_value(new_lines["value"].clone()).unwrap();
+        assert_eq!(r.card, expected);
+        let sent = c.transport().bodies();
+        let prompt = sent[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(prompt.contains("`speech_ko.examples`") && prompt.contains("더 다정하게"), "{prompt}");
+        assert_eq!(sent[0]["response_format"]["json_schema"]["schema"]["properties"]["value"]["type"], "array");
+    }
+
+    #[test]
+    fn refine_one_line_and_retry_once() {
+        let card = sample();
+        let c = client(Scripted::new().content(r#"{"value": "Hello!"}"#).content(r#"{"value": "새로운 대사야!"}"#));
+        let request =
+            Refine { path: "speech_ko.examples[3]".parse().unwrap(), feedback: "add one".into(), image: None };
+        let r = refine(&c, &card, &request, &DraftOptions::default()).unwrap();
+        assert_eq!(r.before, Value::Null);
+        assert_eq!(r.card.speech_ko.examples.len(), 4);
+        assert_eq!(r.card.speech_ko.examples[3], "새로운 대사야!");
+        let sent = c.transport().bodies();
+        let retry = sent[1]["messages"].as_array().unwrap();
+        assert!(retry[3]["content"].as_str().unwrap().contains("speech_ko.examples[3]: write it in Korean (Hangul)"));
+    }
+
+    #[test]
+    fn refine_rejects_unknown_paths() {
+        let c = client(Scripted::new());
+        let card = sample();
+        for path in ["default_language", "voice.accent", "speech_ko.examples[7]", "format"] {
+            let request = Refine { path: path.parse().unwrap(), feedback: String::new(), image: None };
+            let e = refine(&c, &card, &request, &DraftOptions::default()).unwrap_err();
+            assert!(matches!(e, PersonaError::UnknownPath(_)), "{path}: {e}");
+        }
+        assert!(c.transport().sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn refine_gives_up_after_two_tries() {
+        let card = sample();
+        let c = client(Scripted::new().content(r#"{"value": ""}"#).content(r#"{"value": "  "}"#));
+        let request = Refine { path: "concept".parse().unwrap(), feedback: "shorter".into(), image: None };
+        let e = refine(&c, &card, &request, &DraftOptions::default()).unwrap_err();
+        assert!(matches!(&e, PersonaError::Invalid { issues, .. } if issues[0].path == "concept"), "{e}");
+    }
+}

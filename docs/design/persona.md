@@ -1,0 +1,411 @@
+# The persona stage and the chat runtime's language core
+
+Status: v1 design, implemented by `vts-persona`.
+
+```
+picture ──► draft (vision LLM, one schema-constrained call) ──► validate ──► repair broken sections
+                                                                   │
+                       ✔ the user reviews the card ◄───────────────┘
+                       ✎ feedback on one field ──► refine (regenerates only that field)
+card ──► system prompt (KO / JA) ──► chat LLM (streamed) ──► reply parser ──► [smile] → play_expression
+                    ▲                                              │          sentences → TTS
+                    └──────── history within a token budget ◄──────┘
+```
+
+The stage turns the picture into a character card: who the character is,
+how it talks in Korean and in Japanese, what its voice sounds like and when
+it shows which expression. The card is drafted by any OpenAI-compatible
+vision model and reviewed by the user, who fixes what is wrong one field at
+a time. The chat runtime then speaks as the card: it builds the system
+prompt, keeps the conversation within the model's context, and turns the
+streamed reply into expression events and sentence chunks for the voice.
+
+AIRI (MIT, <https://github.com/moeru-ai/airi>) is the reference for the
+chat side: how a character prompt is put together, the streaming marker
+parser and the TTS chunker. Files with ported logic name their AIRI source
+in a header comment; AIRI's license is in
+`third_party/licenses/airi-LICENSE.txt`. Qwen3-TTS
+(<https://github.com/QwenLM/Qwen3-TTS>) decides how the voice is described
+(1.4).
+
+## 1. The character card
+
+### 1.1 File
+
+One JSON file, `*.persona.json`, indented so people can read and edit it.
+`Card::load` / `Card::from_json` validate what they read; `Card::save` /
+`Card::to_json` validate before writing. The fields, in file order:
+
+| Field | Content |
+|---|---|
+| `format`, `version` | `"vts-persona"`, `1` |
+| `name` | `ko` (Hangul), `ja` (as written: kana or kanji), `ja_reading` (kana), `romanized` (Latin letters): one name, four spellings |
+| `concept` | one line: who the character is and what they do |
+| `personality` | `traits` (3 to 8), `likes` (1 to 8), `dislikes` (1 to 8) |
+| `backstory` | a few sentences the character can talk about |
+| `appearance` | `summary`, `hair`, `eyes`, `outfit`, `accessories` (0 to 8), `apparent_age`: what the picture shows, so the character describes itself the same way every time |
+| `speech_ko` | `level` (`banmal` 반말 / `jondaetmal` 존댓말 / `mixed`), `level_note` (when each is used; required for mixed), `first_person` (나, 저, ...), `endings` (1 to 8: ~거든, ~잖아), `catchphrases` (0 to 5), `never_says` (0 to 8), `examples` (3 to 5 lines) |
+| `speech_ja` | `politeness` (`desu_masu` です・ます / `tameguchi` タメ口 / `mixed`), `politeness_note`, `first_person` (一人称), `endings` (語尾), `catchphrases` (口癖), `never_says`, `examples` (3 to 5 lines) |
+| `voice` | `gender`, `age`, `pitch`, `timbre`, `pace`, `emotion`, `extra`: short English phrases (1.4) |
+| `default_language` | `ko` or `ja`: what the character speaks unless the user picks the other |
+| `expressions` | `default` (the resting expression) and, per expression (`smile`, `sad`, `angry`, `surprised`, `shy`, `eyes_closed`), when the character shows it; empty means rarely |
+
+Descriptive text (concept, personality, backstory, appearance, expression
+hints) is written in the card's default language, the language the user
+reviews it in. Speech fields are in their own language, the voice in
+English. The system prompt says so when the chat language differs from the
+card's (4.1).
+
+### 1.2 Validation
+
+`Card::issues()` lists every broken rule as an `Issue { path, message }`,
+e.g. `speech_ko.examples: needs 3 to 5 entries, found 1` or
+`speech_ja.examples[1]: write it in Japanese (kana or kanji)`, in document
+order; `Card::validate()` wraps them in a `ValidationError` whose message
+names the first and how many more. The messages are written for both
+readers they have: the person reviewing the card and the model asked to
+repair it (3.3).
+
+- Required text is not blank; single-line fields hold no line break;
+  lengths are capped (`card::limits`: name 40, concept 200, backstory 1500,
+  example line 150 characters, ...).
+- Lists keep their counts (above); entries are not blank and not repeated
+  (ignoring case and surrounding space).
+- Scripts: `name.ko` and the Korean first person are Hangul (no kana);
+  `name.ja` and the Japanese first person are kana or kanji (no Hangul);
+  `ja_reading` is kana only; `romanized` is Latin letters.
+- What the character says aloud (`endings`, `catchphrases`, `examples` in
+  both languages) has no emoji and no markdown, and is in its language's
+  script.
+- A `mixed` level or politeness has its note.
+- Voice phrases contain no Hangul or kana.
+
+### 1.3 Versioning
+
+As for models (rig.md 1.10): `format` and `version` are checked before the
+schema, so a newer card fails with `version: unsupported version 2 (this
+build reads version 1)` rather than an unknown-field error. Unknown fields
+are rejected. Until the project's 1.0, version 1 may change in place.
+
+### 1.4 The voice description
+
+Qwen3-TTS VoiceDesign builds a voice from a natural-language instruction.
+Its examples and its InstructTTS evaluation use English and Chinese
+instructions, so the card keeps the voice in English, as attributes in the
+style of its README ("Male, 17 years old, tenor range, gaining confidence -
+..."). `Voice::instruction()` joins the phrases, in order, with commas:
+
+> Female, sounds about 17 years old, fairly high pitch with gentle rises,
+> clear, soft and slightly airy timbre, calm, unhurried pace, warm and kind,
+> with a playful lilt.
+
+Keeping the parts separate lets the user refine one (`voice.pitch`) without
+the instruction going stale. For the design-then-clone workflow the voice
+stage synthesises a reference clip from the card's first example line in
+the language it designs for.
+
+## 2. The LLM client (`vts_persona::llm`)
+
+### 2.1 Layers
+
+Sans-IO at the core, so the web app can send the same requests with fetch:
+
+| Pure (builds for wasm32) | |
+|---|---|
+| `chat_request(endpoint, request, stream)` | the `HttpRequest`: URL, headers, JSON body |
+| `parse_chat_response(body)` | a finished reply: content, finish reason, usage, reasoning |
+| `StreamDecoder` (`SseParser` + `parse_stream_data`) | bytes in any split → text deltas, finish reason, `[DONE]`, errors |
+| `classify_error(status, body, context)` | the cause, as an `LlmError` |
+| `extract_json_object(text)` | JSON in free text (2.4) |
+| `RetryPolicy::delay` | the pause before a retry |
+
+`Client<T: Transport>` composes them over a blocking `Transport`
+(`send(&HttpRequest) -> HttpResponse` with a `Read` body, and `sleep`). The
+`native` feature (default) provides `UreqTransport`: ureq 3 with rustls and
+Mozilla's roots, plain HTTP for local servers. `cargo check -p vts-persona
+--target wasm32-unknown-unknown --no-default-features` must pass.
+
+### 2.2 Endpoints and requests
+
+An `Endpoint` is a base URL (usually ending in `/v1`; a URL ending in
+`/chat/completions` is used as it is), a model and an optional `ApiKey`.
+`Provider` knows the usual base URLs and key variables of Ollama
+(`:11434/v1`), LM Studio (`:1234/v1`), llama.cpp (`:8080/v1`), vLLM
+(`:8000/v1`), OpenRouter, OpenAI and Gemini's OpenAI-compatible endpoint
+(`.../v1beta/openai`).
+
+Requests are `POST {base}/chat/completions` with `model`, `messages`,
+`temperature`, the length limit, `response_format` and `stream`. A message
+with one text part is sent as a string; with an image it is a part list,
+the image first as `{"type": "image_url", "image_url": {"url":
+"data:image/jpeg;base64,..."}}`. `prepare_image` (feature `image`) flattens
+transparency onto white (many vision models see transparent as black),
+shrinks the longer side to 768 px and encodes a JPEG.
+
+What a server turns down is learnt once per client: OpenAI's own API gets
+`max_completion_tokens` instead of `max_tokens` from the start; a 400 that
+names `max_tokens` or `temperature` as unsupported switches or drops it and
+resends.
+
+### 2.3 Errors, retries and timeouts
+
+`classify_error` reads the status and the server's own message (OpenAI's
+`{"error": {"message"}}`, Ollama's `{"error": "..."}`, FastAPI's `detail`,
+Gemini's list form, OpenRouter's `metadata.raw`) and names, in this order:
+
+| `LlmError` | When |
+|---|---|
+| `Auth` | 401, 403 |
+| `NoVision` | the request had an image and the message says images are not supported (llama.cpp without mmproj, vLLM "not a multimodal model", OpenAI "image_url is only supported by certain models", LM Studio) — at any status, so a 500 is not retried |
+| `ResponseFormatRejected` | the request had a `response_format` and the message names it, a schema or a grammar |
+| `ModelNotFound` | `model_not_found`, or the message pairs "model" with "not found" / "does not exist" / "not a valid model" / "try pulling", or a 404 naming the model; the client then lists `GET /models` into the error ("the server offers: ...") |
+| `EndpointNotFound` | another 404: the base URL is wrong |
+| `ContextTooLong` | "context length", "maximum context", ... |
+| `RateLimited` / `Server` | 429 / 5xx: retried |
+| `BadRequest` | the rest |
+
+429 and 5xx (but 501, 505) are retried `RetryPolicy::max_retries` times
+(3), waiting `Retry-After` (or `retry-after-ms`) when given, else 0.8 s
+doubling, capped at 20 s; the final error says how many attempts were
+made. Transport failures are `Timeout` or `Connect`. `UreqTransport`
+times out a connect after 10 s, a whole non-streamed exchange after 600 s
+(a local model reading a picture on a CPU is slow), and a stream after
+120 s of silence (including the wait for the first token).
+
+The API key comes from the caller (an environment variable's name in the
+settings, `ApiKey::from_env`); it is only written into the `Authorization`
+header. `ApiKey` and `HttpRequest` print `***` for it, nothing serialises
+it, and every message quoted from a server has it replaced by `***`.
+
+### 2.4 Structured output
+
+`Client::structured(request, schema)` returns the first JSON object it
+gets, trying in turn:
+
+1. `response_format: {"type": "json_schema", "json_schema": {"name",
+   "strict": true, "schema"}}`, constrained decoding where the server has
+   it;
+2. `{"type": "json_object"}` with the schema spelled out in a last user
+   message;
+3. no `response_format`, the schema in the prompt, and the JSON taken from
+   the text.
+
+A format the server rejects (`ResponseFormatRejected` or `BadRequest`)
+moves to the next one, and the client remembers to start there next time.
+A reply without a JSON object also moves on, but is not remembered (a model
+ignoring the format once is not the server refusing it). Any other error
+stops. Every reply goes through `extract_json_object`: drop `<think>`
+blocks, then the whole text, a fenced code block, or the first balanced
+`{...}` (strings and escapes respected, at most 16 tries), each parsed as
+is and then with trailing commas removed. When nothing works the error is
+`NoJson` with the last reply and whether it was cut off at the token limit.
+
+Schemas are kept as JSON text (`JsonSchema { name, schema, strict }`, sent
+through `serde_json::value::RawValue`): constrained decoders generate
+properties in schema order, and a `serde_json::Map` would sort them.
+
+### 2.5 Streaming
+
+`Client::chat_stream` sends `stream: true` and returns a `ChatStream`, an
+iterator of `StreamEvent::Delta(text)`, `Reasoning(text)` (DeepSeek/Qwen
+style `reasoning_content`) and `Finish(reason)`, read 4 KiB at a time as
+the bytes arrive. It ends at `[DONE]` or when the server closes. An `error`
+event or a `{"error": ...}` payload is yielded after the deltas before it,
+and ends the stream. A server that ignores `stream` and answers
+`application/json` gives one delta.
+
+## 3. Draft and refine (the review loop)
+
+### 3.1 Draft
+
+`draft(client, image, hints, options)` makes one structured call with the
+picture and the user's optional hints (`name`, `vibe`, `language`, default
+Korean). The system message casts the model as a character designer for
+Korean and Japanese VTubers: appearance only from what is visible, the rest
+invented to fit the picture, natural native speech in both languages,
+suitable for a general audience. The schema (`card::schema::card_schema`)
+is everything but `format`, `version` and `default_language`, which the
+caller sets, in the order a model should think in: appearance, name,
+concept, personality, backstory, Korean speech, Japanese speech, voice,
+expressions. It is strict (every property required, no others), with list
+counts as `minItems`/`maxItems` and enum values for the levels and the
+resting expression; each property's description says what to write and in
+which language. Lengths and scripts are left to validation (strict mode
+does not take `maxLength`).
+
+### 3.2 Tidying
+
+Before validation the model's JSON is tidied by rules that need no
+judgement (`card::normalize`), walking it with the schema: unknown keys
+dropped, missing ones filled empty, text trimmed (single-line text has its
+whitespace collapsed), numbers turned into text, a list written as one
+string split by lines (and, for lists that are not spoken lines, by commas
+and `、`), bullets and numbering removed, blanks and repeats dropped, lists
+cut to their maximum, and spoken lines stripped of emoji and of quotes
+wrapping the whole line. Enum values are read loosely: case, spaces and
+hyphens, and synonyms such as `반말`, `polite`, `です・ます`, `タメ口`,
+`happy` (for `smile`). What cannot be fixed (an object where text belongs,
+an unknown enum value) becomes an issue.
+
+### 3.3 Repair
+
+When issues remain, the sections they are in (top-level keys, in schema
+order) are regenerated in one structured call whose schema has only those
+sections; the prompt shows the card and lists the issues. The picture goes
+along only when `appearance` is among them. The new sections are tidied and
+put in place; the rest is untouched. Up to `max_repairs` (2) rounds; then
+`PersonaError::Invalid` carries the card as far as it got and the issues,
+for the user to fix by hand or refine. `Draft` reports how the JSON was
+obtained, the rounds taken and which issues they fixed.
+
+### 3.4 Refine
+
+`refine(client, card, Refine { path, feedback, image })` regenerates the
+part of the card at `path`: a section (`voice`), a field
+(`speech_ko.examples`) or one list entry (`speech_ko.examples[2]`; the index
+one past the end adds an entry, within the list's maximum). `format`,
+`version` and `default_language` are not regenerated (they are settings).
+The prompt carries the whole card for context, the current value and the
+user's words; the schema is `{"value": <the schema at path>}`. The reply is
+tidied, spliced in at `path`, and checked for issues within `path` (issues
+elsewhere in a hand-edited card are not this call's business). If it
+breaks rules the model gets one more turn with the reasons; then
+`Invalid`. Everything outside `path` is byte-for-byte what it was, so a
+refine never undoes an earlier fix.
+
+## 4. Chat runtime core (`vts_persona::chat`)
+
+### 4.1 System prompt
+
+`system_prompt(card, language, options)` writes the prompt in the language
+the character speaks (Korean or Japanese), after AIRI's layout:
+
+1. who the character is (`너는 버추얼 유튜버 루미다.` /
+   `あなたはVTuberの「ルミ」です。`), Korean particles chosen by the name's
+   final consonant (`루미로서`, `하늘로서`, `사람으로서`; `(으)로서` after
+   Latin letters);
+2. the character: name in the other spellings, concept, personality,
+   likes, dislikes, backstory, appearance ("when asked about your looks,
+   answer by this");
+3. speech: the level or politeness and when it changes, the first person,
+   endings, catchphrases (sparingly), what it never says, the example lines;
+4. reply rules: stay in character, do not talk like an AI assistant (being
+   an AI VTuber may be admitted in character), short spoken sentences (at
+   most `max_sentences`, 3), no emoji, markdown or bracketed actions, only
+   this language even when spoken to in another; a note when the card's
+   descriptive text is in the other language; the viewer's name if known;
+5. expressions: the marker protocol (4.3) with the hint for each expression
+   the avatar has (the card's, or a stock one when empty), the resting
+   expression, the pause marker, and a two-sentence example in the
+   character's speech level.
+
+`PromptOptions::expressions` limits the list to what the rigged model has
+(`Emotion::from_expression_id` over `Model::expressions`): a See-through
+model has no `shy` (rig.md 3.8), so the prompt does not offer it.
+
+### 4.2 History
+
+`History` keeps the conversation (at most 400 turns).
+`History::window(budget)` returns the newest turns whose estimated tokens
+fit the budget, always at least the newest, and starting with a viewer turn
+so a reply is never shown without what it answered. `estimate_tokens` errs
+high: four ASCII characters per token, one and a half tokens per other
+character (Hangul, kana and kanji split into several tokens in many
+vocabularies), four per message. `ChatSession` puts it together: the
+system prompt plus the window within `context_budget` (6000), the reply
+limit (300 tokens) and the temperature (0.8). The reply is stored raw,
+markers included, so the model keeps using them; `<think>` blocks are
+dropped. `undo_user_turn` takes back a turn whose request failed.
+
+### 4.3 Reply protocol
+
+The model writes markers in square brackets before the sentence they apply
+to:
+
+| Marker | Event | Host action |
+|---|---|---|
+| `[neutral]` | `Expression(Neutral)` | `Puppet::stop_expression()` |
+| `[smile]` `[sad]` `[angry]` `[surprised]` `[shy]` `[eyes_closed]` | `Expression(e)` | `Puppet::play_expression(e.expression_id())`; a missing expression falls back (`Emotion::fallback`: shy → smile, others → neutral) |
+| `[pause 1.5]` | `Pause(1.5)` | wait before the next speech (`[pause]` is 0.5 s; at most 5 s) |
+| anything else in brackets | `UnknownTag(text)` | nothing; never spoken |
+
+The expression ids are exactly the auto-rigger's (rig.md 3.8; a unit test
+checks them against `vts_rig::profile::EXPRESSIONS`). Markers are read
+loosely: any case, full-width brackets `［］`, spaces or hyphens for
+underscores, synonyms (`happy`, `blush`, `surprise`, ...), `pause: 2`,
+`wait 500ms`, `delay 1` (AIRI's `DELAY`).
+
+### 4.4 Reply parser
+
+`ReplyParser::push(delta)` returns the events a streamed delta completes;
+`finish()` returns the rest; `parse_reply` does both for a whole reply.
+Splitting the same text into deltas anywhere gives the same events (tested
+for every split point and character by character). Two stages, after
+AIRI's marker parser and TTS chunker:
+
+**Markup.** `[` starts a marker that ends at `]` within 40 characters on
+the same line; until it closes the text is held back (AIRI holds back a
+possible `<|` the same way); longer, broken by a line or another `[`, it is
+text. `<think>...</think>` is dropped, held back across deltas.
+`*narration*` (an asterisk followed by text and a closing asterisk on the
+same line within 80 characters) is dropped, `**bold**` keeps its words,
+and a lone `*` is dropped. Emoji are dropped. A marker first flushes the
+speech held so far, so the expression changes where it was written.
+
+**Chunks.** Speech is cut after a sentence end: `. ! ? 。 ！ ？ … ‥ ～ ~ ．`
+and line breaks, with a run of them (`?!`, `...`, `……`) and closing quotes
+or brackets right after kept with the sentence. Not a sentence end: `.`
+between digits (`3.5`) or before a letter (`vtuber.studio`); `~` or `～`
+before anything but a space (`1~2`, `ね～え`); a sentence end inside open
+quotes or brackets (`「`, `『`, `“`, `"`, `(` ...), or one whose closing quote
+runs straight on (`"정말?"라고`, `「行こう。」って`). An end at the very end of
+the text so far waits for the next delta (it may become `...` or `3.5`). A
+sentence with fewer than `min_chars` (3) letters or digits joins the next
+(`응.`), since every TTS request has a fixed cost; one that grows past
+`max_chars` (120) without an end is cut at the last soft punctuation (`,`
+`、` `：` ...) or space past a third of the limit, else at the limit. A
+chunk loses marker brackets, markdown characters, leading commas and
+closing brackets, and line breaks; one with nothing to say (`……」`) is
+dropped.
+
+`display_text()` is the reply for the chat window (no markers, thoughts or
+emoji, one space where a marker was); `raw_text()` is what goes into the
+history.
+
+## 5. Tools and tests
+
+- `cargo run -p vts-persona --example persona -- draft --image P --out
+  card.json [--name N] [--vibe V] [--lang ko|ja]`, `refine --card C --field
+  speech_ko.examples --feedback "..."`, `chat --card C [--lang ja]`, `prompt`,
+  `validate`, `models`. The endpoint comes from `--base-url` / `--model` /
+  `--provider` or `VTS_LLM_BASE_URL` / `VTS_LLM_MODEL`; the key from the
+  variable `--api-key-env` names (default the provider's, else
+  `VTS_LLM_API_KEY`). A draft that stays invalid is written to
+  `*.invalid.json` with its issues listed.
+- Unit tests cover everything pure: the card and its validation and
+  tidying, the schema, the wire format and error classification, SSE, JSON
+  extraction, retries, the client over a scripted transport (fallbacks,
+  learning, retries, streams), draft, repair and refine, the prompts, the
+  history and the parser.
+- `tests/mock_server.rs` runs the native client against a mock OpenAI server
+  on a `TcpListener`: json_schema and both fallbacks, a server that ignores
+  the format, SSE arriving over time, an error inside a stream, auth (the
+  key masked), an unknown model (with `/models`), no vision, 429/5xx
+  retries, a timeout, a refused connection, and a draft, a refine and a
+  chat turn end to end.
+- `tests/live.rs` talks to a real server when `VTS_LLM_BASE_URL` and
+  `VTS_LLM_MODEL` are set (`VTS_LLM_API_KEY`, `VTS_LLM_IMAGE` optional) and
+  passes as skipped otherwise.
+
+## 6. Deferred
+
+- A fetch transport for the web app (the pure layer is ready; the wasm
+  build needs an async client that reuses `chat_request`,
+  `StreamDecoder`, `classify_error`).
+- `vts persona ...` subcommands in the CLI and the review UI in
+  `vts-studio`.
+- Long-term memory and conversation summaries beyond the history window.
+- Tool calls and AIRI's other markers (motions, `CALL`).
+- Reading numbers, dates and Latin words aloud the Korean or Japanese way
+  before TTS (the voice stage's text normalisation).
+- Cards in other languages (`Language` is Korean and Japanese only).

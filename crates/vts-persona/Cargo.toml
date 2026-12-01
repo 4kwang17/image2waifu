@@ -1,0 +1,48 @@
+[package]
+name = "vts-persona"
+description = "The persona stage of vtuber-studio: character cards drafted by a vision LLM, an OpenAI-compatible client, and the language core of the chat runtime (Korean and Japanese)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["native", "image"]
+# The blocking HTTP transport (ureq with rustls). Without it the crate is
+# sans-IO: it builds requests and parses responses and SSE streams, and the
+# host sends them (the web app through fetch).
+native = ["dep:ureq"]
+# `prepare_image`: decode a PNG or JPEG, flatten transparency onto white and
+# shrink it for a vision model.
+image = ["dep:image"]
+
+[dependencies]
+base64 = "0.22.1"
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"], optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+serde_path_to_error = "0.1.20"
+thiserror = "2.0.21"
+ureq = { version = "3.5.0", default-features = false, features = ["rustls"], optional = true }
+
+[dev-dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+image = { version = "0.25.9", default-features = false, features = ["png"] }
+# Only to check that the emotion tags name the rig's expression ids.
+vts-rig.workspace = true
+
+[[example]]
+name = "persona"
+required-features = ["native", "image"]
+
+[[test]]
+name = "mock_server"
+required-features = ["native"]
+
+[[test]]
+name = "live"
+required-features = ["native", "image"]
+
+[lints]
+workspace = true
