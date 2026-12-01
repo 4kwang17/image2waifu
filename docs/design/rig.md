@@ -560,6 +560,7 @@ box below (`lash.y1`, `lash_w`, the brow's centre, ...) is an `lbox`.
 | `chin_y` | lowest opaque (`≥128`) face row within `|x − axis_x| ≤ 0.15 · face_w` |
 | `hh` | `max(1, chin_y − eye_y)`, the head unit; most amplitudes scale with it (sample ≈ 190 px) |
 | `mouth_box` | `lbox(mouth)`; `mouth_c`, `mouth_w`, `mouth_h` |
+| `lip(x)` | the closed mouth's parting line (own): the symmetric parabola `k₀ + k₂·u²`, `u = (x − mouth_c.x)/(mouth_w/2)` clamped to `±1`, fitted by weighted least squares to each column of `mouth_box` at the mean height of its darkest opaque pixels (within 12 luma of the darkest), weighted by `255 −` that luma; kept inside `mouth_box`'s rows. A drawn smile parts along its curve, a ring or a blob about its middle (a tilt term made the sample's small ring part on a slant) |
 | `nose_at`, `nose_top` | centre and top of `lbox(nose)` |
 | `face_top` | top of `box(face, 128)` |
 | `hair_*_box` | crop boxes of the hair layers |
@@ -599,7 +600,7 @@ without a body (they have nothing to ride); the report says why.
 | roles | cell | min..max cells |
 |---|---|---|
 | eyes, irises, lashes, brows, nose, blush | `hh/12` | 2..12 |
-| mouth | `hh/12` | 2..12, plus the lip-line cut (3.6) |
+| mouth | `hh/12` | 2..12 rows, 8..12 columns (own: a smooth parting and opening on a small mouth), plus the lip-line cut (3.6) |
 | face | `hh/7` | 4..24 |
 | hair_front | `hh/6` | 3..24 |
 | hair_side | `hh/10` | 3..24 (rows matter for sway) |
@@ -747,36 +748,47 @@ vertex at `(x, y)`. Per eye, `crease = eye.y0 + 0.6·eye_h` (the lid travels
   `θ = −v·15°` for `brow_L`, `+v·15°` for `brow_R` (`+1` raises the outer end).
   If every brow pixel with alpha ≥ 128 lies on a face pixel with alpha ≥ 128,
   add `clip: [face]` so a turned brow never shows over the hair beside the face.
-- **mouth** (a closed drawing opens in two parts;
-  `H = min(0.6·mouth_w, 0.12·hh)` is the open height, `L = mouth_c.y` the lip
-  line). `H` and the widening `dx = 0.1·(x − mouth_c.x)` below are this
-  design's own values, not Iki's (Iki opens a single drawing to `0.8·width`
-  and widens it 1.2×, i.e. `dx = 0.2·(x − c)`); tuned by eye: the cap by
-  `hh` keeps a wide smile (silver's 66 px mouth) from dropping its jaw:
-  - `mouth_inner`, synthesized: an ellipse `0.9·mouth_w` wide and `H` tall in
-    the darkest mouth colour (lowest `0.299R + 0.587G + 0.114B` among mouth
-    pixels with alpha ≥ 128) mixed 50 % with `#7a2a35`, alpha ramping to 0
-    over 1 px at its edge; a lighter tongue (`#c86e6e`, up to 55 %) shades
-    its lower part and its top darkens by up to 30 %, so it reads as a mouth
-    rather than a hole. Its 4 × 2 grid mesh covers the open box
-    `[mouth_c.x ± 0.45·mouth_w] × [L − 0.15·H, L + 0.85·H]` and takes its UVs
-    from that box, but every rest position has `y = L` (collapsed). Base
+- **mouth** (a closed drawing opens in two parts along its drawn line;
+  `H = min(0.6·mouth_w, 0.12·hh)` is the open height). `H`, the widening
+  `dx = 0.1·(x − mouth_c.x)` and the taper below are this design's own
+  values, not Iki's (Iki opens a single drawing to `0.8·width` and widens it
+  1.2×, i.e. `dx = 0.2·(x − c)`); tuned by eye: the cap by `hh` keeps a wide
+  smile (silver's 66 px mouth) from dropping its jaw. At `MouthOpenY` 1 a
+  point at `x` on the upper lip moves `(dx, −0.15·H·τ(x))`, on the lower lip
+  `(dx, 0.85·H·τ(x))`, with the taper `τ(x) = (1 − u²)^0.5` (`u` as in
+  `lip`, 0 outside the box): the corners stay shut and the lips part in a
+  lens. *(Revised after the integration check: the first version cut the
+  drawing along the straight row `L = mouth_c.y` and moved each island as a
+  block, so a smile's curve was cut across, the islands showed straight cut
+  edges at the corners, and an ellipse floated between them.)*
+  - `mouth`: its mesh gets a row on the lip line (the nearest interior row,
+    neither the first nor the last, moves to the line's mean height if
+    within a quarter cell, else one is added), and that row's vertices are
+    duplicated so the cells above and below form two islands; each then
+    moves onto `lip(x)`, kept a pixel inside the rows around it, and the UVs
+    come from these final positions. `ParamMouthOpenY` stops `[0, 1]`,
+    key 1: every upper-island vertex moves as the upper lip at its `x`,
+    every lower-island vertex as the lower lip.
+  - `mouth_inner`, synthesized: a strip over the mouth's columns, 2 cells
+    high, every vertex collapsed onto the parting line at rest. Opened, its
+    top row moves as the upper lip and its bottom row as the lower lip (the
+    middle row halfway), so it fills the lens between the islands exactly,
+    corner to corner. Its sprite is a band `H` tall in the darkest mouth
+    colour (lowest `0.299R + 0.587G + 0.114B` among mouth pixels with alpha
+    ≥ 128) mixed 50 % with `#7a2a35`, its top 45 % darkening by up to 30 %
+    and a lighter tongue (`#c86e6e`, up to 55 %) at the bottom middle, so it
+    reads as a mouth rather than a hole; each vertex samples it by its
+    column and row, so the shading follows the lens however it opens. Base
     opacity 1. `ParamMouthOpenY` stops `[0, 0.1, 1]`: key 0 opacity 0, no
-    offsets; keys 0.1 and 1 opacity 1 with `v` times the full opening,
-    `dy = y_open − L` (back to the open box) and `dx = 0.1·(x − mouth_c.x)`.
-    The shape opens linearly; the extra stop only makes the interior opaque
-    from 10 % open (with stops `[0, 1]` a half-open mouth was half
-    see-through). Drawn before `mouth`.
-  - `mouth`: its mesh gets a row exactly at `L` (the nearest interior row,
-    neither the first nor the last, moves there if within a quarter cell, else
-    one is added; UVs come from the final positions), and the vertices on it
-    are duplicated so the cells above and below form two islands.
-    `ParamMouthOpenY` stops `[0, 1]`, key 1: the upper island `dy = −0.15·H`,
-    the lower island `dy = 0.85·H`, all `dx = 0.1·(x − mouth_c.x)`.
+    offsets; keys 0.1 and 1 opacity 1 with `v` times the full opening. The
+    shape opens linearly; the extra stop only makes the interior opaque from
+    10 % open (with stops `[0, 1]` a half-open mouth was half see-through).
+    Drawn before `mouth`.
   - Both: `ParamMouthForm` stops `[-1, 0, 1]`, key at `v`:
     `dx = v·(v > 0 ? 0.05 : 0.03)·(x − mouth_c.x)`,
     `dy = −v·0.3·mouth_h·(u² − 0.3)`, `u = (x − mouth_c.x)/(mouth_w/2)` (a
-    smile lifts the corners).
+    smile lifts the corners). Every offset depends on `x` alone, so the
+    interior and the islands stay together.
   - Later layer sets with `mouth_open` or lip roles replace this path.
 - **blush**: base opacity 1; `ParamCheek` stops `[0, 1]`: key opacities
   `0.4`, `1`.
@@ -886,7 +898,8 @@ left empty is dropped. `L/R` means both sides.
 - Tests: synthetic layer sets (rectangles, as in `vts-layers`'s See-through
   tests) for each rule above (the white collapses at `EyeOpen 0`; the nose
   moves more than the plate at `AngleX 30`; physics outputs exist; every child
-  point lies inside its warp at every key; frame-cut hair stays on the frame;
+  point lies inside its warp at every key; frame-cut hair stays on the frame; a curved mouth parts along
+  its line, its corners stay shut and the interior's edges lie on the lips;
   a planted fold is found); the real sets when present (`sample-layers`,
   `silver-layers`): rig them, validate, evaluate every corner of the head,
   body, eye and mouth parameters crossed with every other parameter at its

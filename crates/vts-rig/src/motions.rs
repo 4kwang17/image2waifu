@@ -15,7 +15,7 @@ use crate::geom::{Bounds, rotation_offset};
 use crate::profile::{
     BLUSH_REST, BROW_RAISE, BROW_TILT_DEG, GAZE_X, GAZE_Y, HEAD_STOPS, LASH_SAG, LASH_THIN, LASH_UNDER,
     MOUTH_FORM_LIFT, MOUTH_FORM_PIVOT, MOUTH_FORM_WIDEN_FROWN, MOUTH_FORM_WIDEN_SMILE, MOUTH_INNER_SHOW,
-    MOUTH_UPPER_SHARE, MOUTH_WIDEN, SWAY, SWAY_CURVE,
+    MOUTH_OPEN_TAPER, MOUTH_UPPER_SHARE, MOUTH_WIDEN, SWAY, SWAY_CURVE,
 };
 
 pub(crate) fn axis(param: &str, stops: &[f32]) -> Axis {
@@ -93,30 +93,44 @@ pub(crate) fn brow(side: Side, pos: &[[f32; 2]], hh: f32, centre: [f32; 2]) -> [
     ]
 }
 
-/// The mouth drawing opens in two islands: at `MouthOpenY` 1 the upper one
-/// rises `0.15·H`, the lower one drops `0.85·H`, and both widen.
-pub(crate) fn mouth_open(pos: &[[f32; 2]], upper: &[bool], cx: f32, open_h: f32) -> Morph {
-    let keys = vec![
-        rest(),
-        key(pos
-            .iter()
-            .zip(upper)
-            .map(|(p, &up)| {
-                let dy = if up { -MOUTH_UPPER_SHARE * open_h } else { (1.0 - MOUTH_UPPER_SHARE) * open_h };
-                [MOUTH_WIDEN * (p[0] - cx), dy]
-            })
-            .collect()),
-    ];
+/// How far the mouth opens at `x`, as a share of the full opening: 1 at its
+/// centre, tapering to 0 at its corners (`mouth` is its landmark box).
+pub(crate) fn mouth_taper(x: f32, mouth: Bounds) -> f32 {
+    let u = (x - mouth.cx()) / (mouth.w() / 2.0).max(1e-3);
+    (1.0 - u * u).max(0.0).powf(MOUTH_OPEN_TAPER)
+}
+
+/// Where the opening's edge goes at `MouthOpenY` 1 from a point at `x` on
+/// one lip: the upper lip rises `0.15·H`, the lower lip drops `0.85·H`, both
+/// tapered toward the corners, and every point widens.
+fn lip_offset(x: f32, upper: bool, mouth: Bounds, open_h: f32) -> [f32; 2] {
+    let share = if upper { -MOUTH_UPPER_SHARE } else { 1.0 - MOUTH_UPPER_SHARE };
+    [MOUTH_WIDEN * (x - mouth.cx()), share * open_h * mouth_taper(x, mouth)]
+}
+
+/// The mouth drawing opens in two islands, parted along its lip line: at
+/// `MouthOpenY` 1 every vertex of the upper island moves as the upper lip
+/// at its `x`, every vertex of the lower island as the lower lip.
+pub(crate) fn mouth_open(pos: &[[f32; 2]], upper: &[bool], mouth: Bounds, open_h: f32) -> Morph {
+    let keys = vec![rest(), key(pos.iter().zip(upper).map(|(p, &up)| lip_offset(p[0], up, mouth, open_h)).collect())];
     Morph { axes: vec![axis(param::MOUTH_OPEN, &[0.0, 1.0])], keys }
 }
 
-/// The synthesized interior: collapsed on the lip line and hidden at rest;
-/// at `MouthOpenY` 1 it opens back to its box (`open` per vertex). Its shape
-/// opens linearly, but it is fully opaque from `MOUTH_INNER_SHOW` on, so a
-/// half-open mouth is not see-through.
-pub(crate) fn mouth_inner_open(pos: &[[f32; 2]], open: &[[f32; 2]], cx: f32) -> Morph {
+/// The synthesized interior: a strip of rows of vertices collapsed on the
+/// parting line, hidden at rest. Opened, its top row follows the upper lip
+/// and its bottom row the lower lip (`v`, per vertex, is its row's share of
+/// the way down), so it fills the lens between the islands exactly. Its
+/// shape opens linearly, but it is fully opaque from `MOUTH_INNER_SHOW` on,
+/// so a half-open mouth is not see-through.
+pub(crate) fn mouth_inner_open(pos: &[[f32; 2]], v: &[f32], mouth: Bounds, open_h: f32) -> Morph {
     let at = |share: f32| -> Vec<[f32; 2]> {
-        pos.iter().zip(open).map(|(p, o)| [share * MOUTH_WIDEN * (p[0] - cx), share * (o[1] - p[1])]).collect()
+        pos.iter()
+            .zip(v)
+            .map(|(p, &v)| {
+                let (up, down) = (lip_offset(p[0], true, mouth, open_h), lip_offset(p[0], false, mouth, open_h));
+                [share * up[0], share * (up[1] + v * (down[1] - up[1]))]
+            })
+            .collect()
     };
     let keys = vec![
         MorphKey { offsets: Vec::new(), opacity: Some(0.0) },

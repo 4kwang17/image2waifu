@@ -16,7 +16,7 @@ use crate::profile::{
     CHIN_BAND, CROP_ALPHA, IRIS_FALLBACK, MIN_FACE_PX, OPAQUE_ALPHA, SHOULDER_FALLBACK, SHOULDER_SPAN,
     SIDE_ROOT_FALLBACK,
 };
-use crate::raster::alpha_box;
+use crate::raster::{alpha_box, luma};
 
 /// Every optional role, in paint order: absent ones are listed in the report.
 pub(crate) const OPTIONAL_ROLES: [Role; 18] = [
@@ -135,6 +135,8 @@ pub(crate) struct Measure {
     pub eye: [Bounds; 2],
     pub iris_w: [f32; 2],
     pub mouth: Bounds,
+    /// Where the closed mouth parts (3.6).
+    pub lip: LipLine,
     pub nose: Option<Bounds>,
     /// Crop boxes.
     pub hair_front: Option<Bounds>,
@@ -165,7 +167,8 @@ impl Measure {
             [Some(l), Some(r)] => (l.cy() + r.cy()) / 2.0,
             _ => (eye[0].cy() + eye[1].cy()) / 2.0,
         };
-        let mouth = layers.required(Role::Mouth).lbox;
+        let mouth_layer = layers.required(Role::Mouth);
+        let mouth = mouth_layer.lbox;
         if mouth.cy() <= eye_y {
             return Err(RigError::MouthAboveEyes { mouth_y: mouth.cy(), eye_y });
         }
@@ -197,6 +200,7 @@ impl Measure {
             eye,
             iris_w,
             mouth,
+            lip: LipLine::fit(mouth_layer.img, mouth),
             nose: layers.get(Role::Nose).map(|l| l.lbox),
             hair_front: hair_front.map(|l| l.crop),
             hair_back: layers.get(Role::HairBack).map(|l| l.crop),
@@ -226,6 +230,8 @@ impl Measure {
             ("mouth_y", self.mouth.cy()),
             ("mouth_w", self.mouth.w()),
             ("mouth_h", self.mouth.h()),
+            ("lip_y_mid", self.lip.y(self.mouth.cx())),
+            ("lip_y_corners", (self.lip.y(self.mouth.x0) + self.lip.y(self.mouth.x1)) / 2.0),
             ("eye_L_w", self.eye[0].w()),
             ("eye_L_h", self.eye[0].h()),
             ("eye_R_w", self.eye[1].w()),
@@ -245,6 +251,71 @@ impl Measure {
             }
         }
         out.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+    }
+}
+
+/// Pixels within this much luma of a column's darkest count as its line.
+const LIP_DARK: f32 = 12.0;
+
+/// The closed mouth's parting line, own (3.6): a symmetric parabola
+/// `y = k₀ + k₂·u²`, `u = (x − mouth.cx)/(mouth.w/2)` clamped to `±1` (a
+/// front-facing mouth curves alike on both sides; a tilt term made a small
+/// ring part on a slant), fitted by least squares to each column of the
+/// mouth's landmark box at the mean height of its darkest opaque pixels
+/// (within `LIP_DARK` luma of the darkest), weighted by that darkness. A
+/// drawn mouth line (a smile's curve) parts along itself; a ring or a blob
+/// parts about its middle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LipLine {
+    cx: f32,
+    half: f32,
+    k: [f32; 2],
+    /// The landmark box's rows: the line stays inside them.
+    y0: f32,
+    y1: f32,
+}
+
+impl LipLine {
+    pub fn fit(img: &RgbaImage, mouth: Bounds) -> Self {
+        let (cx, half) = (mouth.cx(), (mouth.w() / 2.0).max(0.5));
+        let flat = Self { cx, half, k: [mouth.cy(), 0.0], y0: mouth.y0, y1: mouth.y1 };
+        // Weighted sums for the normal equations on the basis (1, u²).
+        let (mut sw, mut sq, mut sqq, mut sy, mut sqy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut columns = 0;
+        for x in mouth.x0 as u32..mouth.x1 as u32 {
+            let column: Vec<(f32, u32)> = (mouth.y0 as u32..mouth.y1 as u32)
+                .filter(|&y| opaque(img, x, y))
+                .map(|y| {
+                    let p = img.get_pixel(x, y);
+                    (luma([f32::from(p[0]), f32::from(p[1]), f32::from(p[2])]), y)
+                })
+                .collect();
+            let Some(l) = column.iter().map(|c| c.0).min_by(f32::total_cmp) else { continue };
+            // The middle of the column's darkest pixels (a stroke, or both
+            // sides of a ring, or all of a flat blob).
+            let dark: Vec<f32> = column.iter().filter(|c| c.0 <= l + LIP_DARK).map(|c| c.1 as f32 + 0.5).collect();
+            let y = f64::from(dark.iter().sum::<f32>() / dark.len() as f32);
+            columns += 1;
+            let u = f64::from(((x as f32 + 0.5 - cx) / half).clamp(-1.0, 1.0));
+            let (w, q) = (f64::from((255.0 - l).max(1.0)), u * u);
+            (sw, sq, sqq, sy, sqy) = (sw + w, sq + w * q, sqq + w * q * q, sy + w * y, sqy + w * q * y);
+        }
+        let det = sw * sqq - sq * sq;
+        if columns < 3 || det.abs() < 1e-9 * sw * sw.max(1.0) {
+            return flat;
+        }
+        let k2 = (sw * sqy - sq * sy) / det;
+        let k0 = (sy - k2 * sq) / sw;
+        if !(k0.is_finite() && k2.is_finite()) {
+            return flat;
+        }
+        Self { k: [k0 as f32, k2 as f32], ..flat }
+    }
+
+    /// The line's height at canvas `x`.
+    pub fn y(&self, x: f32) -> f32 {
+        let u = ((x - self.cx) / self.half).clamp(-1.0, 1.0);
+        (self.k[0] + self.k[1] * u * u).clamp(self.y0, self.y1)
     }
 }
 

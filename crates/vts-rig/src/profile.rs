@@ -64,8 +64,12 @@ pub const HAIR_FRONT_CELLS: Cells = cells(6.0, 3, 24);
 pub const HAIR_SIDE_CELLS: Cells = cells(10.0, 3, 24);
 pub const HAIR_BACK_CELLS: Cells = cells(3.5, 3, 18);
 pub const BODY_CELLS: Cells = cells(4.0, 2, 16);
-/// The synthesized mouth interior's grid, columns by rows.
-pub const MOUTH_INNER_GRID: (u16, u16) = (4, 2);
+/// Own: the mouth's mesh has at least this many columns, so its parting
+/// line and the opening's curve are smooth even on a small mouth.
+pub const MOUTH_MIN_COLS: u16 = 8;
+/// The synthesized mouth interior's rows of cells (its columns are the
+/// mouth's).
+pub const MOUTH_INNER_ROWS: u16 = 2;
 /// The mouth's lip line takes over the nearest interior row within this
 /// share of a cell; otherwise a row is added.
 pub const LIP_SNAP: f32 = 0.25;
@@ -155,6 +159,7 @@ pub const SIDE_HANG_BAND: f32 = 0.2;
 
 /// The lid comes down this share of the eye's height: the crease.
 pub const BLINK: f32 = 0.6;
+
 /// The closed upper lash's bottom lands this share of the eye's height
 /// under the crease, ...
 pub const LASH_UNDER: f32 = 0.04;
@@ -175,11 +180,13 @@ pub const MOUTH_OPEN_HEIGHT: f32 = 0.6;
 pub const MOUTH_OPEN_MAX: f32 = 0.12;
 /// The upper lip takes this share of the opening, the lower lip the rest.
 pub const MOUTH_UPPER_SHARE: f32 = 0.15;
+/// Own: the opening tapers to the corners as `(1 − u²)^MOUTH_OPEN_TAPER`,
+/// `u` the distance from the mouth's centre in half-widths (0.5: an
+/// ellipse), so the corners stay closed and the lips part in a lens.
+pub const MOUTH_OPEN_TAPER: f32 = 0.5;
 /// Own: the open mouth widens by this share of each point's distance from
 /// its centre (Iki widens 1.2x, i.e. 0.2).
 pub const MOUTH_WIDEN: f32 = 0.1;
-/// The interior is this share of the mouth's width.
-pub const MOUTH_INNER_WIDTH: f32 = 0.9;
 /// The interior's colour: the darkest mouth colour mixed this much with
 /// `MOUTH_INNER_TINT`.
 pub const MOUTH_INNER_TINT: [u8; 3] = [0x7a, 0x2a, 0x35];
@@ -188,15 +195,16 @@ pub const MOUTH_INNER_MIX: f32 = 0.5;
 /// ramps from 0 over this much; its shape opens linearly all the way).
 pub const MOUTH_INNER_SHOW: f32 = 0.1;
 /// Own: a lighter tongue shades the interior's lower part, mixed in up to
-/// `MOUTH_TONGUE_MIX`, inside an ellipse centred `MOUTH_TONGUE_AT` of the
-/// way down from the interior's centre to its bottom with these radii
-/// (shares of the interior's half-width and half-height); the top darkens by
-/// up to `MOUTH_TOP_SHADE`.
+/// `MOUTH_TONGUE_MIX`, inside an ellipse centred at `MOUTH_TONGUE_AT`
+/// (across, down: shares of the opening's half-width and of its height from
+/// its top) with these radii; the top darkens by up to `MOUTH_TOP_SHADE`
+/// over its upper `MOUTH_TOP_BAND`.
 pub const MOUTH_TONGUE: [u8; 3] = [0xc8, 0x6e, 0x6e];
 pub const MOUTH_TONGUE_MIX: f32 = 0.55;
-pub const MOUTH_TONGUE_AT: f32 = 0.6;
-pub const MOUTH_TONGUE_RADII: [f32; 2] = [0.62, 0.55];
+pub const MOUTH_TONGUE_AT: [f32; 2] = [0.0, 1.0];
+pub const MOUTH_TONGUE_RADII: [f32; 2] = [0.6, 0.5];
 pub const MOUTH_TOP_SHADE: f32 = 0.3;
+pub const MOUTH_TOP_BAND: f32 = 0.45;
 /// `MouthForm`: the mouth widens by this share at a smile, `..._FROWN` at a
 /// frown, and its corners lift `MOUTH_FORM_LIFT` of its height (relative to
 /// `MOUTH_FORM_PIVOT`, the share of the lift the middle goes the other way).

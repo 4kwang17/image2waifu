@@ -15,8 +15,8 @@ use crate::pin::Pin;
 use crate::profile::{
     BODY_CELLS, BODY_WARP, BROW_TURN, CROP_ALPHA, Cells, EYE_TURN, FACE_CELLS, FACE_TURN, FEATURE_CELLS,
     HAIR_BACK_CELLS, HAIR_BACK_HANG, HAIR_BACK_TURN, HAIR_FRONT_CELLS, HAIR_FRONT_TURN, HAIR_SIDE_CELLS,
-    HAIR_SIDE_HANG, Lattice, MOUTH_INNER_GRID, MOUTH_INNER_MIX, MOUTH_INNER_TINT, MOUTH_INNER_WIDTH, MOUTH_OPEN_HEIGHT,
-    MOUTH_OPEN_MAX, MOUTH_TONGUE, MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX, MOUTH_TONGUE_RADII, MOUTH_TOP_SHADE, MOUTH_TURN,
+    HAIR_SIDE_HANG, Lattice, MOUTH_INNER_MIX, MOUTH_INNER_ROWS, MOUTH_INNER_TINT, MOUTH_OPEN_HEIGHT, MOUTH_OPEN_MAX,
+    MOUTH_TONGUE, MOUTH_TONGUE_AT, MOUTH_TONGUE_MIX, MOUTH_TONGUE_RADII, MOUTH_TOP_BAND, MOUTH_TOP_SHADE, MOUTH_TURN,
     MOUTH_UPPER_SHARE, NOSE_TURN, OPAQUE_ALPHA, ROLL_DEG, SIDE_HANG_BAND,
 };
 use crate::raster::{self, Coverage, luma};
@@ -160,12 +160,12 @@ pub(crate) fn build(cx: &Context<'_>, dropped: &mut Vec<String>) -> Vec<PartBuil
     let (layers, m) = (cx.layers, cx.m);
     let mut parts = Vec::new();
     for (role, layer) in layers.iter() {
-        if role == Role::Mouth {
-            parts.push(mouth_inner(layer, m));
-        }
         let cov = Coverage::new(layer.img, CROP_ALPHA);
         let grid = if role == Role::Mouth {
-            mesh::mouth_mesh(&cov, layer.crop, cells(role), m.hh, m.mouth.cy())
+            mesh::mouth_mesh(&cov, layer.crop, cells(role), m.hh, &m.lip).map(|(grid, parting)| {
+                parts.push(mouth_inner(layer, m, &parting));
+                grid
+            })
         } else {
             mesh::part_mesh(&cov, layer.crop, cells(role), m.hh)
         };
@@ -229,7 +229,7 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
             }
         }
         Role::Mouth => {
-            part.morphs.push(motions::mouth_open(pos, upper, m.mouth.cx(), open_height(m)));
+            part.morphs.push(motions::mouth_open(pos, upper, m.mouth, open_height(m)));
             part.morphs.push(motions::mouth_form(pos, m.mouth));
         }
         Role::Blush(_) => part.morphs.push(motions::blush()),
@@ -278,26 +278,49 @@ fn covered_by(layer: &Layer<'_>, under: &Layer<'_>) -> bool {
     })
 }
 
-/// The synthesized mouth interior (3.6): an ellipse in the mouth's darkest
-/// colour, collapsed onto the lip line at rest and opened by `MouthOpenY`.
-fn mouth_inner(mouth: &Layer<'_>, m: &Measure) -> PartBuild {
-    let h = open_height(m);
-    let (cx, lip) = (m.mouth.cx(), m.mouth.cy());
-    let half = MOUTH_INNER_WIDTH * m.mouth.w() / 2.0;
-    let open = Bounds::new(cx - half, lip - MOUTH_UPPER_SHARE * h, cx + half, lip + (1.0 - MOUTH_UPPER_SHARE) * h);
-    let (cols, rows) = MOUTH_INNER_GRID;
-    let xs = mesh::lines(open.x0, open.x1, cols);
-    let ys = mesh::lines(open.y0, open.y1, rows);
-    let grid = mesh::lattice_mesh(&xs, &ys, None, |_| true).expect("a full grid has cells");
-    let pos: Vec<[f32; 2]> = grid.pos.iter().map(|p| [p[0], lip]).collect();
-    let morphs = vec![motions::mouth_inner_open(&pos, &grid.pos, cx), motions::mouth_form(&pos, m.mouth)];
+/// The synthesized mouth interior (3.6): a strip over the mouth's columns,
+/// `MOUTH_INNER_ROWS` cells high, every vertex collapsed onto the parting
+/// line (`parting`, one point per column) at rest and opened by
+/// `MouthOpenY` into the lens between the lips. Its sprite is a band in the
+/// mouth's darkest colour, darker at the top and with a lighter tongue at the
+/// bottom; each vertex samples it by its column and row, so the shading
+/// follows the lens however it opens.
+fn mouth_inner(mouth: &Layer<'_>, m: &Measure, parting: &[[f32; 2]]) -> PartBuild {
+    let h = open_height(m).max(2.0);
+    let (x0, x1) = (parting[0][0], parting[parting.len() - 1][0]);
+    let band = Bounds::new(
+        x0,
+        m.mouth.cy() - MOUTH_UPPER_SHARE * h,
+        x1.max(x0 + 1.0),
+        m.mouth.cy() + (1.0 - MOUTH_UPPER_SHARE) * h,
+    );
+    let rows = usize::from(MOUTH_INNER_ROWS);
+    let (mut pos, mut tex, mut v) = (Vec::new(), Vec::new(), Vec::new());
+    for r in 0..=rows {
+        let share = r as f32 / rows as f32;
+        for p in parting {
+            pos.push(*p);
+            tex.push([p[0], band.y0 + share * band.h()]);
+            v.push(share);
+        }
+    }
+    let cols = parting.len();
+    let mut indices = Vec::new();
+    for r in 0..rows {
+        for c in 0..cols - 1 {
+            let at = |r: usize, c: usize| (r * cols + c) as u16;
+            let (tl, tr, bl, br) = (at(r, c), at(r, c + 1), at(r + 1, c), at(r + 1, c + 1));
+            indices.extend([bl, br, tl, tl, br, tr]);
+        }
+    }
+    let morphs = vec![motions::mouth_inner_open(&pos, &v, m.mouth, h), motions::mouth_form(&pos, m.mouth)];
     PartBuild {
         id: "mouth_inner".to_owned(),
         warp: WarpId::MouthTurn,
         pos,
-        tex: grid.pos,
-        indices: grid.indices,
-        sprite: Sprite { image: ellipse(open, inner_colour(mouth)), canvas: open },
+        tex,
+        indices,
+        sprite: Sprite { image: interior(band, m.mouth, inner_colour(mouth)), canvas: band },
         opacity: 1.0,
         morphs,
         clip: Vec::new(),
@@ -333,30 +356,25 @@ fn inner_colour(mouth: &Layer<'_>) -> [u8; 3] {
     })
 }
 
-/// A filled ellipse spanning the raster of box `b`, its alpha ramping to 0
-/// over about one pixel at the edge: the interior colour `rgb`, a lighter
-/// tongue in its lower part and a darker top.
-fn ellipse(b: Bounds, rgb: [u8; 3]) -> RgbaImage {
-    let (w, h) = (b.w().ceil().max(2.0) as u32, b.h().ceil().max(2.0) as u32);
-    let (rx, ry) = (w as f32 / 2.0, h as f32 / 2.0);
+/// The interior's sprite over `band` (the opening's columns by its full
+/// height): the interior colour `rgb`, darker over its top `MOUTH_TOP_BAND`
+/// and lighter toward the tongue at the bottom middle (across measured in
+/// the mouth's half-widths, so the tongue sits under its centre).
+fn interior(band: Bounds, mouth: Bounds, rgb: [u8; 3]) -> RgbaImage {
+    let (w, h) = (band.w().ceil().max(2.0) as u32, band.h().ceil().max(2.0) as u32);
+    let half = (mouth.w() / 2.0).max(1.0);
     RgbaImage::from_fn(w, h, |x, y| {
-        let (dx, dy) = ((x as f32 + 0.5 - rx) / rx, (y as f32 + 0.5 - ry) / ry);
-        let r2 = dx * dx + dy * dy;
-        // Distance to the edge in pixels, to first order: (1 - r²) / |∇r²|.
-        let grad = 2.0 * ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt();
-        let d = if grad > 0.0 { (1.0 - r2) / grad } else { rx.min(ry) };
-        let a = (d + 0.5).clamp(0.0, 1.0);
-        if a == 0.0 {
-            return Rgba([0, 0, 0, 0]);
-        }
-        let [tx, ty] = MOUTH_TONGUE_RADII;
-        let rt = ((dx / tx).powi(2) + ((dy - MOUTH_TONGUE_AT) / ty).powi(2)).sqrt();
+        let across = (band.x0 + (x as f32 + 0.5) * band.w() / w as f32 - mouth.cx()) / half;
+        let down = (y as f32 + 0.5) / h as f32;
+        let [tx, ty] = MOUTH_TONGUE_AT;
+        let [rx, ry] = MOUTH_TONGUE_RADII;
+        let rt = (((across - tx) / rx).powi(2) + ((down - ty) / ry).powi(2)).sqrt();
         let tongue = MOUTH_TONGUE_MIX * smoothstep(1.0, 0.7, rt);
-        let shade = 1.0 - MOUTH_TOP_SHADE * smoothstep(-0.2, -1.0, dy);
+        let shade = 1.0 - MOUTH_TOP_SHADE * smoothstep(MOUTH_TOP_BAND, 0.0, down);
         let c = [0, 1, 2].map(|i| {
             let v = (f32::from(rgb[i]) * (1.0 - tongue) + f32::from(MOUTH_TONGUE[i]) * tongue) * shade;
             raster::to_u8(v / 255.0)
         });
-        Rgba([c[0], c[1], c[2], raster::to_u8(a)])
+        Rgba([c[0], c[1], c[2], 255])
     })
 }

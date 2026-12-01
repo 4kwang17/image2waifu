@@ -7,7 +7,8 @@
 //! `painted` row spans (`face-mesh.ts`) with a coverage query.
 
 use crate::geom::{Bounds, cells_for};
-use crate::profile::{CELL_REACH, Cells, LIP_SNAP};
+use crate::measure::LipLine;
+use crate::profile::{CELL_REACH, Cells, LIP_SNAP, MOUTH_MIN_COLS};
 use crate::raster::Coverage;
 
 /// A triangle mesh in canvas pixels before texturing.
@@ -39,13 +40,39 @@ pub(crate) fn part_mesh(cov: &Coverage, crop: Bounds, cells: Cells, hh: f32) -> 
     lattice_mesh(&xs, &ys, None, |cell| cov.any_near(cell, CELL_REACH))
 }
 
-/// The mouth's mesh: the grid with a row exactly on the lip line `lip_y`,
-/// whose vertices are duplicated so the cells above and below it form two
-/// islands that can part.
-pub(crate) fn mouth_mesh(cov: &Coverage, crop: Bounds, cells: Cells, hh: f32, lip_y: f32) -> Option<GridMesh> {
-    let (xs, mut ys) = grid_lines(crop, cells, hh);
-    let cut = lip_row(&mut ys, lip_y);
-    lattice_mesh(&xs, &ys, cut, |cell| cov.any_near(cell, CELL_REACH))
+/// The mouth's mesh and its parting line. The grid has at least
+/// `MOUTH_MIN_COLS` columns and a row on the lip line, whose vertices are
+/// duplicated so the cells above and below it form two islands that can
+/// part; each of that row's vertices then moves onto `lip` (kept a pixel
+/// inside the rows around it), so the mouth parts along its drawn line. The
+/// parting line comes back as one point per column, left to right (on the
+/// mean lip height when the line is not inside the grid and the mesh is
+/// uncut).
+pub(crate) fn mouth_mesh(
+    cov: &Coverage,
+    crop: Bounds,
+    cells: Cells,
+    hh: f32,
+    lip: &LipLine,
+) -> Option<(GridMesh, Vec<[f32; 2]>)> {
+    let (mut xs, mut ys) = grid_lines(crop, cells, hh);
+    if xs.len() - 1 < usize::from(MOUTH_MIN_COLS) {
+        xs = lines(crop.x0, crop.x1, MOUTH_MIN_COLS);
+    }
+    let mean = xs.iter().map(|&x| lip.y(x)).sum::<f32>() / xs.len() as f32;
+    let cut = lip_row(&mut ys, mean);
+    let mut mesh = lattice_mesh(&xs, &ys, cut, |cell| cov.any_near(cell, CELL_REACH))?;
+    let Some(k) = cut else {
+        return Some((mesh, xs.iter().map(|&x| [x, mean]).collect()));
+    };
+    let (lo, hi, row) = (ys[k - 1] + 1.0, ys[k + 1] - 1.0, ys[k]);
+    let part = |x: f32| if lo < hi { lip.y(x).clamp(lo, hi) } else { row };
+    for p in &mut mesh.pos {
+        if p[1] == row {
+            p[1] = part(p[0]);
+        }
+    }
+    Some((mesh, xs.iter().map(|&x| [x, part(x)]).collect()))
 }
 
 /// Puts a row on `lip_y`: the nearest interior row moves there when within

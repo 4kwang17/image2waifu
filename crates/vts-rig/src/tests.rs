@@ -259,23 +259,26 @@ fn the_mouth_opens_in_two_islands_over_its_interior() {
     assert_eq!(open.opacities()[inner], 1.0);
     let half = pose(&rig, &[(param::MOUTH_OPEN, 0.5)]);
     assert_eq!(half.opacities()[inner], 1.0, "a half-open mouth is not see-through");
-    // H = min(0.6 * 30, 0.12 * hh); the lip line is the mouth's centre row, y 274.
+    // H = min(0.6 * 30, 0.12 * hh); a flat blob parts along its middle row,
+    // y 274, and the opening tapers to the corners as sqrt(1 - u²).
     let h = (0.6f32 * 30.0).min(0.12 * report.measurements["hh"]);
     let (lip, cx) = (274.0, 200.0);
+    let taper = |x: f32| (1.0 - ((x - cx) / 15.0).powi(2)).max(0.0).sqrt();
     let (r, o) = (rest.part(mouth).positions, open.part(mouth).positions);
     let (mut up, mut down) = (0, 0);
     for (a, b) in r.iter().zip(o) {
         let dy = b[1] - a[1];
         if a[1] < lip || (a[1] == lip && dy < 0.0) {
-            assert!((dy + 0.15 * h).abs() < 0.02, "upper island {a:?} -> {b:?}");
+            assert!((dy + 0.15 * h * taper(a[0])).abs() < 0.02, "upper island {a:?} -> {b:?}");
             up += 1;
         } else {
-            assert!((dy - 0.85 * h).abs() < 0.02, "lower island {a:?} -> {b:?}");
+            assert!((dy - 0.85 * h * taper(a[0])).abs() < 0.02, "lower island {a:?} -> {b:?}");
             down += 1;
         }
         assert!((b[0] - a[0] - 0.1 * (a[0] - cx)).abs() < 0.02, "widening {a:?} -> {b:?}");
     }
     assert!(up > 0 && down > 0);
+    assert!(r.iter().any(|p| p[1] == lip), "a row on the parting line");
     // The interior fills the gap between the islands.
     let inner_open = open.part(inner).positions;
     let top = inner_open.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
@@ -285,6 +288,40 @@ fn the_mouth_opens_in_two_islands_over_its_interior() {
     let smile = pose(&rig, &[(param::MOUTH_FORM, 1.0)]);
     let corner = r.iter().position(|p| p[0] == r.iter().map(|q| q[0]).fold(f32::INFINITY, f32::min)).unwrap();
     assert!(smile.part(mouth).positions[corner][1] < r[corner][1]);
+}
+
+#[test]
+fn a_curved_mouth_parts_along_its_line_and_the_interior_fills_the_lens() {
+    // A smile: a dark curve sagging 8 px in the middle over a light lower lip.
+    let mut set = full_set();
+    let smile = layer(|i| {
+        rect(i, 180, 268, 220, 284, [230, 170, 170, 255]);
+        for x in 180..220u32 {
+            let u = (x as f32 + 0.5 - 200.0) / 20.0;
+            let yc = (270.0 + 8.0 * (1.0 - u * u)).round() as u32;
+            rect(i, x, yc - 1, x + 1, yc + 2, [90, 30, 40, 255]);
+        }
+    });
+    set.insert(Role::Mouth, smile).unwrap();
+    let Rigged { model, report } = rigged(&set);
+    let (mid, corners) = (report.measurements["lip_y_mid"], report.measurements["lip_y_corners"]);
+    assert!((mid - 278.5).abs() < 1.0 && mid - corners > 5.0, "lip line {mid} / {corners}");
+
+    let rig = Rig::new(model).unwrap();
+    let (mouth, inner) = (rig.part_index("mouth").unwrap(), rig.part_index("mouth_inner").unwrap());
+    let open = pose(&rig, &[(param::MOUTH_OPEN, 1.0)]);
+    let (lips, lens) = (open.part(mouth).positions, open.part(inner).positions);
+    let cols = lens.len() / 3;
+    let (top, bottom) = (&lens[..cols], &lens[2 * cols..]);
+    // Every edge point of the lens is a point of a lip: no gap, no overlap.
+    for p in top.iter().chain(bottom) {
+        let d = lips.iter().map(|q| (q[0] - p[0]).hypot(q[1] - p[1])).fold(f32::INFINITY, f32::min);
+        assert!(d < 0.05, "lens point {p:?} is {d} px from the lips");
+    }
+    // The corners stay shut, the middle opens most.
+    assert!((bottom[0][1] - top[0][1]).abs() < 0.5 && (bottom[cols - 1][1] - top[cols - 1][1]).abs() < 0.5);
+    let gap = |c: usize| bottom[c][1] - top[c][1];
+    assert!(gap(cols / 2) > 5.0 && gap(cols / 2) > gap(1), "{:?}", (0..cols).map(gap).collect::<Vec<_>>());
 }
 
 #[test]
