@@ -7,9 +7,20 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+bytemuck.workspace = true
 thiserror = "2.0.21"
 vts-engine.workspace = true
 vts-model.workspace = true
+# wgpu's default backends (Vulkan, Metal, DX12, GL, browser WebGPU) plus the
+# WebGL2 backend for browsers without WebGPU: the features egui-wgpu enables.
+wgpu = { workspace = true, features = ["webgl"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25.9", default-features = false, features = ["png"] }
+vts-layers.workspace = true
 
 [lints]
 workspace = true

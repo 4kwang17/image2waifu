@@ -14,6 +14,11 @@ vts-model = { path = "crates/vts-model" }
 vts-engine = { path = "crates/vts-engine" }
 vts-rig = { path = "crates/vts-rig" }
 vts-render = { path = "crates/vts-render" }
+# Shared external crates. wgpu is exactly the version egui-wgpu 0.37.0 (eframe
+# 0.37.0) depends on, so vts-render and vts-studio share one wgpu.
+bytemuck = "1.25.2"
+pollster = "1.0.3"
+wgpu = "30.0.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

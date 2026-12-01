@@ -1,8 +1,8 @@
 # The 2D rig pipeline
 
-Status: v1 design. `vts-model` and `vts-engine` implement the format and the
-engine described here; `vts-rig`, `vts-render` and `vts-studio` are skeletons
-that implement the plans in the last three sections.
+Status: v1 design. `vts-model`, `vts-engine` and `vts-render` implement the
+format, the engine and the renderer described here; `vts-rig` and
+`vts-studio` are skeletons that implement the plans in sections 3 and 5.
 
 ```
 LayerSet ──► vts-rig ──► Model (.vts.json) ──► vts-engine ──► Frame ──► vts-render ──► pixels
@@ -800,70 +800,127 @@ left empty is dropped. `L/R` means both sides.
   it, evaluate the parameter corners, assert finite output and no unexpected
   folds.
 
-## 4. Renderer plan (`vts-render`)
+## 4. Renderer (`vts-render`)
 
 One renderer on **wgpu** for every target: Vulkan/Metal/DX12 on desktop,
 WebGPU in browsers that have it and the WebGL2 backend elsewhere. The same
-code runs on native and wasm; only device creation and readback differ.
+code runs on native and wasm; only device creation and read-back differ.
+The drawing scheme (premultiplied textures and blending, clip masks drawn
+colour-free into the stencil with a 0.5 alpha cutoff) and the
+aspect-preserving view fit are ported from Iki's `player.ts` and `view.ts`.
 
-- **Device**: request `Limits::downlevel_webgl2_defaults()` raised to what
-  the adapter offers (`using_resolution(adapter.limits())`), so the native
-  build cannot use anything WebGL2 lacks. `pollster` blocks on the async
-  device and readback calls natively. The workspace forbids unsafe code, so
-  no `bytemuck` derives: build vertex data as `[f32]` / `[[f32; 2]]` / `[u16]`
-  and use the safe `bytemuck::cast_slice`.
-- **Upload once** (`Renderer::new(device, queue, &Rig, target_format)`): each
-  page decoded, converted to premultiplied alpha, given four mip levels on the
-  CPU (2 × 2 box filter on premultiplied texels; an odd last row or column is
-  averaged in; the sampler's `lod_max_clamp` is 3, matching the atlas's 8 px
-  sprite gaps) and uploaded as `Rgba8Unorm`; one index buffer, one UV buffer
-  and one position buffer for all parts, drawn per part by binding that
-  part's slices of the vertex buffers (`set_vertex_buffer(.., slice)`, the
-  slice from `Rig::vertex_range(i)`) with the part's own `u16` indices and
-  `base_vertex = 0` — WebGL2 has no base vertex, and offsetting the indices
-  would overflow `u16` past 65 536 model vertices. `Renderer::new` returns
+- **Versions**: `wgpu = "30.0.2"` in `[workspace.dependencies]`, exactly
+  the wgpu that `egui-wgpu` 0.37.0 depends on (`wgpu = "30.0"`, resolving
+  to 30.0.2), the version `eframe` 0.37.0 uses — the newest stable eframe
+  on 2026-12-01 — so `vts-render` and `vts-studio` share one wgpu (checked
+  with a throwaway crate on eframe 0.37.0: the API below compiles inside an
+  `egui_wgpu::CallbackTrait`, natively and for `wasm32-unknown-unknown`).
+  `vts-render` enables wgpu's default backends plus `webgl`, the features
+  egui-wgpu enables. wgpu 30 needs Rust 1.87, inside the workspace's 1.88;
+  eframe 0.37 needs Rust **1.95**, so `vts-studio` must declare
+  `rust-version = "1.95"` itself (or the workspace raises its own) when it
+  adds eframe. When eframe moves to a new wgpu, bump the workspace entry to
+  match.
+- **Device**: `vts_render::required_limits(&adapter.limits())` is
+  `Limits::downlevel_webgl2_defaults()` raised to the adapter's texture
+  sizes (`using_resolution`), so the native build cannot use anything WebGL2
+  lacks; the offscreen path requests exactly that. `pollster` blocks on the
+  async device and read-back calls natively. The workspace forbids unsafe
+  code, so no `bytemuck` derives: vertex data is `[[f32; 2]]` / `[u16]` /
+  `[f32]`, uploaded with the safe `bytemuck::cast_slice`.
+- **Upload once** (`Renderer::new(&Device, &Queue, &Rig, target_format)`):
+  each page decoded, converted to premultiplied alpha, given four mip levels
+  on the CPU (2 × 2 box filter on premultiplied texels; an odd last row or
+  column is averaged in; the sampler's `lod_max_clamp` is 3, matching the
+  atlas's 8 px sprite gaps) and uploaded as `Rgba8Unorm`; one index buffer,
+  one UV buffer and one position buffer for all parts, drawn per part by
+  binding that part's slices of the vertex buffers (`set_vertex_buffer(..,
+  slice)`, the slice from `Rig::vertex_range(i)`) with the part's own `u16`
+  indices and `base_vertex = 0` — WebGL2 has no base vertex, and offsetting
+  the indices would overflow `u16` past 65 536 model vertices. Each part's
+  indices start on a 4-byte boundary (an odd count is padded). `new` returns
   an error, not a panic, for a page that fails to decode or exceeds the
   device's `max_texture_dimension_2d` (validation reads only the PNG header,
-  1.4). Bind
-  groups: per page `{texture, sampler (linear, mipmapped, clamp to edge)}`;
-  shared `{view uniform, per-part uniform with dynamic offset}`. A model with
-  no parts allocates and draws nothing.
-- **Per frame** (`prepare(queue, &Frame, view)`): write all positions in one
-  `write_buffer(.., cast_slice(frame.positions()))`, after checking that
-  `frame.positions().len()` is the vertex count uploaded (a frame of another
-  model is refused; after a model swap the viewer builds a new renderer);
-  per-part uniforms (opacity, padded to `vec4<f32>`, each slot
-  aligned to `min_uniform_buffer_offset_alignment`, 256 B on WebGL2) in one
-  dynamic-offset buffer — WebGL2 has no storage buffers; the view uniform maps
-  a model rect (the canvas by default) to the target with aspect-preserving
-  fit and a `y` flip into clip space.
-- **Draw** back to front with premultiplied blending, `(One,
-  OneMinusSrcAlpha, Add)` on both colour and alpha so a transparent target
-  (offscreen, companion window) ends up correctly premultiplied; the fragment
-  shader multiplies all four channels by the part's opacity. Parts with
-  opacity 0 are skipped. Colour math stays in sRGB-encoded space, as in the
-  painting tools the art comes from: textures and targets are `Unorm`, not
-  `UnormSrgb`.
-- **Clip masks via stencil**: a `Depth24PlusStencil8` attachment (available on
-  WebGL2 and WebGPU), stencil cleared to 0 at the start of the pass, depth
-  unused. For each clipped part take the next reference `r` (1..=255): draw
-  its masks with the mask pipeline (no colour writes; fragments discarded when
+  1.4). Bind groups: per page `{texture, sampler (linear, mipmapped, clamp
+  to edge)}`; shared `{view uniform, per-part uniform with dynamic offset}`.
+  A model with no parts uploads no textures or geometry and draws nothing.
+- **Per frame** (`prepare(&mut self, &Queue, &Frame, &View)`): all positions
+  in one `write_buffer(.., cast_slice(frame.positions()))`, after checking
+  that the frame's vertex and part counts are the uploaded ones (a frame of
+  another model is `RenderError::FrameMismatch`; after a model swap the
+  viewer builds a new renderer); per-part uniforms (opacity, padded to
+  `vec4<f32>`, each slot aligned to `min_uniform_buffer_offset_alignment`,
+  256 B on WebGL2) in one dynamic-offset buffer — WebGL2 has no storage
+  buffers. `View { area: Rect, target_size: [u32; 2] }` maps a model rect
+  (`View::canvas` for the whole canvas) to the target with aspect-preserving
+  fit, centred, and a `y` flip into clip space; `to_target` / `to_model`
+  convert points (mouse follow, hit tests). A degenerate view (empty target,
+  area without positive finite size) draws nothing.
+- **Draw** (`draw(&self, &mut RenderPass)`, into the caller's pass) back to
+  front with premultiplied blending, `(One, OneMinusSrcAlpha, Add)` on both
+  colour and alpha so a transparent target (offscreen, companion window)
+  ends up correctly premultiplied; the fragment shader multiplies all four
+  channels by the part's opacity. Parts with opacity 0 are skipped. Colour
+  math stays in sRGB-encoded space, as in the painting tools the art comes
+  from: textures and targets are `Unorm`, not `UnormSrgb`. The viewport is
+  left as the pass set it. Record one model per pass.
+- **Clip masks via stencil**: the pass's depth-stencil attachment is
+  `DEPTH_STENCIL_FORMAT` = `Depth24PlusStencil8` (available on WebGL2 and
+  WebGPU), stencil cleared to 0 at the start of the pass, depth unused;
+  `create_depth_stencil(&Device, [w, h])` and
+  `depth_stencil_attachment(&TextureView)` make both. For each clipped part
+  take the next reference `r` (1..=255): draw its masks with the mask
+  pipeline (no colour writes; fragments discarded when
   `alpha · opacity < 0.5`; stencil `Always`/`Replace`), then the part with
-  stencil `Equal r`. A clipped part whose masks all have opacity 0 is skipped.
-  When `r` would pass 255, reset the stencil with a fourth pipeline: a
-  full-screen triangle from `vertex_index`, no buffers, no colour writes,
-  stencil `Replace` with reference 0 (wgpu has no mid-pass clear). Pipelines:
-  normal, mask-write, clipped, stencil-reset.
-- **Offscreen** (`render_image(&Rig, &Frame, &RenderOptions) -> Image`,
-  native only, since mapping a buffer on the web completes on the event
-  loop): headless instance and adapter (software fallback allowed), clear to
-  the background premultiplied, render into an `Rgba8Unorm` texture, copy out
-  with 256-byte-aligned rows, map, un-premultiply to straight alpha (alpha 0
-  stays transparent black). Used by `vts render` and by tests.
-- **Tests**: small synthetic models (a quad clipped to a circle mask, two
-  overlapping translucent quads) compared pixel by pixel with tolerance against
-  a CPU reference; skipped with a message when no adapter exists (CI without
-  a GPU or software Vulkan).
+  stencil `Equal r`. A mask whose opacity is below 0.5 cannot cover anything
+  (texel alpha ≤ 1) and is skipped; a clipped part none of whose masks
+  reaches 0.5 — in particular one whose masks all have opacity 0 — is
+  skipped. When `r` would pass 255, reset the stencil with a fourth
+  pipeline: a full-screen triangle from `vertex_index`, no buffers, no
+  colour writes, stencil `Replace` with reference 0 (wgpu has no mid-pass
+  clear). Pipelines: normal, mask-write, clipped, stencil-reset; all share
+  one layout, so switching never unbinds a group.
+- **Offscreen** (native only, since mapping a buffer on the web completes on
+  the event loop): `Offscreen::new(&Rig)` creates a headless device — the
+  adapter named by `WGPU_ADAPTER_NAME` (substring, e.g. `llvmpipe`), else
+  wgpu's default among the backends `WGPU_BACKEND` allows, else a software
+  fallback adapter — and uploads the rig; `render(&Frame, &RenderOptions)`
+  can then be called many times (the pose sheet). `render_image(&Rig, &Frame,
+  &RenderOptions) -> Result<Image, RenderError>` does both for one picture.
+  `RenderOptions { size, background, area }`. Each render clears to the
+  background premultiplied, renders into an `Rgba8Unorm` texture, copies out
+  with 256-byte-aligned rows, maps, and un-premultiplies to straight alpha
+  (alpha 0 stays transparent black). GPU validation errors are caught with
+  an error scope and returned as `RenderError::Gpu`; no adapter at all is
+  `RenderError::NoAdapter`. Used by `vts render` and by tests.
+- **`vts render`**: `--param ID=VALUE` (repeatable), `--size WxH` (fitted,
+  aspect kept), `--background #rrggbb|transparent`, and `--sheet`: a grid
+  (5 columns, 8 px gaps) of the check poses — neutral, eyes closed, mouth
+  open, smile (`MouthForm` 1), `AngleX`/`Y`/`Z` ±30, look left/right/up/down
+  (viewer's; `EyeBallX`/`Y` ±1) — each included only when the model has all
+  its parameters, with one printed line per cell (`3 (row 1, column 3):
+  mouth open [ParamMouthOpenY=1]`). With `--sheet`, `--size` is a cell's
+  size (default: the canvas fitted into 384 × 384) and `--param` values are
+  every cell's starting pose. Physics outputs stay at their defaults (a
+  still pose is what settled springs show for lag inputs).
+- **Tests**: synthetic models compared pixel by pixel (tolerance 2 per
+  channel, premultiplied) against a CPU reference of the same semantics: a
+  striped quad clipped to a soft circle mask (the clip edge at the 0.5
+  crossing), the same mask at opacity 0 (nothing clipped in, mask not drawn)
+  and 0.4 (nothing clipped in, mask drawn faintly), overlapping translucent
+  parts on two pages over transparent and opaque backgrounds (with an
+  odd-index-count part before them), 300 clip groups that each clip a
+  full-canvas quad to their own cell (a stale stencil value would paint
+  outside a cell), and a model without parts; plus opacity morphs, output
+  sizes and areas, and errors (bad size, foreign frame, corrupt page). With
+  the real layer sets present, a hand-built model renders at rest exactly as
+  the layers' own composite (unclipped: max difference 8, from faint pixels
+  outside the alpha-8 crops) and, clipped, differs only inside the irises.
+  Tests skip with a message when no adapter exists (CI without a GPU or
+  software Vulkan). They pass on Vulkan (Intel Arc integrated, NVIDIA RTX
+  5070, lavapipe) and on wgpu's GL backend through Mesa
+  (`WGPU_BACKEND=gl`), the backend WebGL2 runs on. (NVIDIA's own EGL
+  driver here fails to create a GL device in wgpu: "Parent device is lost".)
 - Later: per-part tint and blend modes. Soft clip edges (raised in review,
   1.8): the stencil test is binary, so feathered mask edges alias; before the
   visual check step relies on clipping, try alpha-to-coverage under 4× MSAA,
