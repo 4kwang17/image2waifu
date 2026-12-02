@@ -930,9 +930,10 @@ where the surface curves (the face `hh/10`, about 25 × 25 cells; the bangs
 the eyes', so their lattices share control points), coarse on the even back hair.
 These are the cells on a canvas small enough; no grid is finer than twice
 the canvas's larger side over 160 cells (6), so on the sample's 1100 × 1189
-canvas every one of them is 14.9 px (the features' and the glasses'
-`hh/13`, the face's and the bangs' coarser to the same), and they still
-share their grid lines. A
+canvas (hh 195) the eyes', the nose's, the mouth's and the glasses' grids
+are 14.9 px, `hh/13` rather than `hh/16` (the face's, the brows' and the
+bangs' are coarser and keep theirs), and they still share their grid
+lines. A
 test checks that no key of any family, alone or blended halfway with its
 neighbours, leaves a lattice cell under 0.2 of its area out to 600 px from
 the centre, and the fold check (3.9) finds no fold in any part of either
