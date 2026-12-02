@@ -11,8 +11,10 @@ companion on Windows, Ubuntu and macOS.
 > still run as an external Python command), auto-rig, persona (any
 > OpenAI-compatible vision LLM) and voice (Qwen3-TTS ported to Rust). The
 > rigged model plays in the desktop viewer, as a desktop companion and in
-> the browser. Talking to the character (chat with voice and lip-sync) is
-> next; nothing here is ready for users yet.
+> the browser. On the desktop you can talk to the character, typed or
+> spoken (Whisper ported to Rust, push-to-talk or always listening): she
+> answers aloud as the reply streams, with lip-sync and expressions. Talking
+> in the browser is not built yet; nothing here is ready for users yet.
 
 ## Pipeline
 
@@ -39,6 +41,11 @@ picture ──► 1. layer split ──► 2. auto-rig ──► 3. persona ─�
 4. **Voice:** design a voice from a written description, then reuse it so the
    character sounds the same in Korean and Japanese.
 
+Then **talk**: what you say (typed, or spoken and heard by Whisper)
+goes to the LLM as the character; each sentence of the reply is spoken as
+soon as it is written, the mouth follows what is heard and the face takes
+the expression the reply asks for. Speaking or a key stops her.
+
 A 3D VRM avatar is planned as a second avatar backend later; persona and voice
 are kept separate from the avatar so either can drive them.
 
@@ -54,7 +61,8 @@ whose ideas we study and port, not runtime dependencies:
 | [See-through](https://github.com/shitagaki-lab/see-through) | single-image layer decomposition for anime characters; its released weights are used for step 1 |
 | [Iki](https://github.com/zeikar/iki) | an open, web-native 2D rig format and a geometry-only auto-rigger |
 | [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) | KO / JA speech, voice design, voice cloning; its released weights are used for step 4 |
-| [AIRI](https://github.com/moeru-ai/airi) | an LLM-driven VTuber app: chat, speech, desktop companion |
+| [AIRI](https://github.com/moeru-ai/airi) | an LLM-driven VTuber app: chat, speech, desktop companion; its speech pipeline, interruption and lip-sync |
+| [Whisper](https://github.com/openai/whisper) | speech recognition (Korean, Japanese); its released weights hear the user |
 
 | Crate | Role |
 |---|---|
@@ -66,13 +74,16 @@ whose ideas we study and port, not runtime dependencies:
 | `vts-project` | character projects: one folder per character with each stage's result, its review status and feedback history |
 | `vts-persona` | character cards (Korean and Japanese speech, voice description), an OpenAI-compatible LLM client, draft and refine, the chat language core |
 | `vts-voice` | Qwen3-TTS on candle: text tokenizer, talker, speaker encoder, 12 Hz codec; voice design and reuse, streaming |
-| `vts-studio` | the creation wizard, the viewer and the desktop companion (eframe); the player in the browser (WebGPU, WebGL2) |
-| `vts` (`crates/vts-cli`) | command-line tool: `layers`, `rig`, `render`, `persona`, `voice`, `project` |
+| `vts-stt` | Whisper on candle (Korean, Japanese): log-mel front end, encoder, decoder; voice activity detection, the microphone, a listener that finds turns |
+| `vts-live` | the conversation: the LLM's reply spoken sentence by sentence as it streams, barge-in, lip-sync and expressions on the playback clock, speech recognition as the input |
+| `vts-studio` | the creation wizard, the viewer and the desktop companion that talks (eframe); the player in the browser (WebGPU, WebGL2) |
+| `vts` (`crates/vts-cli`) | command-line tool: `layers`, `rig`, `render`, `persona`, `voice`, `listen`, `talk`, `project` |
 
 Design documents: [rig](./docs/design/rig.md) (format, engine, auto-rigger,
 renderer, viewer), [app](./docs/design/app.md) (projects, the wizard, the
-web player), [persona](./docs/design/persona.md) and
-[voice](./docs/design/voice.md).
+web player, talking in the companion), [persona](./docs/design/persona.md),
+[voice](./docs/design/voice.md), [stt](./docs/design/stt.md) (speech
+recognition) and [live](./docs/design/live.md) (the conversation).
 
 ## Try it
 
@@ -85,6 +96,14 @@ cargo build --release -p vts-cli -p vts-studio      # vts-studio needs Rust 1.95
   you to approve, adjust and redo, or leave feedback on.
   `vts-studio --project DIR [--step persona]` opens one.
 - **The viewer and companion**: `vts-studio model.vts.json [--companion]`.
+- **Talking to the character**: `vts-studio --companion --project DIR`
+  opens the character in the transparent companion window with a text box
+  under it. Type and press Enter, or hold F2 (or the 🎤 button), speak and
+  let go; Esc or a new turn stops her. ⚙ sets the LLM server (kept in
+  your settings, never the key), where the voice runs and how she listens
+  (push-to-talk, always listening and deaf while she speaks, or always
+  listening with headphones so that speaking stops her). Details in
+  [app.md 5](./docs/design/app.md) and [live.md](./docs/design/live.md).
 - **In the browser**: `cd crates/vts-studio && trunk build --release
   --offline`, serve `dist/` and open `index.html?model=<url>` (tools and
   details in [app.md 4](./docs/design/app.md)).
@@ -101,6 +120,8 @@ vts persona chat mika.persona.json --lang ja
 vts voice design --card mika.persona.json -o voices/mika.voice.json
 vts voice say --voice voices/mika.voice.json --lang ja --text "こんにちは！" -o hello.wav
 vts project new mika/ Mika                                # or all of it in a project folder
+vts listen question.wav                                   # speech recognition; no file: the microphone
+vts talk --project mika/ --listen ptt                     # talk in the terminal: type, or Enter to speak
 ```
 
 Persona drafting needs an OpenAI-compatible server with a vision model:
@@ -110,7 +131,19 @@ Qwen3-VL-8B-Instruct (`Q4_K_M` with its `Q8_0` mmproj, about 7 GB of GPU
 memory; setup in [persona.md 5.2](./docs/design/persona.md)); 2B models work
 but need more fixing. Voices need the Qwen3-TTS checkpoints in the
 Hugging Face cache (`hf download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`, and
-`Qwen/Qwen3-TTS-12Hz-0.6B-Base` or `-1.7B-Base`).
+`Qwen/Qwen3-TTS-12Hz-0.6B-Base` or `-1.7B-Base`); speech recognition needs
+Whisper (`hf download openai/whisper-small`; on a GPU
+`openai/whisper-large-v3-turbo` is better for Korean).
+
+**Which machine runs what when talking** (8 GB GPU; measured in
+[live.md 7](./docs/design/live.md)): the LLM wants the GPU (or a cloud
+provider). Beside a small local LLM (2 to 4B), the voice fits on the GPU
+too and keeps up easily: the first sound comes about 3 to 4 s after you
+stop speaking, 2.6 s of it waiting for the text (0.6 s of silence that
+ends the turn, then Whisper on the CPU). Beside an 8B LLM (7 GB) the
+voice and Whisper run on the CPU, where the voice is about real time and
+pauses between sentences. With a cloud LLM, put the voice and Whisper on
+the GPU (the text about 1 s after you stop speaking).
 
 ## Requirements
 
@@ -123,13 +156,16 @@ Hugging Face cache (`hf download Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`, and
   run four to five times faster than real time in under 5 GB of its
   memory.
 - **Running the VTuber:** any modern browser with WebGL2, or the desktop app.
-  No GPU needed.
+  No GPU needed to show it. Talking needs an LLM (a GPU or a cloud
+  provider), the voice (the CPU at about real time, or 2.6 GB of GPU
+  memory) and, to speak to her, a microphone and Whisper (small: 1.3 GB of
+  memory, about 2 s per turn on a laptop CPU).
 
 ### Voices on an NVIDIA GPU
 
 Optional: without it everything runs on the CPU. The `cuda` feature of
-`vts-cli` and `vts-studio` builds the voice models' GPU kernels, which needs
-the CUDA toolkit at build time:
+`vts-cli` and `vts-studio` builds the voice models' and Whisper's GPU
+kernels, which needs the CUDA toolkit at build time:
 
 - an NVIDIA driver new enough for the toolkit (R615 or newer for CUDA 13.4;
   `nvidia-smi` shows the newest CUDA version the driver supports). RTX 50
@@ -145,7 +181,9 @@ cargo build --release -p vts-cli -p vts-studio --features vts-cli/cuda,vts-studi
 
 A GPU build uses the GPU when the machine has one and the CPU otherwise;
 `--device cpu` (or `VTS_DEVICE=cpu`) and the wizard's "Runs on" setting
-choose. Details and measurements: [voice.md, GPU](./docs/design/voice.md#gpu).
+choose. Whisper stays on the CPU unless asked (`--stt-device cuda`): the
+GPU is the LLM's and the voice's first. Details and measurements:
+[voice.md, GPU](./docs/design/voice.md#gpu), [stt.md](./docs/design/stt.md).
 
 ## Third-party licenses
 
@@ -156,6 +194,8 @@ downloaded on first use and keep their own licenses:
 |---|---|
 | See-through layer decomposition | CreativeML OpenRAIL++-M (use-based restrictions apply) |
 | Qwen3-TTS | Apache-2.0 |
+| Whisper (small, large-v3-turbo) | MIT |
+| kotoba-whisper-v2.0 (optional, Japanese) | Apache-2.0 |
 
 Code ported from MIT or Apache-2.0 references keeps its notice in
 [NOTICE](./NOTICE).
@@ -165,6 +205,10 @@ Code ported from MIT or Apache-2.0 references keeps its notice in
 - Only use pictures you have the rights to.
 - Voices are designed from text by default. Clone a real person's voice only
   with that person's consent.
+- Speech is recognised on your own computer; only the text goes to the LLM
+  server you choose. The microphone is open only while listening is on,
+  and in push-to-talk only what you say while holding the key is
+  transcribed.
 
 ## License
 
