@@ -390,27 +390,28 @@ mod tests {
         assert_eq!(viewport_size(egui::Rect::NOTHING, 1.0), [0, 0]);
     }
 
-    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let _gpu = crate::gpu_setup_lock();
-        pollster::block_on(async {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-            let adapter = match instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await {
-                Ok(adapter) => adapter,
-                Err(_) => instance
-                    .request_adapter(&wgpu::RequestAdapterOptions {
-                        force_fallback_adapter: true,
+    fn device() -> Option<crate::Gpu<(wgpu::Device, wgpu::Queue)>> {
+        crate::try_with_gpu(|| {
+            pollster::block_on(async {
+                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+                let adapter = match instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await {
+                    Ok(adapter) => adapter,
+                    Err(_) => instance
+                        .request_adapter(&wgpu::RequestAdapterOptions {
+                            force_fallback_adapter: true,
+                            ..Default::default()
+                        })
+                        .await
+                        .ok()?,
+                };
+                adapter
+                    .request_device(&wgpu::DeviceDescriptor {
+                        required_limits: vts_render::required_limits(&adapter.limits()),
                         ..Default::default()
                     })
                     .await
-                    .ok()?,
-            };
-            adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    required_limits: vts_render::required_limits(&adapter.limits()),
-                    ..Default::default()
-                })
-                .await
-                .ok()
+                    .ok()
+            })
         })
     }
 
@@ -521,19 +522,20 @@ mod tests {
     /// *Srgb, as egui's own drawing does).
     #[test]
     fn the_blit_stores_the_puppets_colours_on_unorm_and_srgb_framebuffers() {
-        let Some((device, queue)) = device() else {
+        let Some(gpu) = device() else {
             eprintln!("skipped: no graphics adapter");
             return;
         };
+        let (device, queue) = &*gpu;
         let background = [40, 90, 200, 255];
         // Inside the face: x 50..150 of 200 → 10..30 of 40; y 60..200 of 300 → 12..40 of 60.
         let (inside, outside) = ((20, 26), (3, 3));
         for format in [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb] {
-            let (w, _, opaque) = draw_through_blit(&device, &queue, format, 1.0, background);
+            let (w, _, opaque) = draw_through_blit(device, queue, format, 1.0, background);
             assert!(close(pixel(&opaque, w, inside.0, inside.1), [255, 0, 0, 255], 1), "{format:?}");
             assert!(close(pixel(&opaque, w, outside.0, outside.1), background, 1), "{format:?}");
 
-            let (w, _, half) = draw_through_blit(&device, &queue, format, 0.5, background);
+            let (w, _, half) = draw_through_blit(device, queue, format, 0.5, background);
             let got = pixel(&half, w, inside.0, inside.1);
             let a = 128.0 / 255.0; // vts-render stores the premultiplied alpha in 8 bits
             let expected: Vec<u8> = (0..3)
@@ -555,46 +557,48 @@ mod tests {
     /// running model's renderer drawing.
     #[test]
     fn a_failed_upload_keeps_the_running_models_renderer() {
-        let Some((device, queue)) = device() else {
+        let Some(gpu) = device() else {
             eprintln!("skipped: no graphics adapter");
             return;
         };
+        let (device, queue) = &*gpu;
         let puppet = Puppet::new(small_model(), 1).unwrap();
-        let mut gpu = PuppetGpu::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        gpu.set_model(&device, &queue, 1, puppet.rig()).unwrap();
+        let mut gpu = PuppetGpu::new(device, wgpu::TextureFormat::Rgba8Unorm);
+        gpu.set_model(device, queue, 1, puppet.rig()).unwrap();
         let mut broken = small_model();
         // Signature and header only: validation passes, decoding does not.
         broken.textures[0].png.truncate(33);
         let broken = Puppet::new(broken, 1).unwrap();
-        let error = gpu.set_model(&device, &queue, 2, broken.rig()).unwrap_err();
+        let error = gpu.set_model(device, queue, 2, broken.rig()).unwrap_err();
         assert!(matches!(error, RenderError::Texture { page: 0, .. }), "{error}");
         let area = Rect { x: 0.0, y: 0.0, width: 200.0, height: 300.0 };
         let shot = PuppetShot { generation: 1, frame: puppet.frame().clone(), area, size: [20, 30] };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        gpu.render(&device, &queue, &mut encoder, &shot);
+        gpu.render(device, queue, &mut encoder, &shot);
         assert!(gpu.drawn, "the first model still draws");
         queue.submit([encoder.finish()]);
     }
 
     #[test]
     fn frames_of_another_model_are_not_drawn() {
-        let Some((device, queue)) = device() else {
+        let Some(gpu) = device() else {
             eprintln!("skipped: no graphics adapter");
             return;
         };
+        let (device, queue) = &*gpu;
         let puppet = Puppet::new(small_model(), 1).unwrap();
-        let mut gpu = PuppetGpu::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut gpu = PuppetGpu::new(device, wgpu::TextureFormat::Rgba8Unorm);
         let area = Rect { x: 0.0, y: 0.0, width: 200.0, height: 300.0 };
         let shot = |generation, size| PuppetShot { generation, frame: puppet.frame().clone(), area, size };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        gpu.render(&device, &queue, &mut encoder, &shot(1, [20, 30]));
+        gpu.render(device, queue, &mut encoder, &shot(1, [20, 30]));
         assert!(!gpu.drawn, "no model uploaded");
-        gpu.set_model(&device, &queue, 2, puppet.rig()).unwrap();
-        gpu.render(&device, &queue, &mut encoder, &shot(1, [20, 30]));
+        gpu.set_model(device, queue, 2, puppet.rig()).unwrap();
+        gpu.render(device, queue, &mut encoder, &shot(1, [20, 30]));
         assert!(!gpu.drawn, "a stale generation");
-        gpu.render(&device, &queue, &mut encoder, &shot(2, [0, 30]));
+        gpu.render(device, queue, &mut encoder, &shot(2, [0, 30]));
         assert!(!gpu.drawn, "an empty view");
-        gpu.render(&device, &queue, &mut encoder, &shot(2, [20, 30]));
+        gpu.render(device, queue, &mut encoder, &shot(2, [20, 30]));
         assert!(gpu.drawn);
         queue.submit([encoder.finish()]);
     }

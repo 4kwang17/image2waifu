@@ -44,9 +44,51 @@ fn main() {
 
 /// Tests set wgpu up on several threads at once, and the Vulkan loader can
 /// crash when instances are created at the same time (seen in
-/// `vkEnumerateInstanceExtensionProperties`), so they take turns.
+/// `vkEnumerateInstanceExtensionProperties`), or when one test's device is
+/// torn down while another's is made (a segfault in `libvulkan.so` on a
+/// test thread), so they take turns: each holds the lock for as long as it
+/// has a device ([`with_gpu`]).
 #[cfg(test)]
 pub(crate) fn gpu_setup_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A value made with the GPU lock held, which keeps it for as long as the
+/// value lives (a test's harness: its renders and its teardown take turns
+/// with the other tests' too). It reads as the value.
+#[cfg(test)]
+pub(crate) struct Gpu<T> {
+    // Dropped before the lock is released (fields drop in this order).
+    value: T,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+pub(crate) fn with_gpu<T>(make: impl FnOnce() -> T) -> Gpu<T> {
+    let lock = gpu_setup_lock();
+    Gpu { value: make(), _lock: lock }
+}
+
+/// [`with_gpu`] for a value that may not be made (no graphics adapter).
+#[cfg(test)]
+pub(crate) fn try_with_gpu<T>(make: impl FnOnce() -> Option<T>) -> Option<Gpu<T>> {
+    let lock = gpu_setup_lock();
+    make().map(|value| Gpu { value, _lock: lock })
+}
+
+#[cfg(test)]
+impl<T> std::ops::Deref for Gpu<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+#[cfg(test)]
+impl<T> std::ops::DerefMut for Gpu<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
 }

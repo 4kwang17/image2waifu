@@ -558,24 +558,37 @@ approved are logged, and a project without a voice talks in text.
   to talk", mic on, mic paused while she speaks, hearing you,
   transcribing), the last reply's time to its first
   sound, and the last problem (the LLM's error, no sound device, no
-  microphone, a model not downloaded; whole on hover).
+  microphone, a model not downloaded; whole on hover), or else why the
+  last thing heard was not sent ("Not sent: too short to be speech").
+  Problems found as the conversation opens keep the first (no sound, no
+  LLM server, then what to download for speech recognition); choosing to
+  listen in the settings says at once what is missing (with the error for
+  an `stt_model` that is not there).
 - **Talking by voice** (`vts_live::Ears`, live.md 6.3): Whisper runs on
   the CPU on the default microphone, which opens with the conversation
   when the settings say she listens and whisper-small (or the model named)
   is downloaded; otherwise the status line says what to download. A press
-  of 🎤 or F2 stops her at once; the turn heard goes through the same
-  pipeline as a typed one, in the language heard (her reply follows it),
-  and the bubble shows it as "you: …".
+  of 🎤 or F2 pauses her at once; the turn heard goes through the same
+  pipeline as a typed one and cuts her reply (the history keeps what was
+  heard), in the language heard (her reply follows it), and the bubble
+  shows it as "you: …"; a press with nothing said lets her go on
+  (live.md 3).
 - **The subtitle bubble** over the top of the puppet: the reply as far as
   it has been heard (all of it as text without a voice), `…` while she
-  thinks; it stays 12 s after the reply ends. It takes no clicks, so the
-  puppet stays draggable under it.
-- **Esc** stops her while she thinks or speaks (the audio at once, the LLM
-  stream and the voice; the history keeps what was heard, live.md 3), and
-  closes the settings when they are open; otherwise it leaves companion
-  mode as before. Leaving companion mode stops her and hands the mouth and
-  face back to the viewer (`LipSync::Live` is the viewer's mode while the
-  conversation drives the mouth: its own lip-sync steps aside).
+  thinks; it stays 12 s after the reply ends (also a reply that started
+  and ended between two frames: a finished turn counts). It takes no
+  clicks, so the puppet stays draggable under it.
+- **Esc** closes an open menu or list first (the right-click menu, the
+  model list), then stops her while she thinks or speaks (the audio at
+  once, the LLM stream and the voice; the history keeps what was heard,
+  live.md 3), and closes the settings when they are open; otherwise it
+  leaves companion mode as before. Leaving companion mode, however it is
+  left (Esc, the menu, a screenshot's toggle), stops her, lets go of the
+  push-to-talk key, mutes the microphone (nothing said in the editor is
+  heard or sent, not even a turn still being transcribed) and hands the
+  mouth and face back to the viewer (`LipSync::Live` is the viewer's mode
+  while the conversation drives the mouth: its own lip-sync steps aside);
+  coming back listens again.
 - **The settings popover** (⚙, over the puppet): the LLM server as the
   wizard keeps it (address, model with "List models", key variable, or a
   key typed for the session: the rules of 3.4: never written, only to the
@@ -585,18 +598,23 @@ approved are logged, and a project without a voice talks in text.
   (`wizard.json`, 3.3: `listen`, `stt_model`), never the key and never in
   the project. The voice: where it runs (auto, the CPU, the GPU in a GPU
   build) and the Base model (0.6B or 1.7B), "Reload" loads it there (the
-  old model dropped first). Listening: off, push-to-talk (the default),
-  always (deaf while she speaks) or always with headphones (speaking stops
-  her), applied at once. The language she speaks (한국어 / 日本語) from
-  the next reply.
+  old model dropped first; the reply under way stops). Listening: off,
+  push-to-talk (the default), always (deaf while she speaks) or always
+  with headphones (speaking interrupts her), applied at once. The
+  language she speaks (한국어 / 日本語, showing the one she speaks now,
+  which a spoken turn may have switched) from the next reply. A key typed
+  for the session belongs to the server it is first used with ("Use" or
+  "List models") or saved for; cleared, it belongs to none.
 
 Each frame the conversation's snapshot is read (a clone under a lock), the
 due cues applied to the puppet (`vts_live::PuppetDriver`) before its
 update, and the conversation asks for a frame whenever its snapshot
 changes. The voice plays on the default sound device (cpal, at 24 kHz when
-it offers it, live.md 5); a device that fails is opened again on the next
-frame, and without one the replies are timed by a silent output and shown
-as text with a note.
+it offers it, live.md 5); a device that fails is opened again on a thread
+of its own (opening can take seconds: no frame waits for it), with a
+silent output keeping the clock meanwhile; one that does not open again
+leaves the silent output, tried once. Without one the replies are timed
+by a silent output and shown as text with a note.
 
 ### 5.2 Command line and screenshots
 
@@ -626,13 +644,25 @@ on the vowel, her face smiling; the WAV held the reply.
 a typed turn answered aloud (the status, the bubble with the first sentence
 and then the whole reply, the mouth opening past 0.3 while she speaks, the
 record kept, the text box emptied); Esc stopping her (the record cut) and
-staying in companion mode, a second Esc leaving it; F2 held stopping her
-(push-to-talk is barge-in) with 🎤 shown, and ears whose model is missing
-saying so on the status line; the settings popover (with its Listening
-section) saving the server, the device and the listening mode but never
-the key, a typed key refused for
-another server and over plain http beyond the local network, Esc closing
-it; the window sized for the bar; the flags. Renders go to
+staying in companion mode, a second Esc leaving it; F2 held pausing her
+(push-to-talk is barge-in) with 🎤 shown, and let go with nothing said
+(the ears' model is missing) her reply going on whole, those ears saying
+so on the status line; leaving companion mode with F2 held letting go of
+it and muting the microphone, coming back unmuting it; Esc closing the
+model list before the settings; the settings showing the language a
+spoken turn switched to, and switching back; the settings popover (with
+its Listening section) saving the server, the device and the listening
+mode but never the key, a typed key refused for another server and over
+plain http beyond the local network, Esc closing it; the window sized for
+the bar; the flags. Without a window (`Talk::with_live`): a broken sound
+device opened again without a frame waiting, tried once; a reply between
+two frames ending the bubble; a typed key bound by "List models", not by
+a failed save, freed when cleared, and a list request that died freeing
+its button; the status line keeping the first problem and showing the
+notes; an empty scripted turn dropped and a file not "heard" by failed
+ears. Each GPU test holds the GPU lock for its harness's whole life (its
+renders and teardown too: a Vulkan loader crash was seen on a test thread
+when one test's device went while another's was made). Renders go to
 `workspace/out/live/kittest-talk-*.png`.
 
 ## 6. Deferred

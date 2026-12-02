@@ -243,12 +243,12 @@ mod tests {
         assert_eq!(default_backends(true, Some(wgpu::Backends::VULKAN)), None, "WGPU_BACKEND wins");
         assert_eq!(default_backends(false, None), None, "egui-wgpu's default elsewhere");
 
-        let gpu = crate::gpu_setup_lock();
+        // (The lock is held until the adapter is gone too.)
+        let _gpu = crate::gpu_setup_lock();
         let adapter = pollster::block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
             instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.ok()
         });
-        drop(gpu);
         let Some(adapter) = adapter else {
             return eprintln!("skipped the device check: no graphics adapter");
         };

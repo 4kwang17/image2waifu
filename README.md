@@ -44,7 +44,8 @@ picture ──► 1. layer split ──► 2. auto-rig ──► 3. persona ─�
 Then **talk**: what you say (typed, or spoken and heard by Whisper)
 goes to the LLM as the character; each sentence of the reply is spoken as
 soon as it is written, the mouth follows what is heard and the face takes
-the expression the reply asks for. Speaking or a key stops her.
+the expression the reply asks for. Speaking or a key pauses her, and what
+you say cuts in (a cough does not: she goes on).
 
 A 3D VRM avatar is planned as a second avatar backend later; persona and voice
 are kept separate from the avatar so either can drive them.
@@ -99,10 +100,11 @@ cargo build --release -p vts-cli -p vts-studio      # vts-studio needs Rust 1.95
 - **Talking to the character**: `vts-studio --companion --project DIR`
   opens the character in the transparent companion window with a text box
   under it. Type and press Enter, or hold F2 (or the 🎤 button), speak and
-  let go; Esc or a new turn stops her. ⚙ sets the LLM server (kept in
-  your settings, never the key), where the voice runs and how she listens
-  (push-to-talk, always listening and deaf while she speaks, or always
-  listening with headphones so that speaking stops her). Details in
+  let go (the press pauses her, what you say cuts in); Esc or a new turn
+  stops her. ⚙ sets the LLM server (kept in your settings, never the key),
+  where the voice runs and how she listens (push-to-talk, always listening
+  and deaf while she speaks, or always listening with headphones so that
+  speaking interrupts her). Details in
   [app.md 5](./docs/design/app.md) and [live.md](./docs/design/live.md).
 - **In the browser**: `cd crates/vts-studio && trunk build --release
   --offline`, serve `dist/` and open `index.html?model=<url>` (tools and

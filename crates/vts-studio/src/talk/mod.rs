@@ -19,7 +19,7 @@ mod ui;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -39,15 +39,41 @@ use crate::wizard::config::{Config, LlmSettings};
 /// How long the bubble stays after the reply has been heard.
 const BUBBLE_SECONDS: f64 = 12.0;
 
+/// A sound device playing the conversation (a trait, so tests can stand
+/// in a broken one).
+trait Speakers: Send {
+    /// Whether it broke (unplugged, the sound server restarted).
+    fn failed(&self) -> bool;
+}
+
+impl Speakers for DeviceOutput {
+    fn failed(&self) -> bool {
+        DeviceOutput::failed(self)
+    }
+}
+
+/// Opens the system's sound device on a playout (it can take seconds: off
+/// the UI thread).
+type OpenSpeakers = Arc<dyn Fn(Playout) -> Result<Box<dyn Speakers>, String> + Send + Sync>;
+
+fn open_device(playout: Playout) -> Result<Box<dyn Speakers>, String> {
+    DeviceOutput::open(playout, 1.0).map(|d| Box::new(d) as Box<dyn Speakers>).map_err(|e| e.to_string())
+}
+
 /// Where the voice goes.
 enum Output {
     /// The system's audio output.
-    Speakers(DeviceOutput),
+    Speakers(Box<dyn Speakers>),
     /// A WAV file (`--audio-out`), written as it is heard.
     File(FileSink),
     /// Nowhere (no audio output on this machine, or a test): the
     /// playback clock still runs, so replies are timed as if heard.
     Silent(#[expect(dead_code, reason = "held for its clock")] FileSink),
+    /// The device broke and opens again on a thread of its own; a silent
+    /// output keeps the clock meanwhile.
+    Reopening { _silent: FileSink, opened: Receiver<Result<Box<dyn Speakers>, String>> },
+    /// No output at all (a silent one could not start).
+    Nowhere,
 }
 
 /// How a conversation starts.
@@ -125,6 +151,14 @@ pub struct Talk {
     hearing_file: bool,
     /// The UI to wake when the conversation or the ears change.
     repaint: Option<eframe::egui::Context>,
+    /// Finished turns seen so far (a reply that started and ended between
+    /// two frames still ends the bubble's wait).
+    records_seen: usize,
+    /// Companion mode shows the conversation (else it is set aside: she
+    /// stops, the microphone is muted).
+    engaged: bool,
+    /// How the sound device is opened (again).
+    open_speakers: OpenSpeakers,
 }
 
 impl Talk {
@@ -138,7 +172,7 @@ impl Talk {
                 FileSink::start(playout.clone(), Some(path))
                     .with_context(|| format!("cannot write {}", path.display()))?,
             ),
-            None => match DeviceOutput::open(playout.clone(), 1.0) {
+            None => match open_device(playout.clone()) {
                 Ok(device) => Output::Speakers(device),
                 Err(e) => {
                     message = Some(format!("No sound: {e}"));
@@ -190,7 +224,10 @@ impl Talk {
                 _ => ListenMode::HalfDuplex,
             });
         }
-        talk.start_ears(options.hear.is_empty());
+        // What to download comes after the problems found above.
+        if let Some(problem) = talk.start_ears(options.hear.is_empty()) {
+            talk.message.get_or_insert(problem);
+        }
         Ok(talk)
     }
 
@@ -219,6 +256,8 @@ impl Talk {
         message: Option<String>,
         script: Vec<Scripted>,
     ) -> Self {
+        // An empty turn is never answered: a script would wait for ever.
+        let script = script.into_iter().filter(|s| !matches!(s, Scripted::Say(text) if text.trim().is_empty()));
         Self {
             snapshot: live.snapshot(),
             live,
@@ -232,7 +271,7 @@ impl Talk {
             api_key_host: None,
             config,
             message,
-            script: script.into(),
+            script: script.collect(),
             sent: 0,
             models: None,
             model_list: Vec::new(),
@@ -242,28 +281,35 @@ impl Talk {
             held: false,
             hearing_file: false,
             repaint: None,
+            records_seen: 0,
+            engaged: true,
+            open_speakers: Arc::new(open_device),
         }
     }
 
     /// Starts the ears for the listening mode chosen (the microphone open
-    /// when `microphone`, else only scripted files), or stops them.
-    fn start_ears(&mut self, microphone: bool) {
+    /// when `microphone`, else only scripted files), or stops them. Returns
+    /// what keeps them from starting (a model not downloaded), to show.
+    fn start_ears(&mut self, microphone: bool) -> Option<String> {
         let Some(mode) = self.drafts.listen else {
             if let Some(ears) = self.ears.take() {
                 ears.shutdown(Duration::ZERO);
             }
             self.ear = EarSnapshot::default();
-            return;
+            return None;
         };
         if let Some(ears) = &self.ears {
             ears.set_mode(mode);
-            return;
+            return None;
         }
-        let settings = EarSettings { model: self.config.stt_model.trim().to_owned(), mode, ..EarSettings::default() };
-        if !settings.available() {
-            self.message =
-                Some("To talk by voice, download Whisper: hf download openai/whisper-small (then reopen)".to_owned());
-            return;
+        let model = self.config.stt_model.trim().to_owned();
+        let settings = EarSettings { model: model.clone(), mode, ..EarSettings::default() };
+        if let Err(e) = settings.check() {
+            return Some(if model.is_empty() {
+                "To talk by voice, download Whisper: hf download openai/whisper-small (then reopen)".to_owned()
+            } else {
+                format!("Speech recognition ({model}): {e}")
+            });
         }
         let source = microphone.then_some(Source::Microphone { device: None });
         let ears = Ears::start(self.live.turns(), settings, source);
@@ -273,6 +319,7 @@ impl Talk {
         }
         self.ear = ears.snapshot();
         self.ears = Some(ears);
+        None
     }
 
     /// The conversation (for tests and the screenshot's checks).
@@ -328,12 +375,21 @@ impl Talk {
     pub fn update(&mut self) {
         let was = self.snapshot.phase;
         self.snapshot = self.live.snapshot();
-        if was != Phase::Listening && self.snapshot.phase == Phase::Listening {
+        let records = self.live.record_count();
+        let finished = records != self.records_seen;
+        self.records_seen = records;
+        if self.snapshot.phase == Phase::Listening && (was != Phase::Listening || finished) {
             self.ended_at = Some(Instant::now());
         }
-        if let Some(models) = &self.models
-            && let Ok(answer) = models.try_recv()
-        {
+        let answer = match &self.models {
+            Some(models) => match models.try_recv() {
+                Ok(answer) => Some(answer),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("the request stopped".to_owned())),
+            },
+            None => None,
+        };
+        if let Some(answer) = answer {
             self.models = None;
             match answer {
                 Ok(list) => {
@@ -348,20 +404,8 @@ impl Talk {
                 Err(e) => self.message = Some(format!("Cannot list the models: {e}")),
             }
         }
-        if let Output::Speakers(device) = &self.output
-            && device.failed()
-        {
-            // Open the output again (unplugged, the sound server restarted).
-            match DeviceOutput::open(self.live.playout().clone(), 1.0) {
-                Ok(device) => self.output = Output::Speakers(device),
-                Err(e) => {
-                    self.message = Some(format!("No sound: {e}"));
-                    if let Ok(sink) = FileSink::start(self.live.playout().clone(), None) {
-                        self.output = Output::Silent(sink);
-                    }
-                }
-            }
-        }
+        let output = std::mem::replace(&mut self.output, Output::Nowhere);
+        self.output = self.watch(output);
         if let Some(ears) = &self.ears {
             let heard_before = self.ear.last.clone();
             self.ear = ears.snapshot();
@@ -377,7 +421,7 @@ impl Talk {
         let ready = !matches!(self.snapshot.voice, VoiceState::Loading)
             && (self.ears.is_none() || !matches!(self.ear.state, EarState::Loading))
             && !self.hearing_file;
-        let answered = self.live.records().len() >= self.sent;
+        let answered = records >= self.sent;
         if ready
             && (self.sent == 0 || (answered && self.snapshot.phase == Phase::Listening))
             && let Some(next) = self.script.pop_front()
@@ -390,19 +434,61 @@ impl Talk {
                     self.snapshot.phase = Phase::Thinking;
                 }
                 Scripted::Hear(path) => match &self.ears {
-                    Some(ears) => {
+                    Some(ears) if !matches!(self.ear.state, EarState::Failed(_)) => {
                         ears.listen(Source::File { path, realtime: true });
                         self.hearing_file = true;
                     }
-                    None => self.message = Some(format!("Cannot hear {}: no speech recognition", path.display())),
+                    _ => self.message = Some(format!("Cannot hear {}: no speech recognition", path.display())),
                 },
             }
         }
     }
 
+    /// The sound device: a broken one is opened again off the UI thread
+    /// (it can take seconds), with a silent output keeping the clock
+    /// meanwhile; one that does not open leaves the silent output.
+    fn watch(&mut self, output: Output) -> Output {
+        match output {
+            Output::Speakers(device) if device.failed() => {
+                let Ok(silent) = FileSink::start(self.live.playout().clone(), None) else {
+                    return Output::Speakers(device);
+                };
+                let (tx, opened) = std::sync::mpsc::channel();
+                let (open, playout) = (self.open_speakers.clone(), self.live.playout().clone());
+                let spawned = std::thread::Builder::new().name("vts-studio audio reopen".into()).spawn(move || {
+                    // The broken stream goes first, off the UI thread too.
+                    drop(device);
+                    let _ = tx.send(open(playout));
+                });
+                if let Err(e) = spawned {
+                    self.message = Some(format!("No sound: {e}"));
+                    return Output::Silent(silent);
+                }
+                self.message = Some("The sound output broke: opening it again…".to_owned());
+                Output::Reopening { _silent: silent, opened }
+            }
+            Output::Reopening { _silent: silent, opened } => match opened.try_recv() {
+                Ok(Ok(device)) => {
+                    self.message = Some("Sound is back.".to_owned());
+                    Output::Speakers(device)
+                }
+                Ok(Err(e)) => {
+                    self.message = Some(format!("No sound: {e}"));
+                    Output::Silent(silent)
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.message = Some("No sound: the output did not open again".to_owned());
+                    Output::Silent(silent)
+                }
+                Err(TryRecvError::Empty) => Output::Reopening { _silent: silent, opened },
+            },
+            other => other,
+        }
+    }
+
     /// The push-to-talk key (F2) or button is held (`true`) or let go:
-    /// a press stops her and opens the microphone, a release sends what
-    /// was said.
+    /// a press pauses her and opens the microphone, a release sends what
+    /// was said (which cuts her reply; nothing said, and she goes on).
     pub fn push_to_talk(&mut self, held: bool) {
         if held == self.held {
             return;
@@ -433,8 +519,18 @@ impl Talk {
     }
 
     /// Hands the puppet back to the viewer (leaving companion mode): the
-    /// reply stops, the mouth and face rest.
+    /// reply stops, the push-to-talk key is let go, the microphone is
+    /// muted (nothing said in the editor reaches the LLM, not even a turn
+    /// being transcribed), and the mouth and face rest.
     pub fn release(&mut self, studio: &mut Studio) {
+        if !self.engaged {
+            return;
+        }
+        self.engaged = false;
+        self.push_to_talk(false);
+        if let Some(ears) = &self.ears {
+            ears.set_muted(true);
+        }
         self.live.interrupt();
         if let Some(loaded) = &mut studio.loaded {
             self.driver.release(&mut loaded.puppet);
@@ -442,6 +538,23 @@ impl Talk {
         if studio.lip_sync == LipSync::Live {
             studio.lip_sync = LipSync::Off;
         }
+    }
+
+    /// Back in companion mode: the microphone listens again.
+    pub fn resume(&mut self) {
+        if self.engaged {
+            return;
+        }
+        self.engaged = true;
+        if let Some(ears) = &self.ears {
+            ears.set_muted(false);
+        }
+    }
+
+    /// Whether companion mode shows the conversation ([`Self::release`],
+    /// [`Self::resume`]).
+    pub fn engaged(&self) -> bool {
+        self.engaged
     }
 
     /// Whether the bubble shows: while she thinks or speaks, and a while
@@ -458,11 +571,10 @@ impl Talk {
 
     /// Applies the popover's LLM server (the key rules as in the wizard).
     fn apply_llm(&mut self) {
+        self.forget_key_host();
         match endpoint(&self.drafts, self.api_key_host.as_deref()) {
             Ok(endpoint) => {
-                if !self.drafts.api_key.trim().is_empty() {
-                    self.api_key_host = Some(crate::wizard::server(&self.drafts.llm.base_url));
-                }
+                self.bind_key_host();
                 self.live.set_llm(Some(client(endpoint)));
                 self.message = Some(format!("Talking through {}.", self.drafts.llm.model.trim()));
             }
@@ -482,12 +594,31 @@ impl Talk {
     /// Listens as the popover says from now on.
     fn apply_listen(&mut self) {
         let microphone = !self.hearing_file;
-        self.start_ears(microphone);
+        if let Some(problem) = self.start_ears(microphone) {
+            self.message = Some(problem);
+        }
+    }
+
+    /// A key cleared from the box is bound to no server any more: the next
+    /// one typed goes to the server it is first used with.
+    fn forget_key_host(&mut self) {
+        if self.drafts.api_key.trim().is_empty() {
+            self.api_key_host = None;
+        }
+    }
+
+    /// The key typed is now the server's in the box (it was used or saved
+    /// there).
+    fn bind_key_host(&mut self) {
+        if !self.drafts.api_key.trim().is_empty() {
+            self.api_key_host = Some(crate::wizard::server(&self.drafts.llm.base_url));
+        }
     }
 
     /// Keeps the LLM server and the voice device in the user's settings
     /// (`wizard.json`; never the key).
     fn save_settings(&mut self) {
+        self.forget_key_host();
         if !crate::wizard::is_variable_name(self.drafts.llm.api_key_env.trim()) {
             self.message = Some("\"Key variable\" must name an environment variable, not hold a key.".into());
             return;
@@ -499,17 +630,19 @@ impl Talk {
         };
         self.config.voice_device = self.drafts.device.to_string();
         self.config.listen = self.drafts.listen.map_or("off", ListenMode::name).to_owned();
-        self.message = Some(match self.config.save() {
-            Ok(()) => "Settings saved (not the key).".into(),
-            Err(e) => format!("Cannot save the settings: {e:#}"),
-        });
-        if !self.drafts.api_key.trim().is_empty() {
-            self.api_key_host = Some(crate::wizard::server(&self.drafts.llm.base_url));
+        match self.config.save() {
+            Ok(()) => {
+                self.message = Some("Settings saved (not the key).".into());
+                self.bind_key_host();
+            }
+            Err(e) => self.message = Some(format!("Cannot save the settings: {e:#}")),
         }
     }
 
-    /// Asks the server for its models, off the UI thread.
+    /// Asks the server for its models, off the UI thread (a typed key goes
+    /// with it, so it is the server's from now on, as with "Use").
     fn list_models(&mut self) {
+        self.forget_key_host();
         let endpoint = match endpoint(
             &Drafts { llm: LlmSettings { model: "-".into(), ..self.drafts.llm.clone() }, ..self.drafts.clone() },
             self.api_key_host.as_deref(),
@@ -520,6 +653,7 @@ impl Talk {
                 return;
             }
         };
+        self.bind_key_host();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let client = Client::with_transport(endpoint, UreqTransport::new(Timeouts::default()));

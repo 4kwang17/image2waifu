@@ -23,21 +23,42 @@ fn phase_colour(phase: Phase) -> egui::Color32 {
 }
 
 impl Talk {
-    /// Esc stops her while she thinks or speaks, or closes the settings;
-    /// returns whether it took the key (else companion mode has it).
+    /// Esc closes an open menu or list (the right-click menu, the model
+    /// list) first, then stops her while she thinks or speaks, or closes
+    /// the settings; returns whether it took the key (else companion mode
+    /// has it).
     pub fn take_escape(&mut self, ctx: &egui::Context) -> bool {
-        if !(self.busy() || self.settings_open) {
+        let popup = egui::Popup::is_any_open(ctx);
+        if !(popup || self.busy() || self.settings_open) {
             return false;
         }
         let pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if pressed {
-            if self.settings_open {
+            if popup {
+                egui::Popup::close_all(ctx);
+            } else if self.settings_open {
                 self.settings_open = false;
             } else {
                 self.interrupt();
             }
         }
         pressed
+    }
+
+    /// The status line's message and whether it is a problem: the reply's
+    /// error, the ears' failure, what the app has to say, or else why the
+    /// last thing heard was dropped (a cough, no words).
+    pub(super) fn status_message(&self) -> Option<(String, bool)> {
+        let ear_error = match &self.ear.state {
+            EarState::Failed(e) => Some(format!("Speech recognition: {e}")),
+            _ => self.ear.error.clone(),
+        };
+        let problem = self.snapshot.error.clone().or(ear_error);
+        if let Some(problem) = problem {
+            return Some((problem, true));
+        }
+        let note = self.ear.note.as_ref().filter(|_| self.listening()).map(|n| format!("Not sent: {n}"));
+        self.message.clone().or(note).map(|m| (m, false))
     }
 
     /// The bar under the puppet.
@@ -67,7 +88,7 @@ impl Talk {
                     // Held, not clicked: press, speak, let go.
                     let mic = ui
                         .add(egui::Button::new("🎤").selected(self.held).sense(egui::Sense::click_and_drag()))
-                        .on_hover_text("Hold to talk (or hold F2); a press stops her");
+                        .on_hover_text("Hold to talk (or hold F2); a press pauses her, what you say cuts in");
                     let key = ui.input(|i| i.key_down(PUSH_TO_TALK));
                     self.push_to_talk(mic.is_pointer_button_down_on() || key);
                 }
@@ -105,22 +126,14 @@ impl Talk {
                 if let Some(sound) = self.snapshot.latencies.and_then(|l| l.first_sound) {
                     parts.push(format!("first sound {sound:.1} s"));
                 }
-                let ear_error = match &self.ear.state {
-                    EarState::Failed(e) => Some(format!("Speech recognition: {e}")),
-                    _ => self.ear.error.clone(),
-                };
-                let error = self.snapshot.error.clone().or(ear_error).or_else(|| self.message.clone());
                 let detail = parts.join(" · ");
                 if !detail.is_empty() {
                     ui.label(egui::RichText::new(detail).small().weak());
                 }
-                if let Some(error) = error {
-                    let failed = self.snapshot.error.is_some()
-                        || self.ear.error.is_some()
-                        || matches!(self.ear.state, EarState::Failed(_));
+                if let Some((message, failed)) = self.status_message() {
                     let colour = if failed { visuals.error_fg_color } else { visuals.weak_text_color() };
-                    ui.add(egui::Label::new(egui::RichText::new(&error).small().color(colour)).truncate())
-                        .on_hover_text(error);
+                    ui.add(egui::Label::new(egui::RichText::new(&message).small().color(colour)).truncate())
+                        .on_hover_text(message);
                 }
             });
         });
@@ -200,10 +213,13 @@ impl Talk {
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.label("Speaks");
-                            let mut language = self.drafts.language;
+                            // The language she speaks now (a spoken turn
+                            // may have switched it).
+                            let current = self.snapshot.language.unwrap_or(self.drafts.language);
+                            let mut language = current;
                             ui.radio_value(&mut language, Language::Korean, "한국어");
                             ui.radio_value(&mut language, Language::Japanese, "日本語");
-                            if language != self.drafts.language {
+                            if language != current {
                                 self.drafts.language = language;
                                 self.live.set_language(language);
                             }
@@ -292,11 +308,11 @@ impl Talk {
         ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut listen, None, "off").on_hover_text("Typed turns only; the microphone stays closed");
             ui.radio_value(&mut listen, Some(ListenMode::PushToTalk), "push-to-talk")
-                .on_hover_text("Hold F2 or 🎤 while you speak; a press stops her");
+                .on_hover_text("Hold F2 or 🎤 while you speak; a press pauses her, what you say cuts in");
             ui.radio_value(&mut listen, Some(ListenMode::HalfDuplex), "always")
                 .on_hover_text("Always listening, deaf while she speaks (her voice would be heard as yours)");
             ui.radio_value(&mut listen, Some(ListenMode::FullDuplex), "always, headphones")
-                .on_hover_text("Always listening, also while she speaks: speaking stops her. Headphones only");
+                .on_hover_text("Always listening, also while she speaks: speaking interrupts her. Headphones only");
         });
         if listen != self.drafts.listen {
             self.drafts.listen = listen;

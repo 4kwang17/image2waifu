@@ -353,6 +353,23 @@ impl StudioApp {
         true
     }
 
+    /// The conversation follows companion mode, however it was entered or
+    /// left (Esc, the menu, the wizard, a screenshot's toggle): leaving
+    /// stops her and mutes the microphone, coming back listens again.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_talk(&mut self) {
+        let active = self.companion.active;
+        if let Some(talk) = &mut self.talk
+            && talk.engaged() != active
+        {
+            if active {
+                talk.resume();
+            } else {
+                talk.release(&mut self.studio);
+            }
+        }
+    }
+
     /// Whether the wizard is working in the background (a screenshot waits
     /// for it).
     #[cfg(not(target_arch = "wasm32"))]
@@ -382,6 +399,10 @@ impl StudioApp {
 
     pub(crate) fn talk_for_test_mut(&mut self) -> Option<&mut Talk> {
         self.talk.as_mut()
+    }
+
+    pub(crate) fn take_talk_for_test(&mut self) -> Option<Talk> {
+        self.talk.take()
     }
 
     pub(crate) fn companion_for_test(&self) -> &Companion {
@@ -436,6 +457,8 @@ impl eframe::App for StudioApp {
         if self.studio.loaded.as_ref().map(|l| l.generation) != self.shown_generation {
             self.loaded_changed(&ctx);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_talk();
 
         if hovering {
             let painter = ctx.layer_painter(egui::LayerId::new(
@@ -538,22 +561,22 @@ mod tests {
 
     /// The whole app on a headless wgpu device, `size` points large, with
     /// the small test model (red quads) loaded and idle motion off.
-    fn harness(size: egui::Vec2) -> Harness<'static, StudioApp> {
+    fn harness(size: egui::Vec2) -> crate::Gpu<Harness<'static, StudioApp>> {
         harness_with(small_model(), size)
     }
 
     /// [`harness`] with `model` loaded as `small.vts.json`.
-    fn harness_with(model: Model, size: egui::Vec2) -> Harness<'static, StudioApp> {
+    fn harness_with(model: Model, size: egui::Vec2) -> crate::Gpu<Harness<'static, StudioApp>> {
         let mut studio = Studio::new(Some(1));
         studio.idle_on_load = false;
         studio.load(model, "small.vts.json").unwrap();
         let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None, talk: None };
-        let gpu = crate::gpu_setup_lock();
-        let mut harness = Harness::builder()
-            .with_size(size)
-            .wgpu()
-            .build_eframe(|cc| StudioApp::new(cc, startup).expect("the app starts"));
-        drop(gpu);
+        let mut harness = crate::with_gpu(|| {
+            Harness::builder()
+                .with_size(size)
+                .wgpu()
+                .build_eframe(|cc| StudioApp::new(cc, startup).expect("the app starts"))
+        });
         harness.run_steps(3);
         harness
     }
@@ -866,12 +889,12 @@ mod tests {
         studio.idle_on_load = false;
         studio.load(model, "sample.vts.json").unwrap();
         let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None, talk: None };
-        let gpu = crate::gpu_setup_lock();
-        let mut harness = Harness::builder()
-            .with_size(egui::vec2(1000.0, 1300.0))
-            .wgpu()
-            .build_eframe(|cc| StudioApp::new(cc, startup).expect("the app starts"));
-        drop(gpu);
+        let mut harness = crate::with_gpu(|| {
+            Harness::builder()
+                .with_size(egui::vec2(1000.0, 1300.0))
+                .wgpu()
+                .build_eframe(|cc| StudioApp::new(cc, startup).expect("the app starts"))
+        });
         harness.run_steps(3);
         let Ok(neutral) = harness.render() else {
             eprintln!("skipped: no graphics adapter");

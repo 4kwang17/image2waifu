@@ -50,7 +50,7 @@ fn wizard(dir: &Path) -> Wizard {
     Wizard::with_config(Config::load_from(dir.join("wizard.json")))
 }
 
-fn harness(wizard: Wizard) -> Harness<'static, StudioApp> {
+fn harness(wizard: Wizard) -> crate::Gpu<Harness<'static, StudioApp>> {
     let startup = Startup {
         studio: Studio::new(Some(1)),
         companion: Companion::new(false),
@@ -61,13 +61,13 @@ fn harness(wizard: Wizard) -> Harness<'static, StudioApp> {
     // The wizard shows Korean and Japanese text, which the app draws with
     // the system's fonts (eframe's fallback) and the headless harness has
     // none of: tofu there, not a panic.
-    let gpu = crate::gpu_setup_lock();
-    let mut harness = Harness::builder()
-        .with_size(egui::vec2(1280.0, 860.0))
-        .allow_missing_glyphs()
-        .wgpu()
-        .build_eframe(|cc| StudioApp::new(cc, startup).expect("the app starts"));
-    drop(gpu);
+    let mut harness = crate::with_gpu(|| {
+        Harness::builder()
+            .with_size(egui::vec2(1280.0, 860.0))
+            .allow_missing_glyphs()
+            .wgpu()
+            .build_eframe(|cc| StudioApp::new(cc, startup).expect("the app starts"))
+    });
     harness.run_steps(2);
     harness
 }
@@ -639,7 +639,7 @@ fn the_voice_step_plays_the_voice_and_reuses_it() {
 /// The harness on the persona step with its card loaded. It starts on the
 /// picture step: the card editor has a text field without an accessible
 /// name (`card.rs`), which the harness refuses at its start.
-fn at_the_card(mut wizard: Wizard) -> Harness<'static, StudioApp> {
+fn at_the_card(mut wizard: Wizard) -> crate::Gpu<Harness<'static, StudioApp>> {
     wizard.go(Step::Picture);
     let mut harness = harness(wizard);
     settle(&mut harness);
