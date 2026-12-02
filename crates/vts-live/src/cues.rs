@@ -27,9 +27,12 @@ pub enum Cue {
 #[derive(Debug, Default)]
 pub struct Cues {
     frames: VecDeque<MouthFrame>,
-    events: VecDeque<(u64, Cue)>,
+    /// Expression changes: position, cue, and the turn it is for.
+    events: VecDeque<(u64, Cue, u64)>,
     /// Samples per frame (frames end at the next frame or after one hop).
     hop: u64,
+    /// The turn the cues pushed now are for (0: none yet).
+    turn: u64,
 }
 
 /// [`Cues`] shared between the conductor and the UI thread.
@@ -48,11 +51,20 @@ pub struct Due {
     pub mouth: Option<MouthFrame>,
     /// Expression changes that came due, in order.
     pub cues: Vec<Cue>,
+    /// The turn each of `cues` is for (0: none), in the same order: a cut's
+    /// rest belongs to the reply it cut, even when it comes due after the
+    /// next turn began.
+    pub turns: Vec<u64>,
 }
 
 impl Cues {
     pub fn new(hop: usize) -> Self {
-        Self { frames: VecDeque::new(), events: VecDeque::new(), hop: hop.max(1) as u64 }
+        Self { frames: VecDeque::new(), events: VecDeque::new(), hop: hop.max(1) as u64, turn: 0 }
+    }
+
+    /// The cues pushed from now on are for `turn`.
+    pub fn begin(&mut self, turn: u64) {
+        self.turn = turn;
     }
 
     pub fn shared(hop: usize) -> SharedCues {
@@ -64,28 +76,34 @@ impl Cues {
         self.frames.extend(frames);
     }
 
-    /// Schedules `cue` at position `at`.
+    /// Schedules `cue` at position `at` (after the cues already there).
     pub fn push(&mut self, at: u64, cue: Cue) {
-        let index = self.events.partition_point(|(pos, _)| *pos <= at);
-        self.events.insert(index, (at, cue));
+        let index = self.events.partition_point(|(pos, _, _)| *pos <= at);
+        self.events.insert(index, (at, cue, self.turn));
     }
 
     /// Drops everything scheduled after `at` (a cut) and schedules
     /// [`Cue::Rest`] there.
     pub fn cut(&mut self, at: u64) {
         self.frames.retain(|f| f.pos < at);
-        self.events.retain(|(pos, _)| *pos <= at);
+        self.events.retain(|(pos, _, _)| *pos <= at);
         self.push(at, Cue::Rest);
     }
 
     /// Drops what lies wholly before `pos` (long heard): with no UI taking
-    /// the cues (a terminal chat), they would pile up.
+    /// the cues (a terminal chat, a window not drawn), they would pile up.
+    /// Of the expression changes dropped, the last stays (at `pos`): the
+    /// face a UI shows when it draws again is the one they left.
     pub fn forget_before(&mut self, pos: u64) {
         while self.frames.len() > 1 && self.frames[1].pos <= pos {
             self.frames.pop_front();
         }
-        while self.events.front().is_some_and(|(at, _)| *at < pos) {
-            self.events.pop_front();
+        let mut last = None;
+        while self.events.front().is_some_and(|(at, _, _)| *at < pos) {
+            last = self.events.pop_front();
+        }
+        if let Some((_, cue, turn)) = last {
+            self.events.push_front((pos, cue, turn));
         }
     }
 
@@ -102,10 +120,11 @@ impl Cues {
     /// What is due at position `heard`: the cues at or before it (taken),
     /// and the mouth there. Frames that ended before it are dropped.
     pub fn advance(&mut self, heard: u64) -> Due {
-        let mut cues = Vec::new();
-        while self.events.front().is_some_and(|(pos, _)| *pos <= heard) {
-            if let Some((_, cue)) = self.events.pop_front() {
+        let (mut cues, mut turns) = (Vec::new(), Vec::new());
+        while self.events.front().is_some_and(|(pos, _, _)| *pos <= heard) {
+            if let Some((_, cue, turn)) = self.events.pop_front() {
                 cues.push(cue);
+                turns.push(turn);
             }
         }
         // Drop frames whose successor starts at or before `heard`.
@@ -129,7 +148,7 @@ impl Cues {
             }
             _ => None,
         };
-        Due { mouth, cues }
+        Due { mouth, cues, turns }
     }
 }
 
@@ -285,13 +304,43 @@ mod tests {
         let due = cues.advance(25);
         assert_eq!(due.cues, [Cue::Expression(Emotion::Smile), Cue::Rest]);
         assert!(cues.advance(1000).cues.is_empty(), "the sad face was never heard");
-        // Long-heard cues are forgotten; the frame covering the position stays.
+        // Long-heard cues are forgotten; the frame covering the position
+        // stays, and so does the face they left.
         let mut cues = Cues::new(10);
         cues.push_frames((0..10).map(|i| frame(i * 10, 1.0)));
         cues.push(5, Cue::Expression(Emotion::Smile));
         cues.push(60, Cue::Rest);
         cues.forget_before(55);
         assert_eq!(cues.frames().next().unwrap().pos, 50);
-        assert_eq!(cues.advance(60).cues, [Cue::Rest]);
+        assert_eq!(cues.advance(60).cues, [Cue::Expression(Emotion::Smile), Cue::Rest]);
+    }
+
+    /// A window that stops drawing for a while (minimised) finds the face
+    /// the speech left when it draws again: a rest that came due unseen is
+    /// not lost, so the expression does not stay on.
+    #[test]
+    fn forgotten_cues_leave_the_last_face() {
+        let mut cues = Cues::new(10);
+        cues.begin(3);
+        cues.push(0, Cue::Expression(Emotion::Smile));
+        cues.push(20, Cue::Expression(Emotion::Sad));
+        cues.push(40, Cue::Rest);
+        cues.forget_before(100);
+        let due = cues.advance(100);
+        assert_eq!((due.cues, due.turns), (vec![Cue::Rest], vec![3]));
+    }
+
+    #[test]
+    fn cues_say_which_turn_they_are_for() {
+        let mut cues = Cues::new(10);
+        cues.begin(1);
+        cues.push(0, Cue::Expression(Emotion::Smile));
+        // The next turn cuts the first: the rest at the cut is the first's.
+        cues.cut(30);
+        cues.begin(2);
+        cues.push(30, Cue::Expression(Emotion::Sad));
+        let due = cues.advance(30);
+        assert_eq!(due.cues, [Cue::Expression(Emotion::Smile), Cue::Rest, Cue::Expression(Emotion::Sad)]);
+        assert_eq!(due.turns, [1, 1, 2]);
     }
 }

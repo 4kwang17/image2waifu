@@ -13,7 +13,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{ErrorKind, FromSample, OutputCallbackInfo, SampleFormat, SizedSample, SupportedStreamConfig};
+use cpal::{
+    ErrorKind, FromSample, OutputCallbackInfo, SampleFormat, SizedSample, SupportedStreamConfig,
+    SupportedStreamConfigRange,
+};
 
 use crate::LiveError;
 use crate::playout::Playout;
@@ -92,37 +95,73 @@ impl Drop for DeviceOutput {
     }
 }
 
+/// The sample formats the output writes.
+const FORMATS: [SampleFormat; 7] = [
+    SampleFormat::F32,
+    SampleFormat::F64,
+    SampleFormat::I16,
+    SampleFormat::I32,
+    SampleFormat::U16,
+    SampleFormat::U8,
+    SampleFormat::I8,
+];
+
+/// The voice's own rate if the device offers it in a format the output
+/// writes (no resampling), mono or stereo, f32 and stereo preferred.
+fn at_rate(configs: impl Iterator<Item = SupportedStreamConfigRange>, rate: u32) -> Option<SupportedStreamConfig> {
+    configs
+        .filter(|c| c.channels() <= 2 && c.min_sample_rate() <= rate && rate <= c.max_sample_rate())
+        .filter(|c| FORMATS.contains(&c.sample_format()))
+        .max_by_key(|c| (c.sample_format() == SampleFormat::F32, c.channels() == 2))
+        .map(|c| c.with_sample_rate(rate))
+}
+
 fn build(playout: Playout, volume: f32, failed: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("no audio output device")?;
     let rate = playout.sample_rate();
-    // The voice's own rate if the device has it (no resampling), else the
-    // device's default.
-    let at_rate = device.supported_output_configs().ok().and_then(|configs| {
-        configs
-            .filter(|c| c.channels() <= 2 && c.min_sample_rate() <= rate && rate <= c.max_sample_rate())
-            .max_by_key(|c| (c.sample_format() == SampleFormat::F32, c.channels() == 2))
-            .map(|c| c.with_sample_rate(rate))
-    });
-    let config = match at_rate {
-        Some(config) => config,
-        None => device.default_output_config().map_err(|e| format!("the audio output has no format: {e}"))?,
-    };
     let name = device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| "default".into());
+    // The voice's own rate if the device has it, else (or if that does not
+    // open) the device's default.
+    let preferred = device.supported_output_configs().ok().and_then(|configs| at_rate(configs, rate));
+    if let Some(config) = preferred {
+        match open(&device, &name, config, playout.clone(), volume, failed.clone()) {
+            Ok(opened) => return Ok(opened),
+            Err(e) => eprintln!("vts-live: the audio output at {rate} Hz: {e}; trying its default format"),
+        }
+    }
+    let config = device.default_output_config().map_err(|e| format!("the audio output has no format: {e}"))?;
+    open(&device, &name, config, playout, volume, failed)
+}
+
+fn open(
+    device: &cpal::Device,
+    name: &str,
+    config: SupportedStreamConfig,
+    playout: Playout,
+    volume: f32,
+    failed: Arc<AtomicBool>,
+) -> Result<(cpal::Stream, String), String> {
     let description =
         format!("{name}, {} Hz, {} ch, {}", config.sample_rate(), config.channels(), config.sample_format());
     let stream = match config.sample_format() {
-        SampleFormat::F32 => stream::<f32>(&device, config, playout, volume, failed),
-        SampleFormat::F64 => stream::<f64>(&device, config, playout, volume, failed),
-        SampleFormat::I16 => stream::<i16>(&device, config, playout, volume, failed),
-        SampleFormat::I32 => stream::<i32>(&device, config, playout, volume, failed),
-        SampleFormat::U16 => stream::<u16>(&device, config, playout, volume, failed),
-        SampleFormat::U8 => stream::<u8>(&device, config, playout, volume, failed),
-        SampleFormat::I8 => stream::<i8>(&device, config, playout, volume, failed),
+        SampleFormat::F32 => stream::<f32>(device, config, playout, volume, failed),
+        SampleFormat::F64 => stream::<f64>(device, config, playout, volume, failed),
+        SampleFormat::I16 => stream::<i16>(device, config, playout, volume, failed),
+        SampleFormat::I32 => stream::<i32>(device, config, playout, volume, failed),
+        SampleFormat::U16 => stream::<u16>(device, config, playout, volume, failed),
+        SampleFormat::U8 => stream::<u8>(device, config, playout, volume, failed),
+        SampleFormat::I8 => stream::<i8>(device, config, playout, volume, failed),
         other => Err(format!("the audio output's sample format {other} is not supported")),
     }?;
     stream.play().map_err(|e| format!("cannot start the audio output: {e}"))?;
     Ok((stream, description))
+}
+
+/// One output sample: the voice at `volume`, kept within full scale (the
+/// resampler's interpolation can overshoot it a little).
+fn to_device<T: SizedSample + FromSample<f32>>(sample: f32, volume: f32) -> T {
+    T::from_sample((sample * volume).clamp(-1.0, 1.0))
 }
 
 fn stream<T: SizedSample + FromSample<f32>>(
@@ -144,10 +183,12 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 let delay = stamp.playback.checked_duration_since(stamp.callback).map_or(0.0, |d| d.as_secs_f64());
                 mono.resize(frames, 0.0);
                 resampler.fill(&mut mono, &playout, delay);
-                for (frame, sample) in data.chunks_mut(channels).zip(&mono) {
-                    frame.fill(T::from_sample(sample * volume));
+                for (frame, &sample) in data.chunks_mut(channels).zip(&mono) {
+                    frame.fill(to_device(sample, volume));
                 }
             },
+            // An underrun, a route change (the stream follows it) or a
+            // refused real-time priority leave the stream playing.
             move |error: cpal::Error| match error.kind() {
                 ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {}
                 _ => {
@@ -187,7 +228,18 @@ impl Resampler {
         if out.is_empty() {
             return;
         }
-        let needed = (self.frac + (out.len() - 1) as f64 * self.step).floor().max(0.0) as usize;
+        // The source samples this block takes, counted with the very
+        // arithmetic of the loop below (a closed form can round the other
+        // way and take one too many or too few: a click, a lost sample).
+        let mut frac = self.frac;
+        let mut needed = 0;
+        for _ in 0..out.len() {
+            while frac >= 1.0 {
+                needed += 1;
+                frac -= 1.0;
+            }
+            frac += self.step;
+        }
         self.source.resize(needed, 0.0);
         playout.render(&mut self.source, delay);
         let mut next = 0;
@@ -201,6 +253,7 @@ impl Resampler {
             *slot = catmull_rom(self.history, self.frac as f32);
             self.frac += self.step;
         }
+        debug_assert_eq!(next, needed);
     }
 }
 
@@ -240,6 +293,53 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(worst < 0.01, "{worst}");
         assert!((23_990..=24_000).contains(&playout.consumed()), "{}", playout.consumed());
+    }
+
+    /// A block whose closed-form count of source samples rounds the other
+    /// way from the interpolation loop (24 to 44.1 kHz, the phase a few
+    /// ulps from a whole sample): the block renders exactly the samples the
+    /// loop takes, so none is lost or stuffed with a zero.
+    #[test]
+    fn resampling_takes_exactly_the_samples_it_interpolates() {
+        let step = 24_000f64 / 44_100f64;
+        let taken = |mut frac: f64, n: usize| {
+            let mut taken = 0;
+            for _ in 0..n {
+                while frac >= 1.0 {
+                    taken += 1;
+                    frac -= 1.0;
+                }
+                frac += step;
+            }
+            taken
+        };
+        for (bits, n) in [(0x3fed_2b89_9406_f74a_u64, 3), (0x3fd7_829c_bc14_e5df, 4), (0x3fea_5713_280d_ee92, 5)] {
+            let frac = f64::from_bits(bits);
+            assert_ne!(taken(frac, n), (frac + (n - 1) as f64 * step).floor() as usize, "a case where they differ");
+            let playout = Playout::new(24_000, Arc::new(ManualClock::new()));
+            playout.push(&[0.25; 100]);
+            let mut resampler = Resampler::new(24_000, 44_100);
+            resampler.frac = frac;
+            let mut block = vec![0.0; n];
+            resampler.fill(&mut block, &playout, 0.0);
+            assert_eq!(playout.consumed() as usize, taken(frac, n));
+        }
+    }
+
+    #[test]
+    fn the_preferred_format_is_one_the_output_writes() {
+        use cpal::SupportedBufferSize::Unknown;
+        let range = |channels, format| SupportedStreamConfigRange::new(channels, 8_000, 96_000, Unknown, format);
+        // A device offering 24-bit stereo beside 16-bit mono: 16-bit mono.
+        let config = at_rate([range(2, SampleFormat::I24), range(1, SampleFormat::I16)].into_iter(), 24_000);
+        assert_eq!(config.map(|c| (c.channels(), c.sample_format())), Some((1, SampleFormat::I16)));
+        let config = at_rate([range(2, SampleFormat::I16), range(2, SampleFormat::F32)].into_iter(), 24_000);
+        assert_eq!(config.map(|c| (c.channels(), c.sample_format())), Some((2, SampleFormat::F32)));
+        assert!(at_rate([range(2, SampleFormat::I24)].into_iter(), 24_000).is_none(), "the default then");
+        // Interpolation overshoot is kept within full scale.
+        assert_eq!(to_device::<i16>(1.2, 1.0), i16::MAX);
+        assert_eq!(to_device::<f32>(-1.3, 1.0), -1.0);
+        assert_eq!(to_device::<f32>(0.5, 0.5), 0.25);
     }
 
     /// Opens the real default output and plays 0.3 s of a quiet tone.

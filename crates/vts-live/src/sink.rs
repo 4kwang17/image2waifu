@@ -62,7 +62,9 @@ impl WavWriter {
 }
 
 /// Plays the playout in real time into a WAV file (or nowhere), 10 ms at
-/// a time, as a sound device would.
+/// a time, as a sound device would. A file that cannot be written (a full
+/// disk) stops being written, not played: the clock runs on, the
+/// conversation goes on, and [`FileSink::finish`] reports the error.
 pub struct FileSink {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<io::Result<u64>>>,
@@ -83,10 +85,13 @@ impl FileSink {
             let mut buffer = vec![0.0; block];
             let start = Instant::now();
             let mut blocks = 0u32;
+            let mut failed: Option<io::Error> = None;
             while !flag.load(Ordering::SeqCst) {
                 playout.render(&mut buffer, 0.0);
-                if let Some(writer) = writer.as_mut() {
-                    writer.write(&buffer)?;
+                if let Some(Err(e)) = writer.as_mut().map(|w| w.write(&buffer)) {
+                    eprintln!("vts-live: the voice's WAV file: {e}; it plays on unwritten");
+                    writer = None;
+                    failed = Some(e);
                 }
                 blocks += 1;
                 let due = start + period * blocks;
@@ -94,7 +99,10 @@ impl FileSink {
                     std::thread::sleep(wait);
                 }
             }
-            writer.map_or(Ok(0), WavWriter::finish)
+            match failed {
+                Some(e) => Err(e),
+                None => writer.map_or(Ok(0), WavWriter::finish),
+            }
         })?;
         Ok(Self { stop, thread: Some(thread), path: path.map(Path::to_owned) })
     }
@@ -147,5 +155,27 @@ mod tests {
         assert_eq!((audio.sample_rate, audio.samples.len() as u64), (24_000, written));
         assert!((audio.samples[100] - 0.25).abs() < 1e-3 && audio.samples[2400] == 0.0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A file that cannot be written (here `/dev/full`, a full disk) does
+    /// not stop the clock: the reply is still heard to its end, and the
+    /// error comes with `finish`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_stops_the_file_not_the_clock() {
+        let full = Path::new("/dev/full");
+        if !full.exists() {
+            return eprintln!("skipped: no /dev/full");
+        }
+        let playout = Playout::new(24_000, Arc::new(SystemClock::new()));
+        playout.push(&vec![0.25; 12_000]);
+        let sink = FileSink::start(playout.clone(), Some(full)).unwrap();
+        // The writer's buffer fills (about 4096 samples), then fails.
+        let start = Instant::now();
+        while playout.heard() < 12_000 && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(playout.heard(), 12_000, "heard to the end");
+        assert!(sink.finish().is_err(), "the error is reported");
     }
 }

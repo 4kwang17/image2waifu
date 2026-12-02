@@ -50,8 +50,8 @@ pub trait Tts: Send {
         0.5
     }
     /// A name for this voice in the cache of vowel templates the lip-sync
-    /// measures on it (`None`: do not measure; the synthetic templates
-    /// are used).
+    /// measures on it (`None`: do not measure; the measured default
+    /// templates, `VowelProfile::default`, are used).
     fn voice_key(&self) -> Option<String> {
         None
     }
@@ -139,13 +139,7 @@ impl VoiceTts {
             let clip = profile.reference_audio(clip_dir).map_err(voice_error)?;
             speaker.prepare(&mut profile, &clip).map_err(voice_error)?;
         }
-        let key = settings.calibrate.then(|| {
-            let clip = profile.reference.as_ref();
-            let frames: Vec<u8> =
-                clip.map(|c| c.frames.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()).unwrap_or_default();
-            let text = clip.map_or("", |c| c.text.as_str());
-            calibrate::fingerprint(&[checkpoint.repo_id().as_bytes(), text.as_bytes(), &frames])
-        });
+        let key = settings.calibrate.then(|| voice_key(checkpoint, &profile));
         let mut tts = Self {
             speaker,
             profile,
@@ -223,6 +217,22 @@ impl Tts for VoiceTts {
     }
 }
 
+/// The voice's name in the vowel-template cache: the checkpoint, the
+/// reference clip (its transcript and codec frames) and the speaker
+/// embedding the checkpoint speaks it with (all a voice is made of: two
+/// voices with no clip differ only there).
+fn voice_key(checkpoint: Checkpoint, profile: &VoiceProfile) -> String {
+    let clip = profile.reference.as_ref();
+    let frames: Vec<u8> =
+        clip.map(|c| c.frames.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()).unwrap_or_default();
+    let text = clip.map_or("", |c| c.text.as_str());
+    let embedding: Vec<u8> = profile
+        .embedding(checkpoint.repo_id())
+        .map(|e| e.iter().flat_map(|v| v.to_le_bytes()).collect())
+        .unwrap_or_default();
+    calibrate::fingerprint(&[checkpoint.repo_id().as_bytes(), text.as_bytes(), &frames, &embedding])
+}
+
 fn voice_error(e: vts_voice::Error) -> LiveError {
     LiveError::Voice(e.to_string())
 }
@@ -232,5 +242,34 @@ fn short_name(checkpoint: Checkpoint) -> &'static str {
         Checkpoint::Base0_6B => "Qwen3-TTS 0.6B",
         Checkpoint::Base1_7B => "Qwen3-TTS 1.7B",
         Checkpoint::VoiceDesign1_7B => "Qwen3-TTS 1.7B VoiceDesign",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(embedding: Vec<f32>) -> VoiceProfile {
+        let mut profile = VoiceProfile {
+            format: "vts-voice".into(),
+            version: VoiceProfile::VERSION,
+            name: "v".into(),
+            description: String::new(),
+            reference: None,
+            embeddings: Vec::new(),
+        };
+        profile.set_embedding(Checkpoint::Base0_6B.repo_id(), embedding);
+        profile
+    }
+
+    /// Two voices without a reference clip are told apart by their speaker
+    /// embeddings: they do not share measured vowel templates.
+    #[test]
+    fn voices_differing_only_in_their_embedding_have_their_own_key() {
+        let (a, b) = (profile(vec![0.1, 0.2, 0.3]), profile(vec![0.1, 0.2, 0.4]));
+        let key = |p: &VoiceProfile| voice_key(Checkpoint::Base0_6B, p);
+        assert_ne!(key(&a), key(&b));
+        assert_eq!(key(&a), key(&a.clone()));
+        assert_ne!(key(&a), voice_key(Checkpoint::Base1_7B, &a), "the checkpoint counts");
     }
 }

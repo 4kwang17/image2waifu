@@ -9,8 +9,9 @@
 //!
 //! ```text
 //! mic / WAV ──► vts_stt::Listener ──► bridge thread ──► TurnSender
-//!               (VAD, Whisper)        SpeechStarted ──► interrupt (barge-in)
-//!                                     Utterance ─────► user_turn(text, language, ended_at)
+//!               (VAD, Whisper)        SpeechStarted ──► hold (she pauses at once)
+//!                                     Utterance ─────► user_turn(text, language, ended_at): cuts her
+//!                                     Discarded ─────► let go (a cough: she goes on)
 //!                     ▲               the phase ─────► set_speaking (half-duplex)
 //!                     └─────────────── press / release, mode, mute, a new source
 //! ```
@@ -20,18 +21,24 @@
 //! replaces the old one; the model is handed from one to the next) and
 //! carries the listener's events to the conversation. Three ways to
 //! listen ([`ListenMode`]): push-to-talk (only while a key or button is
-//! held; a press stops her), always listening and deaf while she speaks
+//! held; a press pauses her), always listening and deaf while she speaks
 //! (half-duplex: her voice from the speakers is not taken for the
 //! user's), and always listening, also while she speaks (headphones or an
-//! echo-cancelled microphone: speaking stops her).
+//! echo-cancelled microphone: speaking interrupts her).
+//!
+//! A start of speech is tentative (a cough starts like a word): it holds
+//! her reply where it is heard, and only a turn heard cuts it. When the
+//! speech is dropped (too short, no words, noise) and nothing else is
+//! pending, the hold lets go and she goes on, so a cough neither cuts her
+//! off nor cancels the answer she is thinking of.
 //!
 //! Ported from AIRI (MIT, https://github.com/moeru-ai/airi): a speech
 //! onset the echo gate accepts interrupts the turns under way before the
 //! input is captured (packages/core-agent/src/voice/policy/rules.ts,
 //! `createSpeechActivityRule`, and voice/input/attempt.ts), and speech is
 //! accepted while the character speaks only when the input has no echo
-//! (packages/stage-ui/src/stores/voice.ts). The modes, the push-to-talk
-//! barge-in and the threads are this project's own.
+//! (packages/stage-ui/src/stores/voice.ts). The hold, the modes, the
+//! push-to-talk barge-in and the threads are this project's own.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -41,7 +48,7 @@ use std::time::{Duration, Instant};
 use vts_persona::Language;
 use vts_stt::listener::{Discard, Event, Listener, ListenerConfig, ListenerHandle};
 use vts_stt::vad::Mode;
-use vts_stt::{LoadOptions, ModelId, TranscribeOptions, Transcriber, hub};
+use vts_stt::{Device, LoadOptions, ModelId, TranscribeOptions, Transcriber, hub};
 
 pub use vts_stt::DeviceChoice as SttDevice;
 pub use vts_stt::listener::Source;
@@ -52,16 +59,17 @@ use crate::runtime::TurnSender;
 /// How the conversation listens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ListenMode {
-    /// Only while the key or button is held. A press stops her, and the
-    /// microphone is open while it is held even when she speaks.
+    /// Only while the key or button is held. A press pauses her (what is
+    /// said then cuts her reply), and the microphone is open while it is
+    /// held even when she speaks.
     #[default]
     PushToTalk,
     /// Always listening, deaf while she speaks and 300 ms after (her voice
     /// from the speakers would be heard as the user's). Speaking cannot
     /// stop her; the key still does.
     HalfDuplex,
-    /// Always listening, also while she speaks: speaking stops her. Only
-    /// with headphones or a microphone with echo cancellation, or she
+    /// Always listening, also while she speaks: speaking interrupts her.
+    /// Only with headphones or a microphone with echo cancellation, or she
     /// hears herself.
     FullDuplex,
 }
@@ -162,26 +170,46 @@ impl EarSettings {
     /// Whether a model these settings would load is downloaded (without
     /// loading it).
     pub fn available(&self) -> bool {
-        self.locate().is_ok()
+        self.check().is_ok()
     }
 
-    fn locate(&self) -> Result<(String, std::path::PathBuf), String> {
+    /// Whether a model these settings would load is downloaded, and if not,
+    /// why (what to download), without loading it or touching a GPU.
+    pub fn check(&self) -> Result<(), String> {
+        match self.device {
+            SttDevice::Cpu => self.locate(true),
+            // The device is chosen at load time: either model will do.
+            SttDevice::Auto => self.locate(true).or_else(|_| self.locate(false)),
+            SttDevice::Cuda(_) | SttDevice::Metal(_) => self.locate(false),
+        }
+        .map(|_| ())
+    }
+
+    /// The model to load (its name and folder) for a recogniser on the CPU
+    /// (`cpu`) or a GPU.
+    fn locate(&self, cpu: bool) -> Result<(String, std::path::PathBuf), String> {
         let spec = self.model.trim();
         if !spec.is_empty() {
             let dir = hub::resolve(spec).map_err(|e| e.to_string())?;
             let name = spec.parse::<ModelId>().map_or_else(|_| spec.to_owned(), |id| id.short_name().to_owned());
             return Ok((name, dir));
         }
-        let cpu = matches!(self.device, SttDevice::Cpu);
         let language = self.language.map(stt_language);
         let (id, dir) = ModelId::default_for(language, cpu).map_err(|e| e.to_string())?;
         Ok((id.short_name().to_owned(), dir))
     }
 
+    /// The device first (auto may fall back to the CPU), then the model
+    /// for it: whisper-small on the CPU, not a GPU's large model.
+    fn resolve(&self) -> Result<(String, std::path::PathBuf, Device), String> {
+        let device = self.device.device().map_err(|e| e.to_string())?;
+        let (name, dir) = self.locate(device.is_cpu())?;
+        Ok((name, dir, device))
+    }
+
     /// Loads the recogniser; returns it and where it runs, for the status.
     pub fn load(&self) -> Result<(Transcriber, String), String> {
-        let (name, dir) = self.locate()?;
-        let device = self.device.device().map_err(|e| e.to_string())?;
+        let (name, dir, device) = self.resolve()?;
         let transcriber =
             Transcriber::load(&dir, &LoadOptions { device, dtype: None }).map_err(|e| format!("{name}: {e}"))?;
         let place = format!(
@@ -328,32 +356,50 @@ impl Ears {
         let (commands, inbox) = mpsc::channel();
         let thread = {
             let (shared, turns) = (shared.clone(), turns.clone());
+            let load: Loader = {
+                let settings = settings.clone();
+                Box::new(move || settings.load())
+            };
             std::thread::Builder::new()
                 .name("vts-live ears".into())
-                .spawn(move || run(inbox, turns, settings, source, shared))
+                .spawn(move || run(inbox, turns, settings, source, shared, load))
                 .ok()
         };
         Ears { commands, shared, thread, turns }
     }
 
     /// Listens to `source` from now on (the old source stops; a turn being
-    /// transcribed is finished first).
+    /// transcribed is finished first). Ears that failed to load stay idle:
+    /// there is nothing to listen with.
     pub fn listen(&self, source: Source) {
-        self.shared.update(|s| s.idle = false);
+        self.shared.update(|s| {
+            if !matches!(s.state, EarState::Failed(_)) {
+                s.idle = false;
+            }
+        });
         let _ = self.commands.send(Command::Listen(source));
     }
 
-    /// The push-to-talk key or button went down: she stops (at once,
-    /// whatever the recogniser is doing), and the microphone opens.
+    /// The push-to-talk key or button went down: she pauses (at once,
+    /// whatever the recogniser is doing), and the microphone opens. What is
+    /// said cuts her reply; nothing said, and she goes on.
     pub fn press(&self) {
-        self.turns.interrupt();
+        self.turns.hold(true);
         self.shared.update(|s| s.pressed = true);
         let _ = self.commands.send(Command::Press(true));
     }
 
     /// The key or button went up: what was said goes to the conversation.
+    /// Ears not listening (loading, failed) have nothing to send: she goes
+    /// on at once.
     pub fn release(&self) {
-        self.shared.update(|s| s.pressed = false);
+        let ready = self.shared.update(|s| {
+            s.pressed = false;
+            matches!(s.state, EarState::Ready(_))
+        });
+        if !ready {
+            self.turns.hold(false);
+        }
         let _ = self.commands.send(Command::Press(false));
     }
 
@@ -382,8 +428,15 @@ impl Ears {
         self.shared.heard.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The turns heard from the `start`th on (those not seen yet).
+    pub fn heard_from(&self, start: usize) -> Vec<Heard> {
+        let heard = self.shared.heard.lock().unwrap_or_else(|e| e.into_inner());
+        heard.get(start..).map(<[Heard]>::to_vec).unwrap_or_default()
+    }
+
     /// Stops listening and waits for the thread (at most `wait`: a model
-    /// still loading is left to finish on its own).
+    /// still loading, or a turn still being transcribed, is left to finish
+    /// on its own; what it heard is dropped).
     pub fn shutdown(mut self, wait: Duration) {
         let _ = self.commands.send(Command::Quit);
         if let Some(thread) = self.thread.take() {
@@ -404,16 +457,60 @@ impl Drop for Ears {
     }
 }
 
-/// The listener's events turned into the conversation's turns and stops.
-/// Separate from the thread so tests feed it events.
+/// How long the ears wait, with nothing heard, nothing being transcribed
+/// and the key up, before letting go of a hold no verdict answered (a
+/// push-to-talk tap the listener never saw).
+const LET_GO_AFTER: Duration = Duration::from_millis(400);
+
+/// The listener's events turned into the conversation's turns, holds and
+/// stops. Separate from the thread so tests feed it events.
 pub struct Bridge {
     turns: TurnSender,
     mode: ListenMode,
+    /// A hold was asked for and not let go of.
+    held: bool,
+    /// Since when nothing has been pending while held.
+    quiet_since: Option<Instant>,
 }
 
 impl Bridge {
     pub fn new(turns: TurnSender, mode: ListenMode) -> Self {
-        Self { turns, mode }
+        Self { turns, mode, held: false, quiet_since: None }
+    }
+
+    /// She pauses where she is heard (a start of speech, a press).
+    pub fn hold(&mut self) {
+        self.turns.hold(true);
+        self.held = true;
+        self.quiet_since = None;
+    }
+
+    /// She goes on (the speech was dropped, the key let go with nothing
+    /// said).
+    pub fn let_go(&mut self) {
+        if self.held {
+            self.turns.hold(false);
+            self.held = false;
+        }
+        self.quiet_since = None;
+    }
+
+    /// Whether a hold is outstanding.
+    pub fn holding(&self) -> bool {
+        self.held
+    }
+
+    /// Called often: lets go of a hold that nothing answers any more
+    /// ([`LET_GO_AFTER`] with the key up, nothing heard or transcribed).
+    pub fn tick(&mut self, snapshot: &EarSnapshot) {
+        if !self.held || !quiet(snapshot) {
+            self.quiet_since = None;
+            return;
+        }
+        let since = *self.quiet_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= LET_GO_AFTER {
+            self.let_go();
+        }
     }
 
     pub fn set_mode(&mut self, mode: ListenMode) {
@@ -435,12 +532,13 @@ impl Bridge {
                 None
             }
             Event::SpeechStarted { .. } => {
-                // The user speaks (or goes on after a pause): she stops.
-                // Half-duplex never hears this while she speaks; while she
-                // thinks it cancels the reply, and the next turn joins
-                // this one (docs/design/live.md 3).
+                // The user speaks (or goes on after a pause): she pauses
+                // where she is heard. Half-duplex never hears this while
+                // she speaks. A turn heard then cuts her (while she thinks:
+                // the reply is cancelled and the next turn joins this one,
+                // docs/design/live.md 3); a cough lets her go on.
                 snapshot.hearing = true;
-                self.turns.interrupt();
+                self.hold();
                 None
             }
             Event::SpeechEnded { .. } => {
@@ -450,9 +548,24 @@ impl Bridge {
             }
             Event::Utterance(u) => {
                 snapshot.transcribing = snapshot.transcribing.saturating_sub(1);
-                let language = Language::parse(&u.language);
                 let text = u.text.trim().to_owned();
+                if snapshot.muted {
+                    // Muted since it was said (companion mode left): it
+                    // goes nowhere.
+                    snapshot.note = Some(describe(&Discard::Muted));
+                    if quiet(snapshot) {
+                        self.let_go();
+                    }
+                    return None;
+                }
+                let language = Language::parse(&u.language);
                 self.turns.user_turn(text.clone(), language, u.ended_at);
+                // The turn cut the held reply (and ended the hold); if the
+                // user goes on speaking, the next reply waits too.
+                self.held = false;
+                if snapshot.hearing || snapshot.pressed {
+                    self.hold();
+                }
                 let heard = Heard {
                     text,
                     code: u.language,
@@ -465,18 +578,26 @@ impl Bridge {
                 };
                 snapshot.last = Some(heard.clone());
                 snapshot.note = None;
+                snapshot.error = None;
                 Some(heard)
             }
             Event::Discarded { reason, .. } => {
-                snapshot.hearing = false;
-                // The transcriber's verdicts answer a `SpeechEnded`.
-                if !matches!(reason, Discard::TooShort | Discard::Muted) {
+                // The segmenter's verdicts end the speech under way; the
+                // transcriber's answer a `SpeechEnded` (and can come after
+                // the next speech started).
+                if matches!(reason, Discard::TooShort | Discard::Muted) {
+                    snapshot.hearing = false;
+                } else {
                     snapshot.transcribing = snapshot.transcribing.saturating_sub(1);
                 }
                 if let Discard::Failed { error } = &reason {
                     snapshot.error = Some(error.clone());
                 }
                 snapshot.note = Some(describe(&reason));
+                if quiet(snapshot) {
+                    // Nothing more to come of it: she goes on.
+                    self.let_go();
+                }
                 None
             }
             Event::Error(error) => {
@@ -487,10 +608,17 @@ impl Bridge {
                 snapshot.hearing = false;
                 snapshot.transcribing = 0;
                 snapshot.idle = true;
+                self.let_go();
                 None
             }
         }
     }
+}
+
+/// Nothing pending: no speech under way, none being transcribed, the key
+/// up.
+fn quiet(snapshot: &EarSnapshot) -> bool {
+    !snapshot.pressed && !snapshot.hearing && snapshot.transcribing == 0
 }
 
 /// Why a turn was dropped, in a few words.
@@ -505,6 +633,9 @@ fn describe(reason: &Discard) -> String {
     }
 }
 
+/// Loads the recogniser (on the bridge thread).
+type Loader = Box<dyn FnOnce() -> Result<(Transcriber, String), String> + Send>;
+
 /// The bridge thread: loads the model, runs the listeners, carries their
 /// events, keeps the half-duplex gate.
 fn run(
@@ -513,18 +644,22 @@ fn run(
     settings: EarSettings,
     source: Option<Source>,
     shared: Arc<Shared>,
+    load: Loader,
 ) {
     let mut bridge = Bridge::new(turns, settings.mode);
     let mut config = settings.listener_config();
     let mut pressed = false;
-    let mut idle = match settings.load() {
+    let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+        .unwrap_or_else(|_| Err("loading the recogniser panicked".into()));
+    let mut idle = match loaded {
         Ok((transcriber, place)) => {
             shared.update(|s| s.state = EarState::Ready(place));
             Some(transcriber)
         }
         Err(error) => {
             shared.update(|s| s.state = EarState::Failed(error));
-            // Nothing to listen with: wait for the end.
+            // Nothing to listen with: wait for the end. (A key pressed
+            // meanwhile was let go of by `Ears::release`.)
             while let Ok(command) = inbox.recv() {
                 if matches!(command, Command::Quit) {
                     break;
@@ -544,6 +679,52 @@ fn run(
             active = now_active;
             bridge.turns.hearing(active);
         }
+        // Commands first: a press pauses her at once, and a stop (or a
+        // newer source) that came while the model loaded opens nothing.
+        // With nothing to listen to, wait for one.
+        let mut wait = listener.is_none() && pending.is_none();
+        loop {
+            let command = if std::mem::take(&mut wait) {
+                inbox.recv_timeout(Duration::from_millis(50)).map_err(|e| match e {
+                    RecvTimeoutError::Timeout => TryRecvError::Empty,
+                    RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
+                })
+            } else {
+                inbox.try_recv()
+            };
+            match command {
+                Ok(Command::Quit) | Err(TryRecvError::Disconnected) => {
+                    return quit(&mut bridge, active, listener.take());
+                }
+                Ok(Command::Listen(source)) => pending = Some(source),
+                Ok(Command::Press(down)) => {
+                    pressed = down;
+                    if let Some(h) = &handle {
+                        h.set_pressed(down);
+                    }
+                    if down {
+                        bridge.hold();
+                    } else if listener.is_none() {
+                        // Nothing listening: nothing was said.
+                        bridge.let_go();
+                    }
+                }
+                Ok(Command::Mode(mode)) => {
+                    bridge.set_mode(mode);
+                    config.mode = mode.stt_mode();
+                    if let Some(h) = &handle {
+                        h.set_mode(mode.stt_mode());
+                    }
+                }
+                Ok(Command::Mute(muted)) => {
+                    config.muted = muted;
+                    if let Some(h) = &handle {
+                        h.set_muted(muted);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
         if let Some(source) = pending.take() {
             let transcriber = match listener.take() {
                 Some(old) => {
@@ -562,7 +743,7 @@ fn run(
             };
             let Some(transcriber) = transcriber else {
                 shared.update(|s| s.state = EarState::Failed("the recogniser was lost".into()));
-                break;
+                return quit(&mut bridge, active, None);
             };
             match Listener::try_start(transcriber, source, config.clone()) {
                 Ok(started) => {
@@ -585,57 +766,10 @@ fn run(
                     });
                 }
             }
-        }
-        // Commands first: a press stops her at once.
-        loop {
-            match inbox.try_recv() {
-                Ok(Command::Quit) | Err(TryRecvError::Disconnected) => {
-                    if let Some(listener) = listener.take() {
-                        listener.handle().stop();
-                    }
-                    return;
-                }
-                Ok(Command::Listen(source)) => pending = Some(source),
-                Ok(Command::Press(down)) => {
-                    pressed = down;
-                    if let Some(h) = &handle {
-                        h.set_pressed(down);
-                    }
-                }
-                Ok(Command::Mode(mode)) => {
-                    bridge.set_mode(mode);
-                    config.mode = mode.stt_mode();
-                    if let Some(h) = &handle {
-                        h.set_mode(mode.stt_mode());
-                    }
-                }
-                Ok(Command::Mute(muted)) => {
-                    config.muted = muted;
-                    if let Some(h) = &handle {
-                        h.set_muted(muted);
-                    }
-                }
-                Err(TryRecvError::Empty) => break,
-            }
-        }
-        if pending.is_some() {
             continue;
         }
-        let Some(current) = &listener else {
-            // Nothing to listen to: wait for a source.
-            match inbox.recv_timeout(Duration::from_millis(50)) {
-                Ok(Command::Listen(source)) => pending = Some(source),
-                Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => return,
-                Ok(Command::Press(down)) => pressed = down,
-                Ok(Command::Mode(mode)) => {
-                    bridge.set_mode(mode);
-                    config.mode = mode.stt_mode();
-                }
-                Ok(Command::Mute(muted)) => config.muted = muted,
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-            continue;
-        };
+        shared.update(|s| bridge.tick(s));
+        let Some(current) = &listener else { continue };
         if let Some(h) = &handle {
             h.set_speaking(bridge.deaf());
             let level = h.level_db();
@@ -659,6 +793,21 @@ fn run(
     }
 }
 
+/// The ears stop: she is not left held or waiting for the user, and the
+/// listener's threads are stopped and waited for (with the microphone
+/// muted first, so nothing more is heard; a turn being transcribed is
+/// finished and dropped).
+fn quit(bridge: &mut Bridge, active: bool, listener: Option<Listener>) {
+    bridge.let_go();
+    if active {
+        bridge.turns.hearing(false);
+    }
+    if let Some(listener) = listener {
+        listener.handle().set_muted(true);
+        drop(listener.stop());
+    }
+}
+
 /// Carries one event to the conversation and the snapshot.
 fn deliver(bridge: &mut Bridge, shared: &Shared, event: Event) {
     shared.update(|s| {
@@ -666,4 +815,56 @@ fn deliver(bridge: &mut Bridge, shared: &Shared, event: Event) {
             shared.heard.lock().unwrap_or_else(|e| e.into_inner()).push(heard);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{ConductorOptions, Live, Playout, SystemClock};
+
+    fn live() -> Live {
+        let card = vts_persona::Card::from_json(include_str!("../../vts-persona/tests/data/card_ko.json")).unwrap();
+        let playout = Playout::new(24_000, Arc::new(SystemClock::new()));
+        Live::start(card, ConductorOptions::default(), None, None, playout)
+    }
+
+    /// A recogniser whose loading panics says it failed (a scripted run
+    /// waiting for it would otherwise wait for ever).
+    #[test]
+    fn a_load_that_panics_is_a_failure() {
+        let live = live();
+        let shared = Arc::new(Shared::default());
+        let (commands, inbox) = mpsc::channel();
+        let thread = {
+            let (shared, turns) = (shared.clone(), live.turns());
+            let load: Loader = Box::new(|| panic!("out of memory in the loader"));
+            std::thread::spawn(move || run(inbox, turns, EarSettings::default(), None, shared, load))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(shared.snapshot.lock().unwrap().state, EarState::Failed(_)) {
+            assert!(Instant::now() < deadline, "the failure was not reported");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = commands.send(Command::Quit);
+        thread.join().unwrap();
+    }
+
+    /// Auto that ends up on the CPU (no GPU in this build, or no room on
+    /// it) loads the CPU's model, whisper-small, not a GPU's large one.
+    #[test]
+    fn auto_on_the_cpu_takes_the_cpu_model() {
+        let settings = EarSettings { device: SttDevice::Auto, ..EarSettings::default() };
+        if ModelId::Small.locate().is_err() {
+            return eprintln!("skipped: whisper-small is not downloaded");
+        }
+        let (name, _, device) = settings.resolve().unwrap();
+        if device.is_cpu() {
+            assert_eq!(name, "small");
+        }
+        assert!(settings.check().is_ok());
+        let missing = EarSettings { model: "/nonexistent/whisper".into(), ..EarSettings::default() };
+        assert!(missing.check().unwrap_err().contains("nonexistent"), "{:?}", missing.check());
+    }
 }

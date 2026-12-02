@@ -1,9 +1,10 @@
 //! Speech recognition as the conversation's input: the bridge fed with the
 //! listener's events (a turn heard becomes a user turn with its language
-//! and its end of speech, a start of speech stops her, half-duplex goes
-//! deaf while she speaks), and, with whisper-small in the Hugging Face
-//! cache and the integration clips present, a real clip heard through
-//! [`Ears`] and answered.
+//! and its end of speech, a start of speech pauses her and a turn heard
+//! cuts her, a cough lets her go on, half-duplex goes deaf while she
+//! speaks), and, with whisper-small in the Hugging Face cache and the
+//! integration clips present, a real clip heard through [`Ears`] and
+//! answered.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,13 +22,13 @@ fn card() -> Card {
     Card::from_json(include_str!("../../vts-persona/tests/data/card_ko.json")).unwrap()
 }
 
-/// Answers every turn with three sentences, a delta every 40 ms.
-struct ScriptLlm;
+/// Answers every turn with three sentences, a delta every so many ms.
+struct ScriptLlm(u64);
 
 impl Llm for ScriptLlm {
     fn stream(&self, _request: &ChatRequest, on_delta: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
         for delta in ["[smile] 어서 와! ", "오늘도 와 줬구나. ", "같이 밤하늘을 보자."] {
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(self.0));
             if !on_delta(delta) {
                 break;
             }
@@ -68,9 +69,14 @@ struct Conversation {
 }
 
 fn conversation() -> Conversation {
+    conversation_thinking(40)
+}
+
+/// A conversation whose LLM takes `ms` per delta.
+fn conversation_thinking(ms: u64) -> Conversation {
     let playout = Playout::new(24_000, Arc::new(SystemClock::new()));
     let sink = FileSink::start(playout.clone(), None).unwrap();
-    let llm: Arc<dyn Llm> = Arc::new(ScriptLlm);
+    let llm: Arc<dyn Llm> = Arc::new(ScriptLlm(ms));
     let voice: TtsFactory = Box::new(|| Ok(Box::new(ToneTts) as Box<dyn Tts>));
     let live = Live::start(card(), ConductorOptions::default(), Some(llm), Some(voice), playout);
     Conversation { live, _sink: sink }
@@ -139,42 +145,123 @@ fn a_turn_heard_is_a_user_turn_timed_from_the_end_of_speech() {
 }
 
 #[test]
-fn speaking_stops_her_and_a_japanese_turn_switches_her_language() {
+fn speaking_pauses_her_a_turn_heard_cuts_her_and_a_japanese_turn_switches_her_language() {
     let c = conversation();
     let mut bridge = Bridge::new(c.live.turns(), ListenMode::FullDuplex);
     let mut ears = EarSnapshot::default();
     bridge.handle(utterance("이야기 해 줘", "ko", Instant::now()), &mut ears);
     wait_for("her speech", || c.live.snapshot().phase == Phase::Speaking);
     std::thread::sleep(Duration::from_millis(200));
-    // The user starts speaking over her (headphones): she stops at once.
+    // The user starts speaking over her (headphones): she pauses at once.
     bridge.handle(Event::SpeechStarted { at: 3.0 }, &mut ears);
-    wait_for("the cut", || c.live.records().len() == 1);
-    assert!(c.live.records()[0].interrupted, "{:?}", c.live.records());
-    assert_eq!(c.live.snapshot().phase, Phase::Listening);
+    wait_for("the pause", || c.live.playout().held());
+    let heard = c.live.heard();
+    std::thread::sleep(Duration::from_millis(150));
+    // (At most the block playing and the 5 ms fade after the hold.)
+    assert!(c.live.heard() <= heard + 480, "she is silent while held");
+    // What the user said cuts her: the history keeps what was heard.
+    bridge.handle(Event::SpeechEnded { start: 3.0, end: 3.8 }, &mut ears);
+    bridge.handle(utterance("잠깐만", "ko", Instant::now()), &mut ears);
+    wait_for("the cut", || !c.live.records().is_empty());
+    let record = &c.live.records()[0];
+    assert!(record.interrupted && record.said.starts_with("[smile] 어서"), "{record:?}");
+    assert!(!c.live.playout().held(), "the turn heard ended the hold");
+    wait_for("the second reply", || c.live.records().len() == 2);
 
     // A cough: dropped, nothing sent.
-    bridge.handle(Event::Discarded { start: 3.0, end: 3.1, reason: Discard::TooShort }, &mut ears);
+    bridge.handle(Event::SpeechStarted { at: 9.0 }, &mut ears);
+    bridge.handle(Event::Discarded { start: 9.0, end: 9.1, reason: Discard::TooShort }, &mut ears);
     assert!(!ears.hearing);
     assert_eq!(ears.note.as_deref(), Some("too short to be speech"));
     // Words Whisper was unsure of: dropped after transcription.
-    bridge.handle(Event::SpeechEnded { start: 4.0, end: 5.0 }, &mut ears);
+    bridge.handle(Event::SpeechEnded { start: 10.0, end: 11.0 }, &mut ears);
     let unsure = Discard::LowConfidence { text: "음".into(), confidence: 0.3 };
-    bridge.handle(Event::Discarded { start: 4.0, end: 5.0, reason: unsure }, &mut ears);
+    bridge.handle(Event::Discarded { start: 10.0, end: 11.0, reason: unsure }, &mut ears);
     assert_eq!(ears.transcribing, 0);
-    assert_eq!(c.live.records().len(), 1);
     // A transcription that failed (out of GPU memory) answers its turn too.
-    bridge.handle(Event::SpeechEnded { start: 6.0, end: 7.0 }, &mut ears);
-    let failed = Discard::Failed { error: "transcribing 6.00-7.00 s: out of memory".into() };
-    bridge.handle(Event::Discarded { start: 6.0, end: 7.0, reason: failed }, &mut ears);
+    bridge.handle(Event::SpeechEnded { start: 12.0, end: 13.0 }, &mut ears);
+    let failed = Discard::Failed { error: "transcribing 12.00-13.00 s: out of memory".into() };
+    bridge.handle(Event::Discarded { start: 12.0, end: 13.0, reason: failed }, &mut ears);
     assert_eq!(ears.transcribing, 0);
     assert!(ears.error.as_deref().unwrap_or_default().contains("out of memory"));
+    assert!(!bridge.holding(), "nothing came of them");
+    wait_for("the hold to go", || !c.live.playout().held());
+    assert_eq!(c.live.records().len(), 2);
 
-    // Speech recognition says the language: the reply follows it.
+    // Speech recognition says the language: the reply follows it, and a
+    // turn heard clears the last failure.
     bridge.handle(utterance("こんにちは", "ja", Instant::now()), &mut ears);
-    wait_for("the second reply", || c.live.records().len() == 2);
+    assert_eq!(ears.error, None);
+    wait_for("the third reply", || c.live.records().len() == 3);
     assert_eq!(c.live.snapshot().language, Some(Language::Japanese));
     bridge.handle(Event::Finished, &mut ears);
     assert!(ears.idle);
+}
+
+/// A cough while she is still thinking of her answer (always listening):
+/// it holds the reply for a moment, and the answer still comes, whole.
+#[test]
+fn a_cough_while_she_thinks_does_not_cancel_her_answer() {
+    // (She thinks for 300 ms: the cough surely comes first.)
+    let c = conversation_thinking(300);
+    let mut bridge = Bridge::new(c.live.turns(), ListenMode::HalfDuplex);
+    let mut ears = EarSnapshot::default();
+    bridge.handle(utterance("오늘 밤 별 보러 갈래?", "ko", Instant::now()), &mut ears);
+    wait_for("thinking", || c.live.snapshot().phase == Phase::Thinking);
+    bridge.handle(Event::SpeechStarted { at: 1.0 }, &mut ears);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(c.live.snapshot().phase, Phase::Thinking, "held while the user might be speaking");
+    assert!(c.live.records().is_empty(), "nothing cut yet");
+    bridge.handle(Event::Discarded { start: 1.0, end: 1.1, reason: Discard::TooShort }, &mut ears);
+    wait_for("the answer", || !c.live.records().is_empty());
+    let record = &c.live.records()[0];
+    assert!(!record.interrupted, "{record:?}");
+    assert_eq!(record.said, "[smile] 어서 와! 오늘도 와 줬구나. 같이 밤하늘을 보자.");
+}
+
+/// With headphones a cough over her pauses her, and she goes on where she
+/// was: the reply is heard whole.
+#[test]
+fn a_cough_over_her_pauses_her_and_she_goes_on() {
+    let c = conversation();
+    let mut bridge = Bridge::new(c.live.turns(), ListenMode::FullDuplex);
+    let mut ears = EarSnapshot::default();
+    bridge.handle(utterance("안녕", "ko", Instant::now()), &mut ears);
+    wait_for("her speech", || c.live.snapshot().phase == Phase::Speaking);
+    bridge.handle(Event::SpeechStarted { at: 2.0 }, &mut ears);
+    wait_for("the pause", || c.live.playout().held());
+    let heard = c.live.heard();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(c.live.heard() <= heard + 480, "paused");
+    bridge.handle(Event::Discarded { start: 2.0, end: 2.1, reason: Discard::TooShort }, &mut ears);
+    wait_for("the rest of the reply", || !c.live.records().is_empty());
+    let record = &c.live.records()[0];
+    assert!(!record.interrupted, "{record:?}");
+    assert_eq!(record.said, "[smile] 어서 와! 오늘도 와 줬구나. 같이 밤하늘을 보자.");
+}
+
+/// The transcriber's verdict on one utterance can come after the next has
+/// started: it does not end the one under way. A turn heard after the
+/// microphone was muted (companion mode left) goes nowhere.
+#[test]
+fn late_verdicts_and_muted_turns() {
+    let c = conversation();
+    let mut bridge = Bridge::new(c.live.turns(), ListenMode::HalfDuplex);
+    let mut ears = EarSnapshot::default();
+    bridge.handle(Event::SpeechStarted { at: 0.0 }, &mut ears);
+    bridge.handle(Event::SpeechEnded { start: 0.0, end: 1.0 }, &mut ears);
+    bridge.handle(Event::SpeechStarted { at: 1.5 }, &mut ears);
+    bridge.handle(Event::Discarded { start: 0.0, end: 1.0, reason: Discard::NoSpeech }, &mut ears);
+    assert!(ears.hearing, "the second utterance is still being heard");
+    assert_eq!(ears.transcribing, 0);
+    assert!(bridge.holding(), "and she stays paused for it");
+    bridge.handle(Event::SpeechEnded { start: 1.5, end: 2.5 }, &mut ears);
+    ears.muted = true;
+    assert!(bridge.handle(utterance("들리니?", "ko", Instant::now()), &mut ears).is_none());
+    assert_eq!(ears.note.as_deref(), Some("not heard: muted, or she was speaking"));
+    assert!(!bridge.holding());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(c.live.records().is_empty() && c.live.snapshot().phase == Phase::Listening, "nothing was sent");
 }
 
 #[test]
@@ -242,4 +329,70 @@ fn a_real_clip_is_heard_and_answered() {
     assert_eq!(record.user, heard[0].text);
     assert!(matches!(ears.snapshot().state, EarState::Ready(ref place) if place.starts_with("whisper small")));
     ears.shutdown(Duration::from_secs(5));
+}
+
+/// A voice that measures its vowels while the conversation is idle (a slow
+/// clip of silence): it shows when background work may run.
+struct MeasuringTts {
+    calls: Arc<std::sync::Mutex<usize>>,
+    key: String,
+}
+
+impl Tts for MeasuringTts {
+    fn describe(&self) -> String {
+        "measuring".into()
+    }
+
+    fn voice_key(&self) -> Option<String> {
+        Some(self.key.clone())
+    }
+
+    fn speak(
+        &mut self,
+        _text: &str,
+        _language: vts_voice::Language,
+        on_audio: &mut dyn FnMut(&[f32]) -> bool,
+    ) -> Result<(), String> {
+        *self.calls.lock().unwrap() += 1;
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(50));
+            if !on_audio(&[0.0; 1200]) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Ears stopped while the user speaks (here: the key held) tell the
+/// conversation the user is done, so its background work (measuring the
+/// voice's vowels) is not left waiting for ever. Needs whisper-small.
+#[test]
+fn ears_stopped_mid_turn_let_the_conversation_go_idle() {
+    if std::env::var_os("VTS_TEST_EARS").is_none() {
+        return eprintln!("skipped: set VTS_TEST_EARS=1 (needs whisper-small)");
+    }
+    let calls = Arc::new(std::sync::Mutex::new(0));
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let key = format!("vts-live-test-ears-{}-{nanos}", std::process::id());
+    let voice: TtsFactory = {
+        let calls = calls.clone();
+        Box::new(move || Ok(Box::new(MeasuringTts { calls, key }) as Box<dyn Tts>))
+    };
+    let playout = Playout::new(24_000, Arc::new(SystemClock::new()));
+    let _sink = FileSink::start(playout.clone(), None).unwrap();
+    let live = Live::start(card(), ConductorOptions::default(), None, Some(voice), playout);
+    let settings = EarSettings { model: "small".into(), ..EarSettings::default() };
+    let ears = Ears::start(live.turns(), settings, None);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !matches!(ears.snapshot().state, EarState::Ready(_)) {
+        assert!(Instant::now() < deadline, "{:?}", ears.snapshot());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_for("the measurement", || *calls.lock().unwrap() >= 1);
+    ears.press();
+    std::thread::sleep(Duration::from_millis(300));
+    let before = *calls.lock().unwrap();
+    ears.shutdown(Duration::from_secs(2));
+    wait_for("the measurement to go on", || *calls.lock().unwrap() > before);
 }

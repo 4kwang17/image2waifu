@@ -33,12 +33,17 @@ enum Message {
     /// The user is speaking or being transcribed (background work waits).
     Hearing(bool),
     SetLlm(Option<Arc<dyn Llm>>),
+    /// Replace the voice (carried out on the conductor's thread, so no
+    /// sentence of a reply goes to the worker between the cut and the load).
+    SetVoice(Option<TtsFactory>),
     Notify(Option<Box<dyn Fn() + Send>>),
     Quit,
 }
 
 enum TtsMessage {
-    Load(Option<TtsFactory>),
+    /// Load the voice of this generation (`None`: none). A load whose
+    /// generation is no longer the newest is skipped (a newer one follows).
+    Load(u64, Option<TtsFactory>),
     Job(SpeechJob),
     Quit,
 }
@@ -61,6 +66,8 @@ pub struct Live {
     clock: Arc<dyn Clock>,
     /// The turn the TTS worker may speak for (0: none).
     tts_turn: Arc<AtomicU64>,
+    /// Set when the threads stop: the worker's background work stops too.
+    quit: Arc<AtomicBool>,
     conductor: Option<JoinHandle<()>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -87,6 +94,14 @@ impl TurnSender {
     /// Stops the reply now.
     pub fn interrupt(&self) {
         let _ = self.messages.send(Message::Event(Event::Stop));
+    }
+
+    /// Holds the reply where it is heard (`true`: the user started
+    /// speaking, so she pauses at once), or lets it go on (`false`: it was
+    /// a cough, nothing was said). A turn heard ([`TurnSender::user_turn`])
+    /// cuts the held reply instead.
+    pub fn hold(&self, held: bool) {
+        let _ = self.messages.send(Message::Event(Event::Hold(held)));
     }
 
     /// The user is speaking, or what was said is being transcribed: the
@@ -124,10 +139,13 @@ impl Live {
         let (messages, inbox) = mpsc::channel();
         let (tts, tts_inbox) = mpsc::channel();
         let tts_turn = Arc::new(AtomicU64::new(0));
+        let quit = Arc::new(AtomicBool::new(false));
         let flags = WorkerFlags {
             active: tts_turn.clone(),
             idle: Arc::new(AtomicBool::new(true)),
             queued: Arc::new(AtomicUsize::new(0)),
+            voice: Arc::new(AtomicU64::new(0)),
+            quit: quit.clone(),
         };
 
         let worker = {
@@ -139,7 +157,7 @@ impl Live {
                 .ok()
         };
         let has_voice = voice.is_some();
-        let _ = tts.send(TtsMessage::Load(voice));
+        let _ = tts.send(TtsMessage::Load(0, voice));
 
         let mut conductor = Conductor::new(card, options, playout.clone(), cues.clone());
         if has_voice {
@@ -162,7 +180,7 @@ impl Live {
             };
             std::thread::Builder::new().name("vts-live conductor".into()).spawn(move || state.run(inbox)).ok()
         };
-        Live { messages, tts, shared, cues, playout, clock, tts_turn, conductor: thread, worker }
+        Live { messages, tts, shared, cues, playout, clock, tts_turn, quit, conductor: thread, worker }
     }
 
     /// A handle for speech recognition (or any other source of turns).
@@ -195,13 +213,11 @@ impl Live {
         let _ = self.messages.send(Message::SetLlm(llm));
     }
 
-    /// Replaces the voice: the old model is dropped first, then the new
-    /// one loads on the TTS worker (`None`: text only).
+    /// Replaces the voice: the reply under way stops (the history keeps
+    /// what was heard), the old model is dropped, then the new one loads on
+    /// the TTS worker (`None`: text only).
     pub fn set_voice(&self, voice: Option<TtsFactory>) {
-        self.tts_turn.store(0, Ordering::SeqCst);
-        let state = if voice.is_some() { VoiceState::Loading } else { VoiceState::Off };
-        let _ = self.messages.send(Message::Event(Event::Voice(state)));
-        let _ = self.tts.send(TtsMessage::Load(voice));
+        let _ = self.messages.send(Message::SetVoice(voice));
     }
 
     /// Called (from the conductor's thread) whenever the snapshot changes:
@@ -218,6 +234,17 @@ impl Live {
     /// Finished turns, oldest first.
     pub fn records(&self) -> Vec<TurnRecord> {
         self.shared.records.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// How many turns have finished (without copying them).
+    pub fn record_count(&self) -> usize {
+        self.shared.records.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The finished turns from the `start`th on (those not seen yet).
+    pub fn records_from(&self, start: usize) -> Vec<TurnRecord> {
+        let records = self.shared.records.lock().unwrap_or_else(|e| e.into_inner());
+        records.get(start..).map(<[TurnRecord]>::to_vec).unwrap_or_default()
     }
 
     /// The puppet's cues (for [`crate::PuppetDriver::drive`]).
@@ -254,6 +281,7 @@ impl Live {
 
     fn stop_threads(&self) {
         self.tts_turn.store(0, Ordering::SeqCst);
+        self.quit.store(true, Ordering::SeqCst);
         let _ = self.messages.send(Message::Quit);
         let _ = self.tts.send(TtsMessage::Quit);
     }
@@ -295,6 +323,7 @@ impl Runner {
                 Ok(Message::Event(event)) => effects = self.conductor.handle(event, self.clock.now()),
                 Ok(Message::Hearing(active)) => self.hearing = active,
                 Ok(Message::SetLlm(llm)) => self.llm = llm,
+                Ok(Message::SetVoice(voice)) => effects = self.set_voice(voice),
                 Ok(Message::Notify(notify)) => self.notify = notify,
                 Ok(Message::Quit) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -309,6 +338,19 @@ impl Runner {
         for cancel in self.cancels.values() {
             cancel.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// Cuts the reply under way (its sentences are not left waiting for a
+    /// voice that is going), then has the worker drop the old voice and load
+    /// the new one; a load still under way is abandoned.
+    fn set_voice(&mut self, voice: Option<TtsFactory>) -> Vec<Effect> {
+        let now = self.clock.now();
+        let mut effects = self.conductor.handle(Event::Stop, now);
+        let generation = self.flags.voice.fetch_add(1, Ordering::SeqCst) + 1;
+        let state = if voice.is_some() { VoiceState::Loading } else { VoiceState::Off };
+        let _ = self.tts.send(TtsMessage::Load(generation, voice));
+        effects.extend(self.conductor.handle(Event::Voice(state), now));
+        effects
     }
 
     fn execute(&mut self, effect: Effect) {
@@ -388,6 +430,21 @@ struct WorkerFlags {
     idle: Arc<AtomicBool>,
     /// Jobs sent and not yet taken.
     queued: Arc<AtomicUsize>,
+    /// The newest voice's generation (each `set_voice` adds one).
+    voice: Arc<AtomicU64>,
+    /// The runtime is stopping.
+    quit: Arc<AtomicBool>,
+}
+
+impl WorkerFlags {
+    /// Whether background work for the voice of `generation` may go on: no
+    /// reply under way or waiting, the voice not replaced, no shutdown.
+    fn free_for(&self, generation: u64) -> bool {
+        self.idle.load(Ordering::SeqCst)
+            && self.queued.load(Ordering::SeqCst) == 0
+            && self.voice.load(Ordering::SeqCst) == generation
+            && !self.quit.load(Ordering::SeqCst)
+    }
 }
 
 /// The TTS worker: owns the voice, speaks the jobs of the active turn in
@@ -405,7 +462,7 @@ fn tts_worker(inbox: Receiver<TtsMessage>, events: Sender<Message>, flags: Worke
                 Ok(message) => message,
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {
-                    let free = flags.idle.load(Ordering::SeqCst) && flags.queued.load(Ordering::SeqCst) == 0;
+                    let free = calibration.as_ref().is_some_and(|c| flags.free_for(c.generation));
                     if let (true, Some(voice), Some(c)) = (free, tts.as_mut(), calibration.as_mut()) {
                         match c.step(voice.as_mut(), &flags) {
                             None => {}
@@ -436,23 +493,42 @@ fn tts_worker(inbox: Receiver<TtsMessage>, events: Sender<Message>, flags: Worke
         };
         match message {
             TtsMessage::Quit => break,
-            TtsMessage::Load(factory) => {
+            TtsMessage::Load(generation, factory) => {
                 // The old model goes before the new one loads.
                 tts = None;
                 calibration = None;
-                let Some(factory) = factory else { continue };
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(factory)) {
+                let current = || flags.voice.load(Ordering::SeqCst) == generation;
+                if !current() {
+                    // Replaced again before it loaded: the newer load follows.
+                    continue;
+                }
+                let Some(factory) = factory else {
+                    // (Said again here: a voice that finished loading just
+                    // as it was replaced may have said it was ready.)
+                    send(Event::Voice(VoiceState::Off));
+                    continue;
+                };
+                send(Event::Voice(VoiceState::Loading));
+                let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(factory));
+                if !current() {
+                    // Replaced while it loaded: dropped unannounced.
+                    continue;
+                }
+                match loaded {
                     Ok(Ok(loaded)) => {
                         send(Event::Voice(VoiceState::Ready(loaded.describe())));
                         send(Event::VoiceSpeed(loaded.speed_hint()));
-                        if let Some(key) = loaded.voice_key() {
-                            match calibrate::load(&key) {
+                        match loaded.voice_key() {
+                            Some(key) => match calibrate::load(&key) {
                                 Some(profile) => send(Event::Vowels(Box::new(profile))),
                                 None => {
                                     send(Event::Vowels(Box::default()));
-                                    calibration = Some(Calibration::new(key, loaded.voice_language()));
+                                    calibration = Some(Calibration::new(key, loaded.voice_language(), generation));
                                 }
-                            }
+                            },
+                            // Not measured: the default templates, not the
+                            // last voice's.
+                            None => send(Event::Vowels(Box::default())),
                         }
                         tts = Some(loaded);
                     }
@@ -497,24 +573,28 @@ fn tts_worker(inbox: Receiver<TtsMessage>, events: Sender<Message>, flags: Worke
 }
 
 /// The vowel measurement under way: one clip per vowel, each spoken while
-/// nothing else waits (a clip cut by a new turn is spoken again later).
+/// nothing else waits (a clip cut by a new turn is spoken again later; a
+/// new voice or the runtime stopping ends it within a piece).
 struct Calibration {
     key: String,
     language: vts_voice::Language,
+    /// The voice's generation.
+    generation: u64,
     clips: Vec<(char, Vec<f32>)>,
     failures: u32,
 }
 
 impl Calibration {
-    fn new(key: String, language: vts_voice::Language) -> Self {
-        Self { key, language, clips: Vec::new(), failures: 0 }
+    fn new(key: String, language: vts_voice::Language, generation: u64) -> Self {
+        Self { key, language, generation, clips: Vec::new(), failures: 0 }
     }
 
     /// Speaks the next vowel; the templates once all five are in.
     fn step(&mut self, voice: &mut dyn Tts, flags: &WorkerFlags) -> Option<Result<VowelProfile, String>> {
         let texts = calibrate::vowel_texts(self.language);
         let (vowel, text) = texts[self.clips.len().min(texts.len() - 1)];
-        let free = || flags.idle.load(Ordering::SeqCst) && flags.queued.load(Ordering::SeqCst) == 0;
+        let generation = self.generation;
+        let free = || flags.free_for(generation);
         let mut samples = Vec::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             voice.speak(text, self.language, &mut |piece| {
@@ -538,5 +618,50 @@ impl Calibration {
         Some(
             VowelProfile::calibrate(voice.sample_rate(), &refs).ok_or_else(|| "the clips held too little voice".into()),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Keyless;
+
+    impl Tts for Keyless {
+        fn describe(&self) -> String {
+            "keyless".into()
+        }
+
+        fn speak(&mut self, _: &str, _: vts_voice::Language, _: &mut dyn FnMut(&[f32]) -> bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A voice that is not measured gets the default vowel templates, not
+    /// those of the voice before it.
+    #[test]
+    fn a_voice_without_measurement_resets_the_vowel_templates() {
+        let (tts, inbox) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        let flags = WorkerFlags {
+            active: Arc::default(),
+            idle: Arc::new(AtomicBool::new(false)),
+            queued: Arc::default(),
+            voice: Arc::default(),
+            quit: Arc::default(),
+        };
+        let worker = std::thread::spawn(move || tts_worker(inbox, events, flags));
+        tts.send(TtsMessage::Load(0, Some(Box::new(|| Ok(Box::new(Keyless) as Box<dyn Tts>))))).unwrap();
+        tts.send(TtsMessage::Quit).unwrap();
+        worker.join().unwrap();
+        let vowels: Vec<VowelProfile> = received
+            .try_iter()
+            .filter_map(|m| match m {
+                Message::Event(Event::Vowels(profile)) => Some(*profile),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(vowels.len(), 1);
+        assert_eq!(vowels[0].templates, VowelProfile::default().templates);
     }
 }

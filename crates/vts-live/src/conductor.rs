@@ -45,9 +45,13 @@ pub struct Turn {
 pub enum Event {
     /// The user said something; it interrupts the reply that plays.
     User(Turn),
-    /// Stop the reply now (Esc, the stop button, the user starting to
-    /// speak).
+    /// Stop the reply now (Esc, the stop button, a turn heard).
     Stop,
+    /// Hold the reply where it is heard (`true`: the user started speaking
+    /// or pressed the push-to-talk key, so she pauses at once), or let it
+    /// go on (`false`: it was a cough, or nothing was said). A turn heard
+    /// cuts it instead (`User`); a stop or a new turn lets go too.
+    Hold(bool),
     /// Speak this language from the next reply on.
     Language(Language),
     LlmDelta {
@@ -289,6 +293,11 @@ struct Reply {
     error: Option<String>,
     /// Whether the end of the speech has its rest cue.
     rested: bool,
+    /// Where its last expression cue went, if it had one.
+    expression_at: Option<u64>,
+    /// The LLM stream failed after some of the reply was parsed: the
+    /// history keeps what became segments.
+    llm_failed: bool,
     /// Seconds the voice spent on the segments.
     synthesis: f64,
     /// The clock at the last tick, for the gaps.
@@ -322,6 +331,11 @@ pub struct Conductor {
     /// The last turn's snapshot fields once it is finished.
     last: Snapshot,
     records: Vec<TurnRecord>,
+    /// An expression shown where its reply ended (a reply that is only a
+    /// marker, or text without a voice) stays until the next turn, which
+    /// rests the face first: a rest at the same position would stop it in
+    /// the frame it starts.
+    expression_held: bool,
 }
 
 impl std::fmt::Debug for Conductor {
@@ -369,6 +383,7 @@ impl Conductor {
             reply: None,
             last,
             records: Vec::new(),
+            expression_held: false,
         }
     }
 
@@ -408,7 +423,11 @@ impl Conductor {
         let mut effects = Vec::new();
         match event {
             Event::User(turn) => self.user_turn(turn, now, &mut effects),
-            Event::Stop => self.interrupt(now, &mut effects),
+            Event::Stop => {
+                self.interrupt(now, &mut effects);
+                self.playout.set_held(false);
+            }
+            Event::Hold(held) => self.playout.set_held(held),
             Event::Language(language) => self.set_language(language),
             Event::Vowels(profile) => self.analyzer.set_profile(*profile),
             Event::Voice(state) => {
@@ -446,8 +465,10 @@ impl Conductor {
                     if let Some(marker) = reply.marker.take()
                         && reply.segments.is_empty()
                     {
-                        // A reply that is only a marker: show it now.
+                        // A reply that is only a marker: show it now (and
+                        // keep it: `maybe_rest`).
                         let at = self.playout.end();
+                        reply.expression_at = Some(at);
                         cues::lock(&self.cues).push(at, Cue::Expression(marker));
                     }
                 }
@@ -458,6 +479,7 @@ impl Conductor {
                     return effects;
                 };
                 reply.llm_done = true;
+                reply.llm_failed = true;
                 reply.error = Some(format!("the LLM failed: {error}"));
                 if reply.segments.is_empty() {
                     // Nothing to say: the turn's request failed, so the
@@ -504,6 +526,10 @@ impl Conductor {
                 }
             }
             Event::SpeechFailed { turn, seq, error } => {
+                // Without a voice the waiting segments became text already.
+                if !self.voice.speaks() {
+                    return effects;
+                }
                 if let Some(reply) = self.reply.as_mut().filter(|r| r.turn == turn) {
                     reply.error = Some(format!("the voice failed: {error}"));
                     self.speech_done(seq);
@@ -573,16 +599,14 @@ impl Conductor {
         if !self.voice.speaks() {
             return reply.parser.display_text().to_owned();
         }
-        let joiner = joiner(reply.language);
-        let heard: Vec<&str> = reply
+        let heard = reply
             .segments
             .iter()
             .filter(|s| {
                 s.start.is_some_and(|start| start < heard || (start == heard && s.pushed == 0 && s.synthesized))
             })
-            .map(|s| s.text.as_str())
-            .collect();
-        heard.join(joiner)
+            .map(|s| s.text.as_str());
+        join_sentences(heard, reply.language)
     }
 
     fn user_turn(&mut self, turn: Turn, now: f64, effects: &mut Vec<Effect>) {
@@ -591,6 +615,13 @@ impl Conductor {
             return;
         }
         self.interrupt(now, effects);
+        // The turn heard ends a hold: the reply it held was cut.
+        self.playout.set_held(false);
+        if std::mem::take(&mut self.expression_held) {
+            // The last reply's face rests as the next turn begins.
+            let at = self.playout.end();
+            cues::lock(&self.cues).push(at, Cue::Rest);
+        }
         if self.follow_language
             && let Some(language) = turn.language
         {
@@ -599,6 +630,7 @@ impl Conductor {
         let request = self.session.user_turn(text);
         let id = self.next_turn;
         self.next_turn += 1;
+        cues::lock(&self.cues).begin(id);
         let latencies = Latencies { received: (now - turn.ended_at).max(0.0), ..Latencies::default() };
         self.reply = Some(Reply {
             turn: id,
@@ -614,6 +646,8 @@ impl Conductor {
             language: self.session.language(),
             error: None,
             rested: false,
+            expression_at: None,
+            llm_failed: false,
             synthesis: 0.0,
             ticked: None,
         });
@@ -668,7 +702,9 @@ impl Conductor {
 
     /// Pushes `samples` to the playout and their frames to the cues.
     fn emit(&mut self, samples: &[f32]) {
-        if self.analyzer.position() != self.playout.end() {
+        // The analysis follows on from the samples pushed before (a piece
+        // need not end on a frame); after a cut it starts over there.
+        if self.analyzer.end_position() != self.playout.end() {
             self.analyzer.reset(self.playout.end());
         }
         let frames = self.analyzer.push(samples);
@@ -676,16 +712,17 @@ impl Conductor {
         self.playout.push(samples);
     }
 
-    /// Starts segment `seq` (the one playing): its pause, its position and
-    /// its expression.
+    /// Starts segment `seq` (the one playing): its pause (silence, when
+    /// a voice speaks: without one the text shows at once), its position
+    /// and its expression.
     fn start_segment(&mut self, seq: usize) {
         let Some(reply) = self.reply.as_ref() else { return };
         let pause = reply.segments[seq].pause;
-        if pause > 0.0 {
+        if pause > 0.0 && self.voice.speaks() {
             let n = (f64::from(pause) * f64::from(self.playout.sample_rate())).round() as usize;
             self.emit(&vec![0.0; n]);
         }
-        if self.analyzer.position() != self.playout.end() {
+        if self.analyzer.end_position() != self.playout.end() {
             self.analyzer.reset(self.playout.end());
         }
         let start = self.playout.end();
@@ -693,6 +730,7 @@ impl Conductor {
         let segment = &mut reply.segments[seq];
         segment.start = Some(start);
         if let Some(marker) = segment.marker {
+            reply.expression_at = Some(start);
             cues::lock(&self.cues).push(start, Cue::Expression(marker));
         }
         let held = std::mem::take(&mut segment.held);
@@ -783,7 +821,9 @@ impl Conductor {
         }
     }
 
-    /// Once all the speech is in the playout, the face rests where it ends.
+    /// Once all the speech is in the playout, the face rests where it ends;
+    /// an expression that starts there (a reply that is only a marker, or
+    /// text without a voice) is kept until the next turn instead.
     fn maybe_rest(&mut self) {
         let Some(reply) = self.reply.as_mut() else { return };
         if reply.rested || !reply.complete() {
@@ -791,6 +831,10 @@ impl Conductor {
         }
         reply.rested = true;
         let end = reply.segments.last().and_then(|s| s.end).unwrap_or_else(|| self.playout.end());
+        if reply.expression_at.is_some_and(|at| at >= end) {
+            self.expression_held = true;
+            return;
+        }
         cues::lock(&self.cues).push(end, Cue::Rest);
     }
 
@@ -800,6 +844,7 @@ impl Conductor {
         let Some(reply) = self.reply.as_ref() else { return };
         let cut = self.playout.cut();
         cues::lock(&self.cues).cut(cut.heard);
+        self.expression_held = false;
         self.analyzer.reset(cut.end);
         if !reply.llm_done {
             effects.push(Effect::CancelLlm { turn: reply.turn });
@@ -814,14 +859,20 @@ impl Conductor {
     }
 
     /// Ends the reply that finished playing (`failed`: whose request
-    /// failed, already taken back): the history keeps all of it.
+    /// failed, already taken back): the history keeps all of it, or, when
+    /// the LLM failed midway, the sentences it got to (what was said; the
+    /// turn counts as cut short).
     fn finish(&mut self, failed: bool, now: f64) {
         let Some(reply) = self.reply.as_ref() else { return };
         if failed {
             return self.finish_said(None, String::new(), false, now);
         }
+        let shown = join_sentences(reply.segments.iter().map(|s| s.text.as_str()), reply.language);
+        if reply.llm_failed {
+            let said = heard_part(reply, u64::MAX, f64::from(self.playout.sample_rate()), false);
+            return self.finish_said(Some(said.raw), shown, true, now);
+        }
         let raw = reply.parser.raw_text().to_owned();
-        let shown = reply.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(joiner(reply.language));
         self.finish_said(Some(raw), shown, false, now);
     }
 
@@ -909,8 +960,8 @@ fn heard_part(reply: &Reply, heard: u64, rate: f64, voiced: bool) -> Heard {
         raw.push(with_marker(segment.marker, &text));
         shown.push(text);
     }
-    let joiner = joiner(reply.language);
-    Heard { raw: raw.join(joiner), shown: shown.join(joiner) }
+    let join = |parts: &[String]| join_sentences(parts.iter().map(String::as_str), reply.language);
+    Heard { raw: join(&raw), shown: join(&shown) }
 }
 
 fn with_marker(marker: Option<Emotion>, text: &str) -> String {
@@ -935,12 +986,22 @@ fn cut_text(text: &str, share: f64) -> String {
     chars[..end].iter().collect::<String>().trim().to_owned()
 }
 
-/// Sentences join with a space in Korean and with nothing in Japanese.
-fn joiner(language: Language) -> &'static str {
-    match language {
-        Language::Japanese => "",
-        Language::Korean => " ",
+/// Joins sentences as they are written: with nothing between two Japanese
+/// ones, else with a space (Korean, or a Korean sentence a small LLM wrote
+/// into a Japanese reply). A sentence's language is its letters'
+/// ([`script_language`]), else the session's.
+fn join_sentences<'a>(sentences: impl IntoIterator<Item = &'a str>, session: Language) -> String {
+    let mut joined = String::new();
+    let mut before: Option<Language> = None;
+    for sentence in sentences {
+        let language = script_language(sentence).unwrap_or(session);
+        if before.is_some_and(|b| !(b == Language::Japanese && language == Language::Japanese)) {
+            joined.push(' ');
+        }
+        joined.push_str(sentence);
+        before = Some(language);
     }
+    joined
 }
 
 /// The language a sentence's letters are in: Hangul is Korean, kana is

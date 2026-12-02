@@ -117,7 +117,9 @@ fn main() -> anyhow::Result<()> {
     println!("{} — type to talk, /stop to stop her, /quit to end", character.name);
 
     let (lines, input) = mpsc::channel::<String>();
-    if args.say.is_empty() {
+    // Scripted, the sender stays (unused): the loop below then waits its
+    // 20 ms instead of spinning on a closed channel.
+    let _scripted = if args.say.is_empty() {
         std::thread::spawn(move || {
             for line in std::io::stdin().lock().lines().map_while(Result::ok) {
                 if lines.send(line).is_err() {
@@ -125,9 +127,10 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         });
+        None
     } else {
-        drop(lines);
-    }
+        Some(lines)
+    };
     let mut script: std::collections::VecDeque<String> = args.say.iter().cloned().collect();
     let mut last = vts_live::Snapshot::default();
     let mut printed_records = 0;
@@ -158,7 +161,7 @@ fn main() -> anyhow::Result<()> {
         {
             println!("[error] {error}");
         }
-        for record in live.records().iter().skip(printed_records) {
+        for record in live.records_from(printed_records) {
             let cut = if record.interrupted { " (cut off)" } else { "" };
             println!("you: {}\nher{cut}: {}\n  {}", record.user, record.said, record.latencies.summary());
             printed_records += 1;
@@ -168,7 +171,7 @@ fn main() -> anyhow::Result<()> {
         // Scripted turns: the next after the last reply (or into it).
         // (The first snapshot may come before the voice starts loading.)
         let ready = args.no_voice || matches!(last.voice, VoiceState::Ready(_) | VoiceState::Failed(_));
-        let finished = live.records().len() >= sent;
+        let finished = live.record_count() >= sent;
         if ready && let Some(next) = script.front() {
             let barge = args.barge_after.is_some_and(|after| {
                 last.phase == Phase::Speaking && heard_at.is_some_and(|h| h.elapsed().as_secs_f64() >= after)

@@ -221,3 +221,137 @@ fn without_an_llm_the_turn_fails_with_a_message() {
     assert!(live.snapshot().error.unwrap().contains("no LLM server"));
     assert_eq!(live.snapshot().phase, Phase::Listening);
 }
+
+/// The voice replaced while she speaks (the companion's Reload): the
+/// reply stops as a stop would (the history keeps what was heard) rather
+/// than waiting forever for sentences the old voice will never finish,
+/// and the next turn is spoken by the new voice.
+#[test]
+fn replacing_the_voice_mid_reply_ends_the_reply_and_the_new_voice_speaks() {
+    let h = harness();
+    h.live.say("이야기 해 줘");
+    wait_for("the story", Duration::from_secs(5), || h.live.snapshot().phase == Phase::Speaking);
+    let spoken = Arc::new(Mutex::new(Vec::new()));
+    let voice: TtsFactory = {
+        let (spoken, stopped) = (spoken.clone(), Arc::new(AtomicUsize::new(0)));
+        Box::new(move || Ok(Box::new(FakeTts { speed: 4.0, spoken, stopped }) as Box<dyn Tts>))
+    };
+    h.live.set_voice(Some(voice));
+    wait_for("the reply to end", Duration::from_secs(3), || h.live.records().len() == 1);
+    let record = h.live.records()[0].clone();
+    assert!(record.interrupted && record.said.starts_with("옛"), "{record:?}");
+    assert_eq!(h.live.snapshot().phase, Phase::Listening);
+    wait_for("the new voice", Duration::from_secs(3), || matches!(h.live.snapshot().voice, VoiceState::Ready(_)));
+    h.live.say("안녕");
+    wait_for("the next reply", Duration::from_secs(10), || h.live.records().len() == 2);
+    assert!(!h.live.records()[1].interrupted);
+    assert_eq!(*spoken.lock().unwrap(), ["어서 와!", "오늘도 와 줬구나.", "기뻐."], "spoken by the new voice");
+    drop(h.sink);
+}
+
+/// A voice replaced (by none) while it still loads never shows as ready
+/// afterwards, so replies are text, not "the voice failed: no voice".
+#[test]
+fn a_voice_replaced_while_loading_does_not_come_back() {
+    let playout = Playout::new(24_000, Arc::new(SystemClock::new()));
+    let sink = FileSink::start(playout.clone(), None).unwrap();
+    let slow: TtsFactory = Box::new(|| {
+        std::thread::sleep(Duration::from_millis(300));
+        let (spoken, stopped) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        Ok(Box::new(FakeTts { speed: 4.0, spoken, stopped }) as Box<dyn Tts>)
+    });
+    let llm = FakeLlm { scripts: vec![("안녕", vec![(50, "어서 와! 반가워.")])], cancelled: Arc::default() };
+    let live = Live::start(card(), ConductorOptions::default(), Some(Arc::new(llm)), Some(slow), playout);
+    live.set_voice(None);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(live.snapshot().voice, VoiceState::Off);
+    live.say("안녕");
+    wait_for("the reply", Duration::from_secs(3), || live.records().len() == 1);
+    let record = &live.records()[0];
+    assert_eq!((record.said.as_str(), &record.error), ("어서 와! 반가워.", &None));
+    drop(sink);
+}
+
+/// A voice whose vowels are measured while the conversation is idle: the
+/// clip ("아아아아.") streams slowly (silence, so nothing is kept).
+struct CalibratingTts {
+    calls: Arc<Mutex<Vec<String>>>,
+    stopped: Arc<AtomicBool>,
+    key: String,
+}
+
+impl Tts for CalibratingTts {
+    fn describe(&self) -> String {
+        "a voice measuring its vowels".into()
+    }
+
+    fn voice_key(&self) -> Option<String> {
+        Some(self.key.clone())
+    }
+
+    fn speak(
+        &mut self,
+        text: &str,
+        _language: vts_voice::Language,
+        on_audio: &mut dyn FnMut(&[f32]) -> bool,
+    ) -> Result<(), String> {
+        self.calls.lock().unwrap().push(text.to_owned());
+        // Ten seconds of it, a piece every 50 ms.
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(50));
+            if !on_audio(&[0.0; 1200]) {
+                self.stopped.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn calibrating() -> (TtsFactory, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let stopped = Arc::new(AtomicBool::new(false));
+    // A key no cache has: the measurement starts.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let key = format!("vts-live-test-{}-{nanos}", std::process::id());
+    let voice: TtsFactory = {
+        let (calls, stopped) = (calls.clone(), stopped.clone());
+        Box::new(move || Ok(Box::new(CalibratingTts { calls, stopped, key }) as Box<dyn Tts>))
+    };
+    (voice, calls, stopped)
+}
+
+/// The vowel measurement under way stops within a piece when the runtime
+/// shuts down: the worker (and the model, maybe on the GPU) does not
+/// outlive `shutdown`.
+#[test]
+fn a_measurement_under_way_stops_with_the_runtime() {
+    let (voice, calls, stopped) = calibrating();
+    let playout = Playout::new(24_000, Arc::new(SystemClock::new()));
+    let _sink = FileSink::start(playout.clone(), None).unwrap();
+    let live = Live::start(card(), ConductorOptions::default(), None, Some(voice), playout);
+    wait_for("the measurement", Duration::from_secs(3), || !calls.lock().unwrap().is_empty());
+    let start = Instant::now();
+    live.shutdown(Duration::from_secs(3));
+    assert!(start.elapsed() < Duration::from_secs(1), "the worker stopped: {:?}", start.elapsed());
+    assert!(stopped.load(Ordering::SeqCst), "the clip was abandoned");
+}
+
+/// A new voice ends the old one's measurement at once, and loads.
+#[test]
+fn a_new_voice_ends_the_old_ones_measurement() {
+    let (voice, calls, stopped) = calibrating();
+    let playout = Playout::new(24_000, Arc::new(SystemClock::new()));
+    let _sink = FileSink::start(playout.clone(), None).unwrap();
+    let live = Live::start(card(), ConductorOptions::default(), None, Some(voice), playout);
+    wait_for("the measurement", Duration::from_secs(3), || !calls.lock().unwrap().is_empty());
+    let quick: TtsFactory = Box::new(|| {
+        let (spoken, stopped) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        Ok(Box::new(FakeTts { speed: 4.0, spoken, stopped }) as Box<dyn Tts>)
+    });
+    live.set_voice(Some(quick));
+    wait_for("the new voice", Duration::from_secs(1), || {
+        live.snapshot().voice == VoiceState::Ready("a fake voice".into())
+    });
+    assert!(stopped.load(Ordering::SeqCst));
+}

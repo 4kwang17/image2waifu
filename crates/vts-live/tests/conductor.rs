@@ -380,3 +380,222 @@ fn a_voice_slower_than_real_time_is_buffered_before_each_sentence() {
     rig.send(Event::SpeechDone { turn, seq: 0 });
     assert_eq!(rig.playout.end(), 4800);
 }
+
+/// A reply that is only a marker shows it, and keeps it: no rest in the
+/// same frame stops it before it is drawn. The next turn rests the face.
+#[test]
+fn a_reply_that_is_only_a_marker_keeps_its_expression_until_the_next_turn() {
+    let mut rig = Rig::new(VoiceState::Ready("test".into()));
+    let turn = turn_of(&rig.say("웃어 봐"));
+    rig.send(Event::LlmDelta { turn, text: "[smile]".into() });
+    rig.send(Event::LlmDone { turn });
+    assert_eq!(rig.conductor.phase(), Phase::Listening);
+    let heard = rig.playout.heard();
+    assert_eq!(vts_live::cues::lock(&rig.cues).advance(heard).cues, [Cue::Expression(Emotion::Smile)]);
+    let next = turn_of(&rig.say("고마워"));
+    let due = vts_live::cues::lock(&rig.cues).advance(heard);
+    assert_eq!((due.cues, due.turns), (vec![Cue::Rest], vec![turn]), "the face rests as the next turn begins");
+    assert!(next > turn);
+}
+
+/// Without a voice the expressions show with the text, the last one kept.
+#[test]
+fn without_a_voice_the_expression_shows_and_stays() {
+    let mut rig = Rig::new(VoiceState::Off);
+    let turn = turn_of(&rig.say("안녕"));
+    rig.send(Event::LlmDelta { turn, text: "[smile] 어서 와! 반가워.".into() });
+    rig.send(Event::LlmDone { turn });
+    assert_eq!(vts_live::cues::lock(&rig.cues).advance(0).cues, [Cue::Expression(Emotion::Smile)]);
+}
+
+/// The LLM failing midway: the history keeps the sentences that were
+/// said, not the half-sentence still in the parser, and the turn counts as
+/// cut short.
+#[test]
+fn an_llm_failing_midway_keeps_only_what_was_said() {
+    let mut rig = Rig::new(VoiceState::Ready("test".into()));
+    let turn = turn_of(&rig.say("이야기 해 줘"));
+    rig.send(Event::LlmDelta {
+        turn, text: "[smile] 옛날 옛적에 소녀가 살았어. 그 소녀는 매일 밤".into()
+    });
+    rig.send(Event::LlmFailed { turn, error: "connection reset".into() });
+    rig.send(Event::Audio { turn, seq: 0, samples: audio(0.5) });
+    rig.send(Event::SpeechDone { turn, seq: 0 });
+    rig.play(700);
+    assert_eq!(rig.conductor.phase(), Phase::Listening);
+    let record = &rig.conductor.records()[0];
+    assert_eq!(record.said, "[smile] 옛날 옛적에 소녀가 살았어.");
+    assert!(record.interrupted && record.error.as_deref().unwrap_or_default().contains("connection reset"));
+    let last = rig.conductor.session().history().turns().last().unwrap().clone();
+    assert_eq!((last.role, last.text.as_str()), (Role::Assistant, "[smile] 옛날 옛적에 소녀가 살았어."));
+}
+
+/// Korean sentences in a Japanese reply (small LLMs write them) keep their
+/// spaces in the subtitle and in what the history keeps of a cut reply;
+/// Japanese ones join with nothing.
+#[test]
+fn sentences_join_as_their_letters_say() {
+    let mut rig = Rig::new(VoiceState::Ready("test".into()));
+    let ended_at = rig.now();
+    let effects = rig.send(Event::User(Turn {
+        text: "今日はどうだった？".into(),
+        language: Some(vts_persona::Language::Japanese),
+        ended_at,
+    }));
+    let turn = turn_of(&effects);
+    rig.send(Event::LlmDelta {
+        turn,
+        text: "楽しかったよ。花を植えたの。오늘은 편안한 날이었어. 책도 읽었어. 또 ".into(),
+    });
+    for seq in 0..4 {
+        rig.send(Event::Audio { turn, seq, samples: audio(0.2) });
+        rig.send(Event::SpeechDone { turn, seq });
+    }
+    rig.play(850);
+    let expected = "楽しかったよ。花を植えたの。 오늘은 편안한 날이었어. 책도 읽었어.";
+    assert_eq!(rig.conductor.snapshot().subtitle, expected);
+    rig.send(Event::Stop);
+    assert_eq!(rig.conductor.records()[0].said, expected);
+}
+
+/// The voice's pieces need not end on a lip-sync frame: the frames follow
+/// on from one piece to the next, as the whole would give them, with no
+/// fresh start (a closed mouth, frames off the grid) at each piece.
+#[test]
+fn pieces_off_the_frame_grid_keep_the_lip_sync_running() {
+    let mut rig = Rig::new(VoiceState::Ready("test".into()));
+    let turn = turn_of(&rig.say("안녕"));
+    rig.send(Event::LlmDelta { turn, text: "어서 와!".into() });
+    rig.send(Event::LlmDone { turn });
+    let speech = audio(0.5);
+    for piece in speech.chunks(1000) {
+        rig.send(Event::Audio { turn, seq: 0, samples: piece.to_vec() });
+    }
+    rig.send(Event::SpeechDone { turn, seq: 0 });
+    let frames: Vec<_> = vts_live::cues::lock(&rig.cues).frames().copied().collect();
+    assert_eq!(frames.len(), 50, "one frame per 10 ms");
+    assert!(frames.iter().enumerate().all(|(i, f)| f.pos == i as u64 * 240), "on the grid, without gaps");
+    // The same as the whole analysed at once.
+    let mut whole = vts_live::Analyzer::new(RATE, vts_live::LipSyncOptions::default());
+    let expected: Vec<f32> = whole.push(&speech).iter().map(|f| f.open).collect();
+    let got: Vec<f32> = frames.iter().take(expected.len()).map(|f| f.open).collect();
+    assert_eq!(got, expected);
+}
+
+/// Without a voice a pause is not waited for: the text shows and the turn
+/// ends with the stream.
+#[test]
+fn without_a_voice_a_pause_is_not_silence() {
+    let mut rig = Rig::new(VoiceState::Off);
+    let turn = turn_of(&rig.say("안녕"));
+    rig.send(Event::LlmDelta { turn, text: "음... [pause 1.5] 그래, 좋아.".into() });
+    rig.send(Event::LlmDone { turn });
+    assert_eq!(rig.playout.end(), 0, "no silence queued");
+    assert_eq!(rig.conductor.phase(), Phase::Listening);
+    assert_eq!(rig.conductor.records().len(), 1);
+}
+
+/// A hold pauses what plays (the user started speaking); a turn heard cuts
+/// the reply where it was held and lets go.
+#[test]
+fn a_hold_pauses_the_reply_and_the_turn_heard_cuts_it_there() {
+    let mut rig = Rig::new(VoiceState::Ready("test".into()));
+    let turn = turn_of(&rig.say("이야기 해 줘"));
+    rig.send(Event::LlmDelta {
+        turn, text: "옛날 옛적에 등불지기가 살았어. 그 등불은 아주 밝았어.".into()
+    });
+    rig.send(Event::Audio { turn, seq: 0, samples: audio(1.0) });
+    rig.send(Event::SpeechDone { turn, seq: 0 });
+    rig.send(Event::Audio { turn, seq: 1, samples: audio(1.0) });
+    rig.play(500);
+    rig.send(Event::Hold(true));
+    rig.play(1000);
+    let heard = rig.playout.heard();
+    assert!(heard <= 12_000 + 240 + 120, "paused at half a second: {heard}");
+    assert_eq!(rig.conductor.phase(), Phase::Speaking);
+    // Let go: she goes on.
+    rig.send(Event::Hold(false));
+    rig.play(200);
+    assert!(rig.playout.heard() > heard + 4000);
+    rig.send(Event::Hold(true));
+    rig.play(300);
+    let effects = rig.say("잠깐만");
+    assert!(effects.contains(&Effect::CancelSpeech));
+    assert!(!rig.playout.held(), "the turn heard ends the hold");
+    let record = &rig.conductor.records()[0];
+    assert!(record.interrupted && record.said.starts_with("옛날 옛적에"), "{record:?}");
+}
+
+/// A cut's rest belongs to the reply it cut, though it comes due after
+/// the next turn began.
+#[test]
+fn a_cut_rest_is_tagged_with_the_turn_it_cut() {
+    let mut rig = Rig::new(VoiceState::Ready("test".into()));
+    let first = turn_of(&rig.say("이야기 해 줘"));
+    rig.send(Event::LlmDelta { turn: first, text: "[smile] 옛날 옛적에 등불지기가 살았어.".into() });
+    rig.send(Event::Audio { turn: first, seq: 0, samples: audio(1.0) });
+    rig.play(500);
+    let heard = rig.playout.heard();
+    let _ = vts_live::cues::lock(&rig.cues).advance(heard);
+    let second = turn_of(&rig.say("그만"));
+    rig.send(Event::LlmDelta { turn: second, text: "[sad] 알았어.".into() });
+    rig.send(Event::LlmDone { turn: second });
+    rig.send(Event::Audio { turn: second, seq: 0, samples: audio(0.2) });
+    rig.play(100);
+    let due = vts_live::cues::lock(&rig.cues).advance(rig.playout.heard());
+    assert_eq!(due.cues, [Cue::Rest, Cue::Expression(Emotion::Sad)]);
+    assert_eq!(due.turns, [first, second]);
+}
+
+/// On the sample character's model: the cues of a reply that is only
+/// `[smile]` make her smile (the puppet's mouth form and eye smile rise),
+/// where the old cues (the smile and a rest in the same frame) left her
+/// face as it was. The two faces' parameters go to `workspace/out/verify4/
+/// live/marker-{before,after}.params` for `vts render --param` (a look).
+#[test]
+fn a_marker_only_reply_smiles_on_the_sample_model() {
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workspace/out");
+    let Ok(model) = vts_model::Model::load(&out.join("integrate/projects/silver/model.vts.json")) else {
+        return eprintln!("skipped: no sample project");
+    };
+    let mut rig = Rig::new(VoiceState::Ready("test".into()));
+    let turn = turn_of(&rig.say("웃어 봐"));
+    rig.send(Event::LlmDelta { turn, text: "[smile]".into() });
+    rig.send(Event::LlmDone { turn });
+    let after = vts_live::cues::lock(&rig.cues).advance(rig.playout.heard());
+    let before = vts_live::cues::Due { cues: vec![Cue::Expression(Emotion::Smile), Cue::Rest], ..Default::default() };
+    let face = |due: vts_live::cues::Due| {
+        let mut puppet = vts_engine::Puppet::new(model.clone(), 1).unwrap();
+        puppet.set_idle_enabled(false);
+        let mut driver = vts_live::PuppetDriver::new();
+        let mut due = Some(due);
+        for _ in 0..90 {
+            driver.apply(&mut puppet, due.take().unwrap_or_default(), 1.0 / 60.0);
+            puppet.update(1.0 / 60.0);
+        }
+        puppet.params().clone()
+    };
+    let (before, after) = (face(before), face(after));
+    let get = |p: &vts_engine::ParamStore, id: &str| p.get_id(id).unwrap_or(0.0);
+    eprintln!(
+        "mouth form {:.2} → {:.2}, eye smile {:.2} → {:.2}",
+        get(&before, "ParamMouthForm"),
+        get(&after, "ParamMouthForm"),
+        get(&before, "ParamEyeLSmile"),
+        get(&after, "ParamEyeLSmile")
+    );
+    assert!(get(&before, "ParamMouthForm").abs() < 0.05, "the old cues never showed it");
+    assert!(get(&after, "ParamMouthForm") > 0.5, "she smiles");
+    let dir = out.join("verify4/live");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, params) in [("before", &before), ("after", &after)] {
+        let lines: String = params
+            .infos()
+            .iter()
+            .zip(params.values())
+            .filter(|(info, value)| (**value - info.default).abs() > 1e-3)
+            .map(|(info, value)| format!("--param\n{}={value:.4}\n", info.id))
+            .collect();
+        std::fs::write(dir.join(format!("marker-{name}.params")), lines).unwrap();
+    }
+}

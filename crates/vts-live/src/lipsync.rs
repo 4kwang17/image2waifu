@@ -13,12 +13,15 @@
 //!   mouth opens faster than it closes (exponential smoothing with a
 //!   shorter time constant rising than falling), and silence closes it.
 //!
-//! The vowel estimate is this project's own: the first two formants from a
-//! linear-prediction envelope (the window decimated to about 12 kHz,
-//! pre-emphasised, order 12, Levinson-Durbin), matched softly against
-//! Japanese and Korean vowel formants of a female voice, and the matches
-//! blend the rig's vowel poses (`vts_rig::profile::VOWELS`: MouthOpenY,
-//! MouthForm, MouthWidth). See docs/design/live.md, section 4.
+//! The vowel estimate is this project's own: a linear-prediction envelope
+//! (the window decimated to about 12 kHz, pre-emphasised, order 12,
+//! Levinson-Durbin) averaged into 18 log-spaced bands and matched softly
+//! against per-vowel band templates ([`VowelProfile`]: measured on the
+//! voice, or the measured default), and the matches blend the rig's vowel
+//! poses (`vts_rig::profile::VOWELS`: MouthOpenY, MouthForm, MouthWidth).
+//! The first two formants read from the envelope's peaks
+//! ([`FormantReader::read`]) are kept for the tools and the synthetic
+//! templates. See docs/design/live.md, section 4.
 
 use vts_rig::profile::VOWELS;
 
@@ -661,6 +664,12 @@ impl Analyzer {
     /// Position of the next frame.
     pub fn position(&self) -> u64 {
         self.pos
+    }
+
+    /// Position after the last sample pushed (the next frame's start plus
+    /// the samples of it already in): where the next push continues.
+    pub fn end_position(&self) -> u64 {
+        self.pos + self.pending.len() as u64
     }
 
     /// Starts over at `pos` with a closed mouth (after a cut).

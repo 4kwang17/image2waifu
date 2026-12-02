@@ -18,16 +18,17 @@
 //! - [`Playout`]: the samples on their way out and the playback clock
 //!   (which sample is heard now); [`DeviceOutput`] (cpal) and
 //!   [`FileSink`] (a WAV file in real time, or nothing) take them.
-//! - [`lipsync`]: loudness and the vowel (formants from linear prediction)
-//!   per 10 ms frame, analysed as the voice hands its audio over and
-//!   scheduled on the playback clock with the expression changes
-//!   ([`Cues`]); [`PuppetDriver`] applies them to a `vts_engine::Puppet`.
+//! - [`lipsync`]: loudness and the vowel (a linear-prediction envelope
+//!   matched against vowel templates measured on the voice) per 10 ms
+//!   frame, analysed as the voice hands its audio over and scheduled on
+//!   the playback clock with the expression changes ([`Cues`]);
+//!   [`PuppetDriver`] applies them to a `vts_engine::Puppet`.
 //! - [`Live`]: the threads (the conductor, one LLM stream per turn, the
 //!   TTS worker owning the model) around it, and [`TurnSender`], the
 //!   input speech recognition plugs into.
 //! - [`Ears`]: speech recognition (vts-stt) as the input: the
 //!   microphone or a WAV file, push-to-talk or always listening; a start
-//!   of speech stops her, a turn heard is a user turn.
+//!   of speech pauses her, a turn heard is a user turn (and cuts her).
 //! - [`Character`]: a character project's card, voice and model.
 //!
 //! The design is in `docs/design/live.md`.

@@ -8,7 +8,7 @@ recognition (`vts-stt`, `docs/design/stt.md`) is the conversation's ears
 the same pipeline as a typed one.
 
 ```
-mic / WAV ──► ears (Whisper) ──┐ start of speech ──► stop
+mic / WAV ──► ears (Whisper) ──┐ start of speech ──► hold (she pauses; a turn heard cuts her)
                                ▼
 user turn ──► ChatSession ──► LLM stream ──► ReplyParser ──► [smile] ──────────────────────► cues ──► expressions
 (text, lang,   (vts-persona)   (a thread     (vts-persona)   sentences ──► TTS worker              │
@@ -27,7 +27,9 @@ opens the mouth and the vowel shapes it. Those mouth frames and the
 expression changes are scheduled at playout positions, and the UI applies
 them at the position being heard, so the puppet moves with what the
 listener hears, not with what the voice has made. A new turn or a stop
-cuts everything at once; the history keeps what was heard.
+cuts everything at once; the history keeps what was heard. The user
+starting to speak pauses her at once, and only a turn heard cuts her: a
+cough lets her go on (3).
 
 AIRI (MIT, <https://github.com/moeru-ai/airi>) is the reference: its speech
 pipeline (ordered TTS results, intents that interrupt one another), its
@@ -63,7 +65,8 @@ step with a manual clock, fake replies and fake audio.
 | event | from | effect |
 |---|---|---|
 | `User(Turn { text, language, ended_at })` | the UI, speech recognition | cut the reply under way (3); `StartLlm { turn, request }` |
-| `Stop` | Esc, the stop button, the user starting to speak | cut the reply under way |
+| `Stop` | Esc, the stop button, a new voice | cut the reply under way |
+| `Hold(bool)` | the ears: a start of speech, the push-to-talk key | hold the reply where it is heard, or let it go on (3) |
 | `LlmDelta`, `LlmDone`, `LlmFailed` | the turn's LLM thread | `Speak(SpeechJob { turn, seq, text, language })` per sentence |
 | `Audio { turn, seq, samples }`, `SpeechDone`, `SpeechFailed`, `SpeechTime` | the TTS worker | audio into the playout, frames and cues into the cues |
 | `Voice(state)`, `VoiceSpeed`, `Vowels(profile)` | the TTS worker | |
@@ -83,11 +86,15 @@ becomes an expression cue there.
   the expression where its sentence starts. A model without an expression
   shows its fallback (`Emotion::fallback`: shy and laugh as smile), and the
   system prompt offers only the model's (`PromptOptions::expressions`). A
-  reply that is only a marker shows it at once. Blinking, breath and the
-  idle motion keep running underneath (the puppet's own order: idle,
-  expressions, lip-sync, physics).
+  reply that is only a marker shows it at once, and so does text without
+  a voice; an expression that starts where its reply ends is kept until
+  the next turn, which rests the face first (a rest at the same position
+  would stop it in the frame it starts, never drawn). Blinking, breath
+  and the idle motion keep running underneath (the puppet's own order:
+  idle, expressions, lip-sync, physics).
 - **Pauses** (`[pause 1.5]`, at most 5 s) are silence pushed before the
-  next sentence (with closed-mouth frames).
+  next sentence (with closed-mouth frames), when a voice speaks; text
+  without one shows at once.
 - **Language**: the reply is spoken in the session's language (the card's
   default, or the settings'). A turn that says its language (speech
   recognition does) switches the session to it when `follow_language` is
@@ -95,10 +102,15 @@ becomes an expression cue there.
   voice in the language its letters are in (`script_language`: more
   Hangul is Korean, more kana Japanese, neither the session's): a small
   LLM asked for Japanese still writes Korean sentences now and then, and
-  the voice would garble them in Japanese.
+  the voice would garble them in Japanese. The subtitle and what the
+  history keeps of a cut reply join two sentences with nothing when both
+  are Japanese by their letters, else with a space.
 - **No voice** (none in the project, or it failed to load): the reply
   shows as text and ends with the LLM stream; what waited for the voice
   becomes text at once.
+- **The LLM failing midway** (some sentences parsed): those are spoken,
+  and the history keeps them (with their markers), not the half-sentence
+  still in the parser; the turn counts as cut short, with the error.
 - **A slow voice** (real-time factor over 1, the voice on a CPU): each
   sentence is held back until enough of it is made that the rest arrives
   before it is needed (`estimate × (1 − 1/RTF) − queued + 0.08 s`, at most
@@ -148,6 +160,27 @@ at once:
    session joins turns of one role in a row). A reply whose request failed
    with nothing said takes its turn back (`undo_user_turn`).
 
+**The user starting to speak is tentative.** A cough starts like a word
+(the listener's `SpeechStarted` comes 60 ms into the sound), so it does
+not cut her: it holds her (`Event::Hold(true)`, `Playout::set_held`):
+what plays fades out over 5 ms, the output plays silence and takes
+nothing, the positions stand still, and the reply goes on being written
+and spoken into the queue. A turn heard (`User`) then cuts the held reply
+as above (the history keeps what was heard before the hold); when the
+speech is dropped (too short, no words, unsure, noise, a failed
+transcription) and nothing else is pending, the hold lets go
+(`Hold(false)`) and she goes on where she stopped (fading in), a reply
+still being thought of plays whole. A stop or a new turn lets go too.
+While she is still thinking, a hold keeps her first sound back; if words
+follow, the reply is cancelled and the two phrases become one turn (as
+before). The push-to-talk key holds the same way: what is said cuts her,
+a tap with nothing said lets her go on.
+
+**A new voice** (`Live::set_voice`, the companion's Reload) stops the
+reply under way first (a stop: the history keeps what was heard), on the
+conductor's thread, so no sentence is left waiting for a voice that is
+going; then the worker drops the old model and loads the new one (6.1).
+
 ## 4. Lip-sync
 
 ### 4.1 Analysis (`lipsync::Analyzer`)
@@ -155,7 +188,9 @@ at once:
 The voice's samples are analysed when the TTS worker hands them over, not
 when they are heard: the analysis runs ahead on the conductor's thread, and
 its frames wait in the cues for their positions. Pieces of any size give
-the frames the whole would (tested), and a cut starts over at the cut.
+the frames the whole would (tested, in the analyzer and through the
+conductor: a piece need not end on a frame, the next one carries on from
+the samples pending), and a cut starts over at the cut.
 
 Per 10 ms hop:
 
@@ -206,10 +241,14 @@ which peak is which.
   user's cache (`vtuber-studio/lipsync/<voice>.txt` in `$XDG_CACHE_HOME`
   or `~/.cache`, `~/Library/Caches`, `%LOCALAPPDATA%`; `VTS_LIVE_CACHE`
   names another), named by an FNV-1a hash of the checkpoint, the clip's
-  transcript and its codec frames, so it happens once per voice. On the
+  transcript, its codec frames and the checkpoint's speaker embedding (two
+  voices with no clip differ only there), so it happens once per voice;
+  each save writes a temporary file of its own, then renames it. On the
   CPU it takes about a minute of idle time; meanwhile a turn can wait for
-  one prefill (up to about a second). `VoiceSettings::calibrate = false`
-  skips it.
+  one prefill (up to about a second). A new voice or the runtime stopping
+  ends a clip within a piece (0.32 s). `VoiceSettings::calibrate = false`
+  skips it, and a voice not measured gets the default templates (not the
+  last voice's).
 - **Synthetic** (`VowelProfile::synthetic`): pulse trains at 260 Hz through
   resonators at the formant table (a 880/1450, i 340/2800, u 390/1350,
   e 530/2350, o 500/950 Hz): a fallback with the right mouth shapes.
@@ -239,7 +278,13 @@ frame of a segment is flushed when the segment ends. `Cues::advance(heard)`
 takes the expression cues at or before the position heard and returns the
 mouth there, interpolated between two consecutive frames; a position no
 frame covers (the playout ran dry, or after the speech) is a closed mouth.
-A cut drops what was not heard and schedules the rest cue at the cut.
+A cut drops what was not heard and schedules the rest cue at the cut. Each
+cue carries the turn it is for (`Cues::begin`, `Due::turns`): a cut's rest
+is the cut reply's, though it comes due once the next turn began (the
+report attributes it so). Cues heard more than 5 s ago are dropped (no UI
+takes them in a terminal chat), but the last expression change of those
+dropped stays: a window that stopped drawing for a while finds the face
+the speech left, not a smile whose rest was lost.
 
 ### 4.4 Driving the puppet (`PuppetDriver`)
 
@@ -259,26 +304,39 @@ Every sample pushed has a position: the number of samples pushed before it
 (cut samples are taken back). An output takes samples with `render(out,
 delay)`, which stamps the time, the first position taken, how many real
 samples it took and the output's delay until `out[0]` is heard. `heard()`
-is that position plus the time since it was due, within what the render
-took, never moving back; while the queue is empty the output plays silence
-and positions stand still, so a cue waits for its sample however late the
-speech arrived. A render that takes no samples leaves the stamp of the last
-one that did: the silence follows those samples, which are heard to their
-end.
+is the first position of the latest render already playing (`at + delay
+≤ now`; the renders of the last few tens of milliseconds are kept, so a
+block only partly filled is heard before the next block, taken since,
+plays) plus the time since it was due, within what that render took,
+never moving back; while the queue is empty the output plays silence and
+positions stand still, so a cue waits for its sample however late the
+speech arrived. A render that takes no samples leaves the stamps alone:
+the silence follows those samples, which are heard to their end. A cut
+fades out over 5 ms at any rate; a held playout (3) fades out what plays,
+then plays silence and takes nothing until it is let go.
 
 - **Sound device** (`DeviceOutput`, cpal 0.18.2, the version rodio 0.23
   already pulls in): the default output, at the voice's 24 kHz when the
   device offers it (PipeWire and PulseAudio through ALSA do: no
   resampling), else at its default rate with Catmull-Rom resampling (one
   render per callback, so the stamp covers the block), mono to every
-  channel, f32 or integer formats. The delay is cpal's `playback −
+  channel, f32 or integer formats (a format the output does not write is
+  not picked; if the voice's rate does not open, the device's default
+  format is tried). The resampler renders exactly the source samples its
+  interpolation takes (counted with the loop's own arithmetic: a closed
+  form can round the other way and drop a sample or stuff a zero), and
+  its overshoot is kept within full scale. The delay is cpal's `playback −
   callback` timestamp. The stream lives on a thread of its own (cpal
   streams cannot move between threads everywhere); an error other than an
-  underrun marks it failed and the companion opens a new one.
+  underrun, a route change (the stream follows it) or a refused real-time
+  priority marks it failed: the companion opens a new one off the UI
+  thread (app.md 5.1), `vts talk` opens it again or stops with an error.
 - **File sink** (`FileSink`): a thread renders 10 ms every 10 ms (absolute
   deadlines, no drift) into a 16-bit WAV, silences included, as a listener
   would have heard it; or nowhere, a silent output that keeps the clock
-  running (no sound device, tests).
+  running (no sound device, tests). A file that cannot be written (a full
+  disk) stops being written, not played: the conversation goes on and
+  `finish` reports the error.
 
 ## 6. Threads and the API
 
@@ -296,15 +354,23 @@ end.
 - the **TTS worker**, which builds the voice (`TtsFactory`, so the model is
   made on the thread that uses it and owns its device), speaks the jobs of
   the active turn in order and skips the rest, and measures the vowels when
-  idle (4.2). `set_voice` drops the old model before the new one loads.
+  idle (4.2). `set_voice` is carried out on the conductor's thread: the
+  reply under way stops (3), then the worker drops the old model before the
+  new one loads. Each load has a generation: one replaced before or while
+  it loads is dropped unannounced, and a load of no voice says so again,
+  so a voice replaced while it loaded never shows as ready.
 - the **audio output** only renders from the playout; the **UI** sends
   messages, reads the snapshot (a lock held for a clone) and the cues: it
   never waits for a model or the network.
 
 `Live` methods: `say`, `user_turn(text, language, ended_at: Instant)`,
 `interrupt`, `set_language`, `set_llm`, `set_voice`, `set_notify`,
-`snapshot`, `records`, `cues`, `heard`, `turns`, `shutdown(wait)`.
-Dropping it stops the threads (a voice still loading finishes on its own).
+`snapshot`, `records`, `record_count`, `records_from(n)` (the new ones
+only: callers polling every frame copy no more), `cues`, `heard`,
+`turns`, `shutdown(wait)`. `TurnSender` (for speech recognition):
+`user_turn`, `interrupt`, `hold(bool)`, `hearing(bool)`, `phase`.
+Dropping it stops the threads (a voice still loading finishes on its own;
+a vowel measurement stops within a piece).
 
 ### 6.2 The models
 
@@ -326,9 +392,12 @@ Dropping it stops the threads (a voice still loading finishes on its own).
 ### 6.3 The ears (speech recognition's input)
 
 `Ears::start(live.turns(), EarSettings, source)` loads Whisper on a thread
-of its own (`EarSettings::load`: the model named, a repository id or a
-directory, else `ModelId::default_for`, whisper-small on the CPU; the
-CPU by default, the GPU being the chat model's and the voice's), so the
+of its own (`EarSettings::load`: the device first, then the model named, a
+repository id or a directory, else `ModelId::default_for` that device,
+whisper-small on the CPU, so auto that falls back to the CPU does not load
+a GPU's large model there; the CPU by default, the GPU being the chat
+model's and the voice's; `EarSettings::check` says what to download
+without loading; a load that panics is a failure), so the
 UI never waits for it, and runs a vts-stt `Listener` on the source: the
 microphone (`Source::Microphone`) or a WAV file (`Source::File`, at the
 pace of real time: how the end-to-end run asks its questions, 7).
@@ -340,36 +409,48 @@ events to the conversation:
 
 | listener event | the conversation |
 |---|---|
-| `SpeechStarted` | `TurnSender::interrupt()`: she stops; a reply still being thought of is cancelled, and the next turn joins this one (3) |
-| `Utterance { text, language, ended_at }` | `TurnSender::user_turn(text, language, ended_at)`: the same pipeline as a typed turn. The language (Korean or Japanese, detected per turn unless fixed) switches her reply's (2); the latencies count from the end of speech |
-| `SpeechEnded`, `Discarded`, `Error`, `Finished` | the ears' snapshot: transcribing, why a turn was dropped (a cough, no words, unsure), errors, the source done |
+| `SpeechStarted` | `TurnSender::hold(true)`: she pauses where she is heard (3) |
+| `Utterance { text, language, ended_at }` | `TurnSender::user_turn(text, language, ended_at)`: the same pipeline as a typed turn, cutting the held reply (while she thinks: cancelled, and the phrases become one turn). The language (Korean or Japanese, detected per turn unless fixed) switches her reply's (2); the latencies count from the end of speech. If the user is still speaking, the next reply is held too. Muted since it was said (companion mode left): dropped |
+| `Discarded` | why a turn was dropped (a cough, no words, unsure, a failed transcription); with nothing else pending (no speech under way, none being transcribed, the key up) `hold(false)`: she goes on. Only the segmenter's verdicts (too short, muted) end the speech under way: the transcriber's can come after the next speech began |
+| `SpeechEnded`, `Error`, `Finished` | the ears' snapshot: transcribing, errors (a turn heard clears the last), the source done (`hold(false)`) |
 
 How it listens (`ListenMode`); in every mode `Ears::press` (the
-companion's F2 or 🎤, an empty line in `vts talk`) stops her at once:
+companion's F2 or 🎤, an empty line in `vts talk`) pauses her at once
+(`hold(true)` from the caller's thread, whatever the recogniser is doing):
 
 - **Push-to-talk** (the default): only what is said while the key is
   held is heard (and 200 ms after the release); the press opens the
-  microphone even while she speaks, so the key is barge-in. No echo, no
-  stray turns.
+  microphone even while she speaks, so the key is barge-in: what is said
+  cuts her, a tap with nothing said lets her go on (ears not listening,
+  loading or failed, let go at the release; a press the listener never
+  saw is let go 400 ms after, with nothing pending). No echo, no stray
+  turns.
 - **Continuous, half-duplex**: always listening, but deaf while the
   phase is `Speaking` and for the 300 ms echo tail after it
   (`ListenerHandle::set_speaking`, checked every 10 ms), so her voice from
   the speakers is not taken for the user's. Speaking cannot stop her; the
-  key can. A start of speech while she is still thinking cancels the
-  reply (the user went on after a pause) and the two phrases become one
-  turn.
+  key can. A start of speech while she is still thinking holds the reply;
+  words then cancel it (the user went on after a pause) and the two
+  phrases become one turn, a cough lets it play.
 - **Headphones, full-duplex**: always listening, also while she speaks:
-  speaking stops her (barge-in by voice). Only with headphones or a
-  microphone with echo cancellation: through speakers she hears herself
-  and stops (stt.md, "Echo").
+  speaking pauses her, and what is said cuts in (barge-in by voice). Only
+  with headphones or a microphone with echo cancellation: through
+  speakers she hears herself and stops (stt.md, "Echo").
 
 `Ears::snapshot` (loading, ready with the model and its device, or
 failed; hearing; transcribing; the input level; the last turn heard; why
 the last one was dropped) and `Ears::heard` (every turn with its
 confidence, its transcription time and its delay after the end of speech)
-are for the UI and the reports; `Ears::set_notify` wakes the UI when more
-than the level changes. `TurnSender::phase` tells the bridge when she
-speaks.
+are for the UI and the reports (`Ears::heard_from(n)`: the new ones
+only); `Ears::set_notify` wakes the UI when more than the level changes.
+`TurnSender::phase` tells the bridge when she speaks. Ears that failed to
+load stay idle when asked to listen to a file (a script does not wait for
+ever). Stopping the ears (`shutdown`, listening turned off) lets go of a
+hold, tells the conversation the user is done (else its background work
+would wait for ever), handles the commands that came while Whisper loaded
+first (a stop opens no microphone), and stops the listener with the
+microphone muted, waiting for its threads; a turn still being transcribed
+is dropped.
 
 ## 7. The GPU memory budget
 
@@ -458,6 +539,12 @@ Seconds after the end of speech:
   as heard, the timeline, the report, the console), the questions
   `q_ko.wav`, `q_ja.wav` with their text in `.txt`.
 
+The spoken figures were measured while `vts talk`'s scripted loop polled a
+closed channel and so took one core for the whole run (found in review and
+fixed: it now waits 10 ms between polls); with the voice and Whisper on
+the CPU of a loaded machine that core counts, so the CPU figures are on
+the slow side. (`tests/e2e.rs` polls every 10 ms.)
+
 ## 8. Tools and tests
 
 - `vts talk --project DIR [--listen off|ptt|continuous|headphones]
@@ -468,13 +555,20 @@ Seconds after the end of speech:
   terminal, typed or spoken (push-to-talk with an empty line, or always
   listening), her voice to the speakers or a WAV file; the LLM from the
   same flags and `VTS_LLM_*` variables as `vts persona`. Scripted runs
-  (`--hear` files, then `--say` lines) end after the last reply;
-  `--timeline` logs every 10 ms the position heard, the phase, the turn,
-  the lip-sync frame's opening, the puppet's mouth (the project's model
-  driven as the companion drives it), the vowel, the expression and the
-  cues; `--report` writes per turn what was heard and its CER (against
-  `FILE.txt` beside `FILE.wav`), the reply, the latencies from the end of
-  speech, and the mouth against the audio (7).
+  (`--hear` files, then `--say` lines; an empty `--say` or a missing file
+  is refused up front) end after the last reply, and exit non-zero when a
+  turn failed (the LLM, the voice), a file gave no turn or a turn went
+  unanswered (the timeline and the report are written first); files are
+  heard half-duplex, or full-duplex with `--barge-after` (a file has no
+  echo, and the barge-in file is heard while she speaks); a sound device
+  that breaks is opened again. `--timeline` logs every 10 ms the position
+  heard, the phase, the turn, the lip-sync frame's opening, the puppet's
+  mouth (the project's model driven as the companion drives it), the
+  vowel, the expression and the cues; `--report` writes per turn what was
+  heard and its CER (against `FILE.txt` beside `FILE.wav`; each turn
+  matched to its source by its text), the reply, the latencies from the
+  end of speech, the mouth against the audio (7), and the cues of that
+  turn (by the turn each cue is for).
 - `cargo run --release -p vts-live --example talk -- --project DIR
   [--wav OUT.wav | --speakers [--volume 0.5]] [--device auto|cpu|gpu]
   [--base 0.6b|1.7b] [--no-voice] [--lang ko|ja] [--say TEXT ...
@@ -486,27 +580,43 @@ Seconds after the end of speech:
 - `--example lipsync -- WAV ... [--every N] [--calibrate DIR]` prints a
   track (loudness, F0, F1, F2, vowel, mouth) and the vowel counts;
   `--example templates [DIR]` prints the synthetic and measured templates.
-- Tests: the playout (positions, the clock with a delay, silence, the cut
-  and its fade), the resampler (a tone, every source sample taken once),
-  the file sink (real time, a WAV), the lip-sync on synthetic vowels
+- Tests: the playout (positions, the clock with a delay, a partial block
+  heard before the next, silence, the cut and its fade at two rates, a
+  hold and its fades, a hold with nothing playing), the resampler (a
+  tone, every source sample taken once, blocks whose closed-form count
+  rounds the other way), the output's format choice and full-scale clamp,
+  the file sink (real time, a WAV, a full disk), the lip-sync on synthetic vowels
   (formants found, each vowel's pose, silence, loudness, opening faster
-  than closing, pieces as the whole), the cues and their cut, the cache
-  text; the conductor step by step with a manual clock (the first sentence
+  than closing, pieces as the whole), the cues and their cut, their turns,
+  the last face kept when old cues are dropped, the cache text and saves
+  at once, the voice's cache key (the embedding counts); the conductor
+  step by step with a manual clock (the first sentence
   spoken while the LLM writes, audio out of order kept in order, cues at
   the sentences, latencies, the subtitle as heard, history; barge-in
   cutting audio, cues, LLM and voice with the history up to the cut; a
   sentence cut halfway; a stop before anything is heard; a failed request;
-  no voice; a voice that fails to load; a pause; the user's language; a
-  slow voice held back); the threads with a fake LLM, a fake voice and a
-  silent real-time output (order and latencies, barge-in stopping the
-  audio, the LLM and the voice, a stop from another thread, no LLM); the
+  the LLM failing midway; no voice (its expression shown and kept, its
+  pauses not waited for); a voice that fails to load; a pause; the user's
+  language; sentences joined by their letters; pieces off the frame grid;
+  a reply that is only a marker; a hold and the turn that cuts it; a cut's
+  rest tagged with its turn; a slow voice held back); the threads with a
+  fake LLM, a fake voice and a silent real-time output (order and
+  latencies, barge-in stopping the audio, the LLM and the voice, a stop
+  from another thread, no LLM, a voice replaced mid-reply, a voice
+  replaced while it loads, a vowel measurement stopped by the shutdown and
+  by a new voice, a voice not measured getting the default templates); the
   sample project opened; the ears' bridge with synthetic listener events
   (a turn heard becomes a user turn timed from the end of speech,
-  half-duplex deaf only while she speaks, speaking stopping her with
-  headphones, a Japanese turn switching her language, coughs, unsure and
-  failed transcriptions answering their turns, a missing model failing to
-  load); with `VTS_TEST_EARS=1`, whisper-small hearing a real clip
-  through `Ears` and the reply following; with the sample audio present,
+  half-duplex deaf only while she speaks, speaking pausing her with
+  headphones and a turn heard cutting her, a cough while she thinks or
+  over her letting her answer whole, a Japanese turn switching her
+  language, coughs, unsure and failed transcriptions answering their
+  turns, a late verdict not ending the speech under way, a turn heard
+  after muting dropped, a missing model failing to load, a load that
+  panics failing, auto on the CPU taking whisper-small); with
+  `VTS_TEST_EARS=1`, whisper-small hearing a real clip through `Ears` and
+  the reply following, and ears stopped mid-turn letting the conversation
+  go idle; with the sample audio present,
   the lip-sync on real sentences (and plots); with `VTS_TEST_VOICE=1`, the real voice
   holding the five vowels in Korean and Japanese (4.2); with
   `VTS_TEST_LIVE=1`, the end-to-end run (7); with `VTS_TEST_AUDIO=1`, 0.3 s
@@ -523,8 +633,9 @@ Seconds after the end of speech:
   speaks, and only headphones allow barge-in by voice; nothing subtracts
   her audio from the microphone yet (stt.md, "Echo").
 - An end-of-turn judgement from the text: a pause mid-sentence ends the
-  turn (600 ms), and a start of speech while she thinks cancels the reply
-  and joins the phrases, which costs the LLM's work so far.
+  turn (600 ms), and words after it while she thinks cancel the reply and
+  join the phrases, which costs the LLM's work so far (a cough only holds
+  it, 3).
 - A web build: the browser needs a fetch LLM transport (persona.md 6), an
   AudioWorklet output and the voice in wasm or on a server.
 - Streaming TTS across sentences (one prompt per reply instead of per
@@ -542,4 +653,36 @@ Seconds after the end of speech:
   and the user silent, so short scripted runs never finish it (each
   starts over).
 - A cancelled LLM thread waiting for a slow first token lingers until it
-  comes or the stream's idle timeout (60 s in the companion).
+  comes or the stream's idle timeout (60 s in the companion), and the
+  client retries 429 and 5xx answers without looking at the cancel
+  (vts-persona's `Client::send`). Against a server with one slot
+  (llama.cpp `-np 1`) the next turn queues behind the cancelled request's
+  prefill: barge-in waits for it. An abortable transport (the conductor
+  closing the connection) would end both.
+- The GPU's auto choice is check-then-load in each loader: the voice (TTS
+  thread) and Whisper (ears thread) read the free memory on their own and
+  can both pass on an 8 GB card, then both load (out of memory). Each
+  check also makes a CUDA context (about 0.2 to 0.35 GB) just to ask;
+  Metal reports no free memory, so auto takes it unchecked; the codec's
+  encoder that `Speaker::prepare` loads (about 0.2 GB) is not counted. A
+  shared GPU budget, or loads one after another, would close it
+  (vts-voice and vts-stt own the checks).
+- Half-duplex is deaf for the whole `Speaking` phase, including the gaps
+  of a slow LLM or voice (57 to 59 s of them in setup B): only the key
+  stops her then. The gate also lags her sound by the 5 ms tick and the
+  ears' 10 ms poll (the VAD's 60 ms onset covers it), and a file with a
+  pause longer than the end-of-turn silence inside it is two turns, the
+  second of which half-duplex can drop while she answers the first.
+- The vowel measurement can start in the leading silence of a spoken
+  turn (idle until the VAD's onset) and take up to one prefill from
+  Whisper before it gives way. `NOISY_CROSSINGS` (0.22) is a share of the
+  samples tuned at 24 kHz.
+- The internal channels and the playout and cue queues are unbounded:
+  bounded in practice by `max_reply_tokens` (300), but continuous noise
+  under a slow CPU transcriber queues Whisper jobs without back-pressure
+  (vts-stt).
+- In vts-stt (its owner's): a panic while transcribing leaves the
+  utterance unanswered (`transcribing` stays up, and with it the hold and
+  the hearing flag, until a stop or a new turn); a push-to-talk release
+  inside the 300 ms echo tail (only right after switching from
+  half-duplex while she spoke) is dropped as muted.

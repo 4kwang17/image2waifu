@@ -1,8 +1,9 @@
 //! Measuring the lip-sync's vowel templates on the voice itself: the voice
 //! holds each vowel once (`아아아아.`, `ああああ。`, ...), and the templates
 //! are the median envelopes of those clips ([`VowelProfile::calibrate`]).
-//! Measured templates read the voice's vowels far better than the
-//! synthetic defaults (docs/design/live.md, section 4). The TTS worker
+//! Templates measured on the voice read its vowels better than the
+//! defaults (measured on another voice) or the synthetic ones
+//! (docs/design/live.md, section 4). The TTS worker
 //! does it while the conversation is idle, and keeps the result in the
 //! user's cache, keyed by the voice, so it happens once per voice.
 
@@ -63,20 +64,31 @@ pub fn load(key: &str) -> Option<VowelProfile> {
 /// measurement next time).
 pub fn save(key: &str, profile: &VowelProfile) {
     let Some(dir) = cache_dir() else { return };
+    if let Err(e) = save_in(&dir, key, profile) {
+        eprintln!("vts-live: cannot keep the vowel templates in {}: {e}", dir.display());
+    }
+}
+
+/// Writes the profile to `dir/key.txt` through a temporary file, so a
+/// reader never sees half of it.
+fn save_in(dir: &std::path::Path, key: &str, profile: &VowelProfile) -> std::io::Result<()> {
     let mut text = format!("{HEADER}\nspread {}\n", profile.spread);
     for (vowel, template) in "aiueo".chars().zip(&profile.templates) {
         let values: Vec<String> = template.iter().map(|v| format!("{v:.3}")).collect();
         text.push_str(&format!("{vowel} {}\n", values.join(" ")));
     }
     let path = dir.join(format!("{key}.txt"));
-    let tmp = dir.join(format!(".{key}.{}.tmp", std::process::id()));
-    let written = std::fs::create_dir_all(&dir)
+    // Unique per save, also between the threads of one process.
+    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{key}.{}.{n}.tmp", std::process::id()));
+    let written = std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::write(&tmp, text))
         .and_then(|()| std::fs::rename(&tmp, &path));
-    if let Err(e) = written {
+    if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        eprintln!("vts-live: cannot keep the vowel templates in {}: {e}", path.display());
     }
+    written
 }
 
 fn parse(text: &str) -> Option<VowelProfile> {
@@ -130,6 +142,29 @@ mod tests {
         assert!(parse(&text.replace("spread", "spead")).is_none());
         assert!(parse(&text.replace(HEADER, "something else")).is_none());
         assert!(parse(&text.replacen(" -3.250", " NaN", 1)).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two conversations in one process measuring the same voice save at
+    /// once: each save has a temporary file of its own.
+    #[test]
+    fn saves_of_one_voice_at_once_do_not_collide() {
+        let dir = std::env::temp_dir().join(format!("vts-live-saves-{}", std::process::id()));
+        let profile = VowelProfile::synthetic(24_000);
+        let failures = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        if save_in(&dir, "voice", &profile).is_err() {
+                            failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(failures.into_inner(), 0);
+        assert!(parse(&std::fs::read_to_string(dir.join("voice.txt")).unwrap()).is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
