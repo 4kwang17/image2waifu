@@ -4,7 +4,8 @@
 //! her replies stream from the LLM and are spoken sentence by sentence to
 //! the speakers or into a WAV file. Scripted runs (`--hear`, `--say`) end
 //! after the last reply and can log the lip-sync and expression timeline
-//! and a report per turn (`timeline`).
+//! and a report per turn (`timeline`); they fail (a non-zero exit) when a
+//! turn failed or a file gave no turn.
 
 mod timeline;
 
@@ -12,15 +13,15 @@ use std::collections::VecDeque;
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use vts_live::ears::Source;
 use vts_live::{
     Character, ConductorOptions, DeviceOutput, EarSnapshot, EarState, Ears, FileSink, Heard, ListenMode, Listening,
-    Live, Llm, Phase, Playout, Snapshot, SystemClock, VoiceSettings, VoiceState,
+    Live, Llm, Phase, Playout, Snapshot, SystemClock, TurnRecord, VoiceSettings, VoiceState,
 };
 use vts_persona::chat::{ChatOptions, PromptOptions};
 use vts_persona::llm::{Client, Timeouts, UreqTransport};
@@ -41,7 +42,7 @@ pub struct TalkArgs {
     project: PathBuf,
     /// How to listen to the microphone: off (typed turns only), ptt (an
     /// empty line starts talking, another stops), continuous (deaf while
-    /// she speaks) or headphones (speaking stops her)
+    /// she speaks) or headphones (speaking interrupts her)
     #[arg(long, value_name = "MODE", default_value = "off")]
     listen: Listening,
     /// The input device (part of its id or name; `vts listen --devices`)
@@ -58,7 +59,8 @@ pub struct TalkArgs {
     #[arg(long, value_name = "TEXT")]
     say: Vec<String>,
     /// Send each scripted turn this many seconds after her reply is first
-    /// heard (barge-in), instead of after it ends
+    /// heard (barge-in), instead of after it ends (files are then heard
+    /// while she speaks, as with headphones)
     #[arg(long, value_name = "S")]
     barge_after: Option<f64>,
     /// Write her voice to this WAV file as it is heard (silences included)
@@ -96,8 +98,88 @@ pub struct TalkArgs {
 
 /// Where her voice goes.
 enum Output {
-    Speakers(#[expect(dead_code, reason = "held while it plays")] DeviceOutput),
+    Speakers(DeviceOutput),
     File(FileSink),
+}
+
+/// Lines typed in the terminal, or none (a scripted run): the loop waits
+/// for one at most a little while, so it polls without spinning.
+struct Input {
+    lines: Receiver<String>,
+    /// Scripted: a sender kept so the channel stays open (closed, every
+    /// wait would return at once).
+    _open: Option<Sender<String>>,
+}
+
+impl Input {
+    /// The terminal's lines, read on a thread of their own.
+    fn stdin() -> Self {
+        let (sender, lines) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { lines, _open: None }
+    }
+
+    /// No input: each wait lasts its whole timeout.
+    fn none() -> Self {
+        let (sender, lines) = mpsc::channel();
+        Self { lines, _open: Some(sender) }
+    }
+
+    /// The next line within `timeout`; `Err` once the terminal closed.
+    fn next(&self, timeout: Duration) -> Result<Option<String>, ()> {
+        match self.lines.recv_timeout(timeout) {
+            Ok(line) => Ok(Some(line)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(()),
+        }
+    }
+}
+
+/// The scripted turns make sense: no empty `--say` (it would never be
+/// answered), every `--hear` file there.
+fn check_script(say: &[String], hear: &[PathBuf]) -> Result<()> {
+    if let Some(i) = say.iter().position(|s| s.trim().is_empty()) {
+        bail!("--say number {} is empty: give each turn some text", i + 1);
+    }
+    for path in hear {
+        ensure!(path.is_file(), "--hear {}: no such file", path.display());
+    }
+    Ok(())
+}
+
+/// How the ears listen: as asked for the microphone; files as the
+/// always-listening modes hear them, half-duplex unless headphones were
+/// asked for, or a barge-in is scripted (a file has no echo of her voice,
+/// and the barge-in file must be heard while she speaks).
+fn listen_mode(listen: Option<ListenMode>, files: bool, barge: bool) -> ListenMode {
+    match (listen, files) {
+        (Some(mode), false) => mode,
+        (Some(ListenMode::FullDuplex), true) => ListenMode::FullDuplex,
+        (_, true) if barge => ListenMode::FullDuplex,
+        _ => ListenMode::HalfDuplex,
+    }
+}
+
+/// Whether a scripted run went well: every turn answered without an
+/// error, every file heard.
+fn verdict(records: &[TurnRecord], sent: usize, unheard: &[(PathBuf, Option<String>)]) -> Result<()> {
+    let mut problems: Vec<String> =
+        records.iter().filter_map(|r| r.error.as_ref().map(|e| format!("turn {} ({}): {e}", r.turn, r.user))).collect();
+    for (path, error) in unheard {
+        let why = error.as_ref().map_or_else(String::new, |e| format!(": {e}"));
+        problems.push(format!("nothing was heard in {}{why}", path.display()));
+    }
+    if records.len() < sent {
+        problems.push(format!("{} of {sent} turns were answered", records.len()));
+    }
+    ensure!(problems.is_empty(), "the scripted run failed:\n  {}", problems.join("\n  "));
+    Ok(())
 }
 
 /// A scripted turn.
@@ -119,6 +201,7 @@ pub fn run(args: TalkArgs) -> Result<()> {
     if args.report.is_some() && args.out.is_none() {
         bail!("--report measures the lip-sync against the audio: give --out too");
     }
+    check_script(&args.say, &args.hear)?;
     let scripted = !args.hear.is_empty() || !args.say.is_empty();
     let listen = args.listen.0;
 
@@ -149,12 +232,13 @@ pub fn run(args: TalkArgs) -> Result<()> {
 
     let playout = Playout::new(vts_voice::SAMPLE_RATE, Arc::new(SystemClock::new()));
     let started = Instant::now();
-    let output = match &args.out {
+    let volume = args.volume.clamp(0.0, 1.0);
+    let mut output = match &args.out {
         Some(path) => {
             Output::File(FileSink::start(playout.clone(), Some(path)).with_context(|| format!("{}", path.display()))?)
         }
         None => {
-            let device = DeviceOutput::open(playout.clone(), args.volume.clamp(0.0, 1.0))?;
+            let device = DeviceOutput::open(playout.clone(), volume)?;
             eprintln!("playing on {}", device.description());
             Output::Speakers(device)
         }
@@ -168,12 +252,7 @@ pub fn run(args: TalkArgs) -> Result<()> {
     );
 
     let ears = if listen.is_some() || !args.hear.is_empty() {
-        // Files are heard as the always-listening modes hear them.
-        let mode = match (listen, args.hear.is_empty()) {
-            (Some(mode), true) => mode,
-            (Some(ListenMode::FullDuplex), false) => ListenMode::FullDuplex,
-            _ => ListenMode::HalfDuplex,
-        };
+        let mode = listen_mode(listen, !args.hear.is_empty(), args.barge_after.is_some());
         let source = args.hear.is_empty().then(|| Source::Microphone { device: args.input.clone() });
         Some(Ears::start(live.turns(), args.ear.settings(language, mode), source))
     } else {
@@ -198,27 +277,19 @@ pub fn run(args: TalkArgs) -> Result<()> {
             _ => "",
         }
     );
-    let (lines, input) = mpsc::channel::<String>();
-    if scripted {
-        drop(lines);
-    } else {
-        std::thread::spawn(move || {
-            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-                if lines.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-    }
+    let input = if scripted { Input::none() } else { Input::stdin() };
 
     let mut last = Snapshot::default();
     let mut last_ears = EarSnapshot::default();
-    let mut printed = 0;
     let mut heard_seen = 0;
+    // The finished turns (only the new ones are copied each time round).
+    let mut records: Vec<TurnRecord> = Vec::new();
     // Turns sent so far, in order: where each came from.
     let mut sources: Vec<TurnSource> = Vec::new();
-    // The file being heard, and the turns heard before it started.
+    // The file being heard, and the turns heard before it started; files
+    // that gave no turn (and why, if the ears said).
     let mut hearing: Option<(PathBuf, usize)> = None;
+    let mut unheard: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut first_heard_at: Option<Instant> = None;
     let mut pressed = false;
     loop {
@@ -227,18 +298,16 @@ pub fn run(args: TalkArgs) -> Result<()> {
         report_changes(&last, &snapshot, started);
         if let Some(ears) = &ears {
             report_ears(&last_ears, &ear);
-            let heard = ears.heard();
-            for h in &heard[heard_seen..] {
+            for h in ears.heard_from(heard_seen) {
                 let file = hearing.as_ref().map(|(path, _)| path.clone());
-                sources.push(TurnSource::heard(h.clone(), file));
+                sources.push(TurnSource::heard(h, file));
+                heard_seen += 1;
             }
-            heard_seen = heard.len();
         }
         if snapshot.phase == Phase::Speaking && last.phase != Phase::Speaking {
             first_heard_at = Some(Instant::now());
         }
-        let records = live.records();
-        for record in &records[printed..] {
+        for record in live.records_from(records.len()) {
             let cut = if record.interrupted { " (cut off)" } else { "" };
             println!(
                 "you: {}\n{}{cut}: {}\n  {}",
@@ -247,7 +316,18 @@ pub fn run(args: TalkArgs) -> Result<()> {
                 record.said,
                 record.latencies.summary()
             );
-            printed += 1;
+            records.push(record);
+        }
+        if let Output::Speakers(device) = &output
+            && device.failed()
+        {
+            // Unplugged, or the sound server restarted: open it again, or
+            // the replies would never be heard to their end.
+            println!("[audio] the output broke; opening it again");
+            let device = DeviceOutput::open(live.playout().clone(), volume)
+                .context("the audio output broke and does not open again")?;
+            println!("playing on {}", device.description());
+            output = Output::Speakers(device);
         }
         if let Some(timeline) = &mut timeline {
             timeline.sample(&live, &snapshot);
@@ -260,8 +340,11 @@ pub fn run(args: TalkArgs) -> Result<()> {
         let voice_ready = !matches!(last.voice, VoiceState::Loading);
         let ears_ready = ears.as_ref().is_none_or(|_| !matches!(last_ears.state, EarState::Loading));
         let file_done = hearing.is_none() || (last_ears.idle && last_ears.transcribing == 0 && !last_ears.hearing);
-        if file_done {
-            hearing = None;
+        if file_done
+            && let Some((path, before)) = hearing.take()
+            && heard_seen == before
+        {
+            unheard.push((path, last_ears.error.clone()));
         }
         let answered = records.len() >= sources.len() && last.phase == Phase::Listening;
         let barge = args.barge_after.is_some_and(|after| {
@@ -290,17 +373,17 @@ pub fn run(args: TalkArgs) -> Result<()> {
             }
             continue;
         }
-        if scripted && script.is_empty() && file_done && answered {
-            break;
-        }
         if let EarState::Failed(error) = &last_ears.state
             && scripted
         {
             bail!("speech recognition: {error}");
         }
+        if scripted && script.is_empty() && file_done && answered {
+            break;
+        }
 
-        match input.recv_timeout(Duration::from_millis(10)) {
-            Ok(line) => match line.trim() {
+        match input.next(Duration::from_millis(10)) {
+            Ok(Some(line)) => match line.trim() {
                 "" if listen == Some(ListenMode::PushToTalk) => {
                     if let Some(ears) = &ears {
                         pressed = !pressed;
@@ -320,13 +403,13 @@ pub fn run(args: TalkArgs) -> Result<()> {
                     sources.push(TurnSource::typed(text.to_owned()));
                 }
             },
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) if !scripted => break,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            Ok(None) => {}
+            // The terminal closed.
+            Err(()) => break,
         }
     }
 
-    let records = live.records();
+    records.extend(live.records_from(records.len()));
     if let Some(ears) = ears {
         ears.shutdown(Duration::from_secs(5));
     }
@@ -342,17 +425,22 @@ pub fn run(args: TalkArgs) -> Result<()> {
         }
         Output::Speakers(_) => None,
     };
-    let Some(mut timeline) = timeline else { return Ok(()) };
-    let rows = timeline.finish()?;
-    if let Some(path) = &args.timeline {
-        println!("wrote {} ({rows} rows)", path.display());
+    if let Some(mut timeline) = timeline {
+        let rows = timeline.finish()?;
+        if let Some(path) = &args.timeline {
+            println!("wrote {} ({rows} rows)", path.display());
+        }
+        if let (Some(report), Some(wav)) = (&args.report, &wav) {
+            let turns = timeline::report(&records, &sources, &timeline, wav)?;
+            timeline::print(&turns);
+            std::fs::write(report, serde_json::to_string_pretty(&turns)?)
+                .with_context(|| format!("cannot write {}", report.display()))?;
+            println!("wrote {}", report.display());
+        }
     }
-    if let (Some(report), Some(wav)) = (&args.report, &wav) {
-        let turns = timeline::report(&records, &sources, &timeline, wav)?;
-        timeline::print(&turns);
-        std::fs::write(report, serde_json::to_string_pretty(&turns)?)
-            .with_context(|| format!("cannot write {}", report.display()))?;
-        println!("wrote {}", report.display());
+    // The run's files are written either way; then it says how it went.
+    if scripted {
+        verdict(&records, sources.len(), &unheard)?;
     }
     Ok(())
 }
@@ -409,5 +497,66 @@ fn report_ears(last: &EarSnapshot, now: &EarSnapshot) {
         && let Some(error) = &now.error
     {
         println!("[ears] error: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scripted run's loop waits between polls: the input is never a
+    /// closed channel that returns at once (a core spun for the whole run,
+    /// beside the voice and Whisper whose speed it measured).
+    #[test]
+    fn a_scripted_run_waits_between_polls() {
+        let input = Input::none();
+        let start = Instant::now();
+        for _ in 0..5 {
+            assert_eq!(input.next(Duration::from_millis(10)), Ok(None));
+        }
+        assert!(start.elapsed() >= Duration::from_millis(45), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn scripted_turns_are_checked_up_front() {
+        assert!(check_script(&["안녕".into()], &[]).is_ok());
+        let empty = check_script(&["안녕".into(), " ".into()], &[]).unwrap_err().to_string();
+        assert!(empty.contains("number 2 is empty"), "{empty}");
+        let missing = check_script(&[], &[PathBuf::from("/nonexistent/q.wav")]).unwrap_err().to_string();
+        assert!(missing.contains("no such file"), "{missing}");
+    }
+
+    /// A barge-in file is heard while she speaks (half-duplex would drop
+    /// it); otherwise files are heard as continuous listening hears them.
+    #[test]
+    fn files_barging_in_are_heard_full_duplex() {
+        assert_eq!(listen_mode(None, true, false), ListenMode::HalfDuplex);
+        assert_eq!(listen_mode(None, true, true), ListenMode::FullDuplex);
+        assert_eq!(listen_mode(Some(ListenMode::PushToTalk), true, true), ListenMode::FullDuplex);
+        assert_eq!(listen_mode(Some(ListenMode::FullDuplex), true, false), ListenMode::FullDuplex);
+        assert_eq!(listen_mode(Some(ListenMode::PushToTalk), false, true), ListenMode::PushToTalk);
+    }
+
+    fn record(turn: u64, error: Option<&str>) -> TurnRecord {
+        TurnRecord {
+            turn,
+            user: "안녕".into(),
+            said: String::new(),
+            interrupted: false,
+            latencies: vts_live::Latencies::default(),
+            error: error.map(str::to_owned),
+        }
+    }
+
+    /// A failed LLM, a file that gave no turn, a turn never answered: the
+    /// scripted run fails, so a script or CI can tell.
+    #[test]
+    fn a_scripted_run_with_a_failure_fails() {
+        assert!(verdict(&[record(1, None)], 1, &[]).is_ok());
+        let failed = verdict(&[record(1, Some("the LLM failed: connection refused"))], 1, &[]).unwrap_err();
+        assert!(failed.to_string().contains("connection refused"), "{failed}");
+        let unheard = [(PathBuf::from("q.wav"), Some("no such file".to_owned()))];
+        assert!(verdict(&[], 0, &unheard).unwrap_err().to_string().contains("nothing was heard in q.wav"));
+        assert!(verdict(&[record(1, None)], 2, &[]).unwrap_err().to_string().contains("1 of 2 turns"));
     }
 }

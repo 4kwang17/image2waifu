@@ -18,6 +18,7 @@ use vts_live::{Heard, Live, Phase, PuppetDriver, Snapshot, TurnRecord};
 use vts_model::param;
 
 /// Where a turn came from.
+#[derive(Debug)]
 pub enum TurnSource {
     Heard { heard: Heard, file: Option<PathBuf> },
     Typed(String),
@@ -30,6 +31,14 @@ impl TurnSource {
 
     pub fn typed(text: String) -> Self {
         Self::Typed(text)
+    }
+
+    /// What the conversation got from it.
+    fn text(&self) -> &str {
+        match self {
+            Self::Heard { heard, .. } => &heard.text,
+            Self::Typed(text) => text,
+        }
     }
 }
 
@@ -44,6 +53,9 @@ struct Row {
     /// The puppet's mouth after the cues were applied.
     mouth: Option<f32>,
     cues: Vec<Cue>,
+    /// The turn each cue is for (a cut's rest is the cut reply's, though
+    /// it comes due once the next turn began).
+    cue_turns: Vec<u64>,
 }
 
 pub struct Timeline {
@@ -94,6 +106,7 @@ impl Timeline {
         let due = cues::lock(live.cues()).advance(heard);
         let frame = due.mouth;
         let cues = due.cues.clone();
+        let cue_turns = due.turns.clone();
         let (mouth, form, expression) = match &mut self.puppet {
             Some((puppet, driver)) => {
                 driver.apply(puppet, due, dt);
@@ -130,6 +143,7 @@ impl Timeline {
             open: frame.map_or(0.0, |f| f.open),
             mouth,
             cues,
+            cue_turns,
         });
     }
 
@@ -215,21 +229,43 @@ fn lipsync(rows: &[&Row], audio: &vts_voice::Audio) -> Value {
     })
 }
 
+/// Which source each record answers: the one whose text it took (a
+/// spoken turn polled after a typed one sent later still finds its own),
+/// else the first left, in order.
+fn match_sources<'a>(records: &[TurnRecord], sources: &'a [TurnSource]) -> Vec<Option<&'a TurnSource>> {
+    let mut used = vec![false; sources.len()];
+    records
+        .iter()
+        .map(|record| {
+            let same = (0..sources.len()).find(|&i| !used[i] && sources[i].text().trim() == record.user);
+            let index = same.or_else(|| (0..sources.len()).find(|&i| !used[i]))?;
+            used[index] = true;
+            Some(&sources[index])
+        })
+        .collect()
+}
+
 /// One entry per finished turn.
 pub fn report(records: &[TurnRecord], sources: &[TurnSource], timeline: &Timeline, wav: &Path) -> Result<Vec<Value>> {
     let audio = vts_voice::Audio::read_wav(wav).with_context(|| format!("cannot read {}", wav.display()))?;
+    let matched = match_sources(records, sources);
     let mut turns = Vec::new();
-    for (i, record) in records.iter().enumerate() {
+    for (record, source) in records.iter().zip(matched) {
         let rows: Vec<&Row> =
             timeline.rows.iter().filter(|r| r.turn == Some(record.turn) && r.phase == Phase::Speaking).collect();
         let cues: Vec<Value> = timeline
             .rows
             .iter()
-            .filter(|r| r.turn == Some(record.turn))
-            .flat_map(|r| r.cues.iter().map(move |c| json!({ "t": r.t, "cue": cue_name(c) })))
+            .flat_map(|r| {
+                r.cues
+                    .iter()
+                    .zip(&r.cue_turns)
+                    .filter(|&(_, &turn)| turn == record.turn)
+                    .map(move |(c, _)| json!({ "t": r.t, "cue": cue_name(c) }))
+            })
             .collect();
         let speech = rows.first().map(|r| json!({ "from": r.t, "to": rows.last().map(|r| r.t) }));
-        let source = match sources.get(i) {
+        let source = match source {
             Some(TurnSource::Heard { heard, file }) => {
                 let reference = file.as_ref().and_then(|f| std::fs::read_to_string(f.with_extension("txt")).ok());
                 let reference = reference.map(|r| r.trim().to_owned());
@@ -313,5 +349,55 @@ pub fn print(turns: &[Value]) {
                 f("open_share_while_voiced"),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(turn: u64, user: &str) -> TurnRecord {
+        TurnRecord {
+            turn,
+            user: user.into(),
+            said: String::new(),
+            interrupted: false,
+            latencies: vts_live::Latencies::default(),
+            error: None,
+        }
+    }
+
+    fn heard(text: &str) -> TurnSource {
+        let now = Instant::now();
+        TurnSource::heard(
+            Heard {
+                text: text.into(),
+                code: "ko".into(),
+                language: None,
+                confidence: 0.9,
+                speech_secs: 1.0,
+                transcribe_secs: 1.0,
+                ended_at: now,
+                sent_at: now,
+            },
+            None,
+        )
+    }
+
+    /// A spoken turn polled after a typed one that was sent later: each
+    /// record still gets its own source (not the other's CER and text).
+    #[test]
+    fn records_find_their_own_sources() {
+        let records = [record(1, "타이핑했어"), record(2, "말했어")];
+        let sources = [heard("말했어"), TurnSource::typed("타이핑했어".into())];
+        let matched = match_sources(&records, &sources);
+        assert!(matches!(matched[0], Some(TurnSource::Typed(t)) if t == "타이핑했어"));
+        assert!(matches!(matched[1], Some(TurnSource::Heard { heard, .. }) if heard.text == "말했어"));
+        // Without a text to go by, in order.
+        let matched = match_sources(&[record(1, "?"), record(2, "!")], &sources);
+        assert_eq!(
+            matched.iter().map(|s| s.map(TurnSource::text)).collect::<Vec<_>>(),
+            [Some("말했어"), Some("타이핑했어")]
+        );
     }
 }
