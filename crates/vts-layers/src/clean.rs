@@ -217,11 +217,19 @@ pub(crate) fn matte_feature(feature: &mut RgbaImage, face: &RgbaImage, source: &
 /// the picture to tell (`UNSURE`, ramping in over `UNSURE_RAMP`). A
 /// neighbour counts only with a colour near the line from `f` through `n`.
 fn explained_opacity(n: [f32; 3], f: [f32; 3], source: &RgbaImage, x: i64, y: i64) -> f32 {
+    let (explained, sure) = explained_and_sure(n, f, source, x, y);
+    explained * sure
+}
+
+/// [`explained_opacity`]'s two factors: the opacity the picture explains,
+/// and how sure it can be (0 where `n` and `f` are too alike to tell, 1
+/// from `UNSURE + UNSURE_RAMP` apart).
+fn explained_and_sure(n: [f32; 3], f: [f32; 3], source: &RgbaImage, x: i64, y: i64) -> (f32, f32) {
     let d = sub(n, f);
     let len = dot(d, d).sqrt();
     let sure = ((len - UNSURE) / UNSURE_RAMP).clamp(0.0, 1.0);
     if sure <= 0.0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let mut explained = 0.0f32;
     for dy in -REACH..=REACH {
@@ -244,7 +252,7 @@ fn explained_opacity(n: [f32; 3], f: [f32; 3], source: &RgbaImage, x: i64, y: i6
             }
         }
     }
-    explained * sure
+    (explained, sure)
 }
 
 /// What [`clean_accessory`] did to one island of an accessory layer
@@ -270,26 +278,56 @@ pub(crate) struct IslandNote {
 const SEEN_DISTANCE: f32 = 40.0;
 /// ... or, where the parts beneath the accessory are known (glasses over
 /// the face and the eyes), when the picture shows it over them at least
-/// this opaque: a thin, dark frame the picture draws as a soft line, lighter
-/// than the layer's opaque paint, is still there.
-const SEEN_OPACITY: f32 = 0.5;
-/// Over known parts, a pixel is judged only where some part beneath it, here
-/// or one pixel away, differs from its colour by at least this (RGB
-/// distance): over a dark lash a dark frame looks the same worn or not.
-const DISTINCT: f32 = 80.0;
+/// this share of its own opacity: a thin, dark frame the picture draws as a
+/// soft line, lighter than the layer's opaque paint, is still there (a
+/// 1 px frame drawn at 35 % stays; at half, 1 and 2 px frames drawn at 35 to
+/// 47 % went whole).
+const SEEN_OPACITY: f32 = 0.35;
+/// ... but not where the picture lies past the pixel's own colour on the
+/// line from the part beneath through it by more than this share of the
+/// line (no opacity of it gives that colour), unless within
+/// `SEEN_DISTANCE` of it.
+const SEEN_BEYOND: f32 = 1.25;
+/// Over known parts, a pixel is judged only where the part beneath it
+/// differs from its colour by at least this (RGB distance): over a dark
+/// lash a dark frame looks the same worn or not (26 apart), while white,
+/// silver, gold or pastel frames over pale skin are 54 to 76 apart (at 80
+/// they were never judged there, and painted on a face that wears none
+/// they stayed whole).
+const DISTINCT: f32 = 50.0;
 /// The parts beneath are aligned to the picture over the accessory's box
 /// grown by this many pixels, ...
 const ALIGN_MARGIN: i64 = 8;
-/// ... leaving out pixels this near its paint (alpha >= 16), which the
-/// parts beneath cannot show.
+/// ... leaving out pixels this near its frames, which the parts beneath
+/// cannot show (a lens's tint they show through).
 const ALIGN_CLEAR: i64 = 3;
-/// A lens (a connected run of judged translucent pixels) stays only when
-/// the parts beneath with it over them come nearer the picture than without
-/// it, their summed colour error under this share of the error without;
-/// otherwise it is a haze the picture lacks and goes whole (its pixels
-/// re-derived one by one would keep the noise between the layers and the
-/// picture that happens to lie toward its colour).
+/// A lens (a connected run of a glasses layer's lens pixels) stays only
+/// when the parts beneath with it over them come nearer the picture than
+/// without it, their summed colour error under this share of the error
+/// without; otherwise it is a haze the picture lacks and goes whole (its
+/// pixels re-derived one by one would keep the noise between the layers and
+/// the picture that happens to lie toward its colour).
 const LENS_FIT: f32 = 0.85;
+/// A lens is judged only with at least this many judged pixels; with fewer
+/// (most of it under the bangs, say) it is left as it is.
+const LENS_MIN_PX: usize = 16;
+/// A lens's fit is measured where neither the parts beneath nor the picture
+/// step by more than this (RGB distance) to a neighbour, when at least
+/// `LENS_MIN_PX` of its judged pixels are that smooth.
+const LENS_STEP: f32 = 32.0;
+/// The lens's fit is measured at its own opacity and at these shares of it,
+/// the best counting: a decomposition can paint a real tint up to twice as
+/// opaque as the picture shows it (at its own opacity alone, a tint painted
+/// 1.9 times too opaque fitted worse than none and went whole).
+const LENS_SCALES: [f32; 3] = [1.0, 0.75, 0.5];
+/// A glasses pixel at least half opaque but under this alpha, inside such
+/// paint at least `2·FRINGE + 1` px across, is a lens's tint, not frame (a
+/// frame is a line, thinner or more opaque than that).
+const LENS_OPAQUE: u8 = 240;
+/// A translucent pixel within `FRINGE` of the frame and within this RGB
+/// distance of its colour is the frame's antialiased edge; of another
+/// colour, it is the lens beside the frame.
+const FRAME_EDGE_COLOUR: f32 = 60.0;
 /// Islands of which the picture shows less than this share, ...
 pub(crate) const MIN_SEEN: f32 = 0.25;
 /// ... and no solid block of shown pixels (every pixel within this many of
@@ -317,13 +355,15 @@ const FRINGE: i64 = 2;
 /// there rightly. A judged pixel is shown where the picture holds its colour
 /// (within `SEEN_DISTANCE`) here or one pixel away. Given `under` (the parts
 /// the rig draws beneath the accessory, composited: for glasses, the face,
-/// the eyes and the brows), the picture is aligned by those parts instead
-/// ([`align_under`]), a pixel is judged only where a part beneath it, here
-/// or one pixel away, differs from it by `DISTINCT` (over a dark lash a dark
-/// frame would look shown either way), and it is shown there where the
-/// picture holds its colour or explains it over that part at `SEEN_OPACITY`
-/// at least (the soft, lighter line a picture draws a thin frame with).
-/// Without `under`, each island is first aligned to the picture by the shift
+/// the eyes and the brows), the layer is glasses: only their frames are
+/// judged (a lens's tint, however opaque, is [`matte_lens`]'s), the picture
+/// is aligned by the parts beneath ([`align_under`]), a pixel is judged
+/// only where the part beneath it differs from it by `DISTINCT` (over a
+/// dark lash a dark frame would look shown either way), and it is shown
+/// where, here or one pixel away over such a part, the picture holds its
+/// colour or explains it over that part at `SEEN_OPACITY` of its own
+/// opacity at least (the soft, lighter line a picture draws a thin frame
+/// with). Without `under`, each island is first aligned to the picture by the shift
 /// within ±`MAX_SHIFT` that shows most of it (the layers sit a few pixels
 /// off the picture, which a thin accessory would not survive). An island
 /// with no judged pixel is left as it is. One the picture shows under
@@ -342,6 +382,8 @@ pub(crate) fn clean_accessory(
     let inside = |x: i64, y: i64| x >= 0 && y >= 0 && x < i64::from(w) && y < i64::from(h);
     let guarded = |x: i64, y: i64| guard.get(index(x, y)).is_some_and(|&g| g >= GUARD_ALPHA);
     let aligned = under.map(|u| align_under(layer, u, source, guard));
+    // Glasses: only the frames are judged here.
+    let kinds = under.map(|_| glass_kinds(layer));
     let mut labelled = vec![false; (w as usize) * (h as usize)];
     let mut notes = Vec::new();
     for sy in 0..i64::from(h) {
@@ -354,20 +396,22 @@ pub(crate) fn clean_accessory(
                 .iter()
                 .copied()
                 .filter(|&(x, y)| {
-                    let c = rgb(layer.get_pixel(x as u32, y as u32));
-                    layer.get_pixel(x as u32, y as u32)[3] >= 128
-                        && !guarded(x, y)
-                        && under.is_none_or(|u| informative(c, u, x, y))
+                    let p = layer.get_pixel(x as u32, y as u32);
+                    let opaque = match &kinds {
+                        Some(k) => k[index(x, y)] == Glass::Frame,
+                        None => p[3] >= 128,
+                    };
+                    opaque && !guarded(x, y) && under.is_none_or(|u| informative(rgb(p), u, x, y))
                 })
                 .collect();
             if judged.is_empty() {
                 continue;
             }
             let shown_at = |x: i64, y: i64, shift: (i64, i64)| {
-                let c = rgb(layer.get_pixel(x as u32, y as u32));
+                let p = layer.get_pixel(x as u32, y as u32);
                 match under {
-                    Some(u) => shown_over(c, u, source, x, y, shift),
-                    None => shows(source, c, x, y, shift),
+                    Some(u) => shown_over(rgb(p), p[3], u, source, x, y, shift),
+                    None => shows(source, rgb(p), x, y, shift),
                 }
             };
             // Align: by the parts beneath when known, else the shift that
@@ -476,26 +520,38 @@ fn shows(source: &RgbaImage, c: [f32; 3], x: i64, y: i64, (ox, oy): (i64, i64)) 
 /// what the layer has here.
 const NEAR: [(i64, i64); 5] = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)];
 
-/// Whether colour `c` at `(x, y)` can be told from the parts beneath it
-/// (`under`): some part beneath, here or one pixel away, differs from it by
-/// `DISTINCT`, or lies over nothing (the picture's background shows there,
-/// judged by colour alone).
+/// Whether colour `c` at `(x, y)` can be told from the part beneath it
+/// (`under`): the part beneath this very pixel differs from it by
+/// `DISTINCT`, or nothing lies beneath (the picture's background shows
+/// there, judged by colour alone). Only the pixel's own part: a frame over a
+/// dark lash, beside skin, looks the same over the lash worn or not, and
+/// the picture holds no frame on the skin beside it.
 fn informative(c: [f32; 3], under: &RgbaImage, x: i64, y: i64) -> bool {
-    NEAR.iter().any(|&(dx, dy)| match at(under, x + dx, y + dy) {
+    match at(under, x, y) {
         Some(u) if u[3] >= FACE_OPAQUE => dot(sub(c, rgb(u)), sub(c, rgb(u))) >= DISTINCT * DISTINCT,
         Some(_) => true,
         None => false,
-    })
+    }
 }
 
-/// Whether the picture, shifted by `(ox, oy)`, shows colour `c` at `(x, y)`
-/// over the parts beneath (`under`): at the pixel or a neighbour where the
-/// part beneath differs from `c` by `DISTINCT`, the picture holds a colour
-/// within `SEEN_DISTANCE` of `c` or explains `c` over that part at
-/// `SEEN_OPACITY` at least (`S ≈ a·c + (1 − a)·U`, the picture's colour
-/// near the line from the part's colour through `c`). Where nothing lies
-/// beneath, by colour alone.
-fn shown_over(c: [f32; 3], under: &RgbaImage, source: &RgbaImage, x: i64, y: i64, (ox, oy): (i64, i64)) -> bool {
+/// Whether the picture, shifted by `(ox, oy)`, shows colour `c` (painted at
+/// alpha `alpha`) at `(x, y)` over the parts beneath (`under`): at the pixel
+/// or a neighbour where the part beneath differs from `c` by `DISTINCT`,
+/// the picture holds a colour within `SEEN_DISTANCE` of `c` or explains `c`
+/// over that part at `SEEN_OPACITY` of `alpha` at least (`S ≈ a·c + (1 −
+/// a)·U`, the picture's colour near the line from the part's colour through
+/// `c`, and not past `c` by more than `SEEN_BEYOND` of the line). Where
+/// nothing lies beneath, by colour alone.
+fn shown_over(
+    c: [f32; 3],
+    alpha: u8,
+    under: &RgbaImage,
+    source: &RgbaImage,
+    x: i64,
+    y: i64,
+    (ox, oy): (i64, i64),
+) -> bool {
+    let needed = SEEN_OPACITY * f32::from(alpha) / 255.0;
     NEAR.iter().any(|&(dx, dy)| {
         let (qx, qy) = (x + dx, y + dy);
         let Some(s) = at(source, qx + ox, qy + oy).filter(|s| s[3] >= SHOWN).map(rgb) else {
@@ -510,9 +566,12 @@ fn shown_over(c: [f32; 3], under: &RgbaImage, source: &RgbaImage, x: i64, y: i64
                     return false;
                 }
                 let e = sub(s, rgb(u));
-                let t = (dot(e, d) / len2).clamp(0.0, 1.0);
+                let along = dot(e, d) / len2;
+                let t = along.clamp(0.0, 1.0);
                 let miss = sub(e, d.map(|v| v * t));
-                near || (t >= SEEN_OPACITY && dot(miss, miss).sqrt() <= NEIGHBOUR_MISS * dot(e, e).sqrt() + 8.0)
+                near || (t >= needed
+                    && along <= SEEN_BEYOND
+                    && dot(miss, miss).sqrt() <= NEIGHBOUR_MISS * dot(e, e).sqrt() + 8.0)
             }
             _ => near,
         }
@@ -520,45 +579,71 @@ fn shown_over(c: [f32; 3], under: &RgbaImage, source: &RgbaImage, x: i64, y: i64
 }
 
 /// The shift within ±`MAX_SHIFT` that best aligns the picture with the
-/// parts beneath an accessory (`under`): the least mean colour difference
-/// over the accessory's box grown by `ALIGN_MARGIN`, where something opaque
-/// lies beneath, nothing is drawn above (`guard`) and the accessory's paint
-/// is more than `ALIGN_CLEAR` away (the picture shows the accessory there,
-/// the parts beneath do not). The layers of one decomposition sit alike off
-/// the picture, so this places the accessory too, without letting a shift
-/// slide a frame the picture lacks onto a lash it shows. `(0, 0)` without
-/// such pixels; the smaller shift on a tie.
+/// parts beneath glasses (`under`): the least mean difference of colour
+/// steps (each pixel to its right and lower neighbour, as [`matte_feature`]
+/// aligns) over the glasses' box grown by `ALIGN_MARGIN`, where something
+/// opaque lies beneath, nothing is drawn above (`guard`) and the frames are
+/// more than `ALIGN_CLEAR` away (the picture shows the frames there, the
+/// parts beneath do not; a lens's tint they show through, so the eyes
+/// behind it count). Steps, not colours: a face the decomposition painted a
+/// little lighter than the picture, and shaded, matched the darker face a
+/// few pixels over better than the eyes matched themselves, and a tint
+/// shifts the colours under it but keeps their steps' direction. The layers
+/// of one decomposition sit alike off the picture, so this places the
+/// glasses too, without letting a shift slide a frame the picture lacks
+/// onto a lash it shows. `(0, 0)` without such pixels; the smaller shift on
+/// a tie.
 fn align_under(layer: &RgbaImage, under: &RgbaImage, source: &RgbaImage, guard: &[u8]) -> (i64, i64) {
     let Some((x0, y0, x1, y1)) = bbox(layer, 16) else {
         return (0, 0);
     };
     let (w, h) = (i64::from(layer.width()), i64::from(layer.height()));
-    let painted = |x: i64, y: i64| at(layer, x, y).is_some_and(|p| p[3] >= 16);
-    let mut fit = Vec::new();
-    for y in (y0 - ALIGN_MARGIN).max(0)..(y1 + ALIGN_MARGIN).min(h) {
-        for x in (x0 - ALIGN_MARGIN).max(0)..(x1 + ALIGN_MARGIN).min(w) {
-            let covered = guard.get((y * w + x) as usize).is_some_and(|&g| g >= GUARD_ALPHA);
-            let clear =
-                !(-ALIGN_CLEAR..=ALIGN_CLEAR).any(|dy| (-ALIGN_CLEAR..=ALIGN_CLEAR).any(|dx| painted(x + dx, y + dy)));
-            if let Some(u) = at(under, x, y).filter(|u| u[3] >= FACE_OPAQUE && !covered && clear) {
-                fit.push((x, y, rgb(u)));
+    let kinds = glass_kinds(layer);
+    let framed =
+        |x: i64, y: i64| (0..w).contains(&x) && (0..h).contains(&y) && kinds[(y * w + x) as usize] == Glass::Frame;
+    let usable = |x: i64, y: i64| -> Option<[f32; 3]> {
+        let covered = guard.get((y * w + x) as usize).is_some_and(|&g| g >= GUARD_ALPHA);
+        let clear =
+            !(-ALIGN_CLEAR..=ALIGN_CLEAR).any(|dy| (-ALIGN_CLEAR..=ALIGN_CLEAR).any(|dx| framed(x + dx, y + dy)));
+        at(under, x, y).filter(|u| u[3] >= FACE_OPAQUE && !covered && clear).map(rgb)
+    };
+    let (fx0, fy0) = ((x0 - ALIGN_MARGIN).max(0), (y0 - ALIGN_MARGIN).max(0));
+    let (fx1, fy1) = ((x1 + ALIGN_MARGIN).min(w), (y1 + ALIGN_MARGIN).min(h));
+    let fit: Vec<Option<[f32; 3]>> =
+        (fy0..fy1).flat_map(|y| (fx0..fx1).map(move |x| (x, y))).map(|(x, y)| usable(x, y)).collect();
+    let fw = fx1 - fx0;
+    let in_fit = |x: i64, y: i64| -> Option<[f32; 3]> {
+        ((fx0..fx1).contains(&x) && (fy0..fy1).contains(&y)).then(|| fit[((y - fy0) * fw + x - fx0) as usize])?
+    };
+    // Each step between two usable pixels: where, and how the parts beneath
+    // change across it.
+    let mut steps = Vec::new();
+    for y in fy0..fy1 {
+        for x in fx0..fx1 {
+            let Some(u0) = in_fit(x, y) else { continue };
+            for (dx, dy) in [(1, 0), (0, 1)] {
+                if let Some(u1) = in_fit(x + dx, y + dy) {
+                    steps.push((x, y, dx, dy, sub(u1, u0)));
+                }
             }
         }
     }
     let mut best = (f32::INFINITY, (0i64, 0i64));
-    if fit.is_empty() {
+    if steps.is_empty() {
         return best.1;
     }
+    let shown = |x: i64, y: i64| at(source, x, y).filter(|s| s[3] >= SHOWN).map(rgb);
     for oy in -MAX_SHIFT..=MAX_SHIFT {
         for ox in -MAX_SHIFT..=MAX_SHIFT {
-            let err: f32 = fit
+            let err: f32 = steps
                 .iter()
-                .map(|&(x, y, u)| match at(source, x + ox, y + oy).filter(|s| s[3] >= SHOWN) {
-                    Some(s) => dot(sub(rgb(s), u), sub(rgb(s), u)).sqrt(),
-                    None => 3.0f32.sqrt() * 255.0,
+                .map(|&(x, y, dx, dy, du)| match (shown(x + ox, y + oy), shown(x + ox + dx, y + oy + dy)) {
+                    (Some(s0), Some(s1)) => (0..3).map(|i| ((s1[i] - s0[i]) - du[i]).abs()).sum::<f32>(),
+                    // A step the picture cannot show costs the most a step can.
+                    _ => 3.0 * 510.0,
                 })
                 .sum::<f32>()
-                / fit.len() as f32;
+                / steps.len() as f32;
             let closer = ox * ox + oy * oy < best.1.0 * best.1.0 + best.1.1 * best.1.1;
             if err < best.0 || (err == best.0 && closer) {
                 best = (err, (ox, oy));
@@ -566,6 +651,71 @@ fn align_under(layer: &RgbaImage, under: &RgbaImage, source: &RgbaImage, guard: 
         }
     }
     best.1
+}
+
+/// What a pixel of a glasses layer is, for the checks against the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Glass {
+    /// Transparent.
+    Clear,
+    /// The frames: opaque paint (alpha >= 128) not a lens's; kept or erased
+    /// by [`clean_accessory`].
+    Frame,
+    /// The frames' antialiased edge: translucent, within `FRINGE` of the
+    /// frames and within `FRAME_EDGE_COLOUR` of their colour there; it goes
+    /// with the frame near it.
+    Edge,
+    /// A lens: any other translucent pixel, and the tint of a lens painted
+    /// at least half opaque (alpha under `LENS_OPAQUE`, within `FRINGE` of
+    /// a pixel whose whole `2·FRINGE + 1` square is at least half opaque
+    /// and under `LENS_OPAQUE` too: paint that thick and that translucent is
+    /// a lens's fill, not a frame's line); its alpha is re-derived by
+    /// [`matte_lens`].
+    Lens,
+}
+
+/// What each pixel of the glasses layer `layer` is, row by row.
+fn glass_kinds(layer: &RgbaImage) -> Vec<Glass> {
+    let (w, h) = (i64::from(layer.width()), i64::from(layer.height()));
+    let index = |x: i64, y: i64| (y * w + x) as usize;
+    let inside = |x: i64, y: i64| (0..w).contains(&x) && (0..h).contains(&y);
+    let alpha = |x: i64, y: i64| at(layer, x, y).map_or(0, |p| p[3]);
+    let tint = |a: u8| (128..LENS_OPAQUE).contains(&a);
+    let square =
+        |x: i64, y: i64| (-FRINGE..=FRINGE).flat_map(move |dy| (-FRINGE..=FRINGE).map(move |dx| (x + dx, y + dy)));
+    // A lens's fill: tint-opaque pixels whose whole square is tint-opaque ...
+    let core: Vec<bool> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| square(x, y).all(|(qx, qy)| tint(alpha(qx, qy))))
+        .collect();
+    let mut kinds = vec![Glass::Clear; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let a = alpha(x, y);
+            if a >= 128 {
+                // ... and the tint-opaque pixels near them.
+                let fill = tint(a) && square(x, y).any(|(qx, qy)| inside(qx, qy) && core[index(qx, qy)]);
+                kinds[index(x, y)] = if fill { Glass::Lens } else { Glass::Frame };
+            }
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let p = layer.get_pixel(x as u32, y as u32);
+            if p[3] == 0 || p[3] >= 128 {
+                continue;
+            }
+            let c = rgb(p);
+            let edge = square(x, y).any(|(qx, qy)| {
+                inside(qx, qy) && kinds[index(qx, qy)] == Glass::Frame && {
+                    let f = sub(rgb(layer.get_pixel(qx as u32, qy as u32)), c);
+                    dot(f, f) < FRAME_EDGE_COLOUR * FRAME_EDGE_COLOUR
+                }
+            });
+            kinds[index(x, y)] = if edge { Glass::Edge } else { Glass::Lens };
+        }
+    }
+    kinds
 }
 
 /// The shift within ±`MAX_SHIFT` at which `shown` holds for the most of
@@ -584,61 +734,72 @@ fn best_shift(pixels: &[(i64, i64)], shown: impl Fn(i64, i64, (i64, i64)) -> boo
     best
 }
 
-/// What [`matte_lens`] did to an eyewear layer's translucent pixels.
+/// What [`matte_lens`] did to an eyewear layer's lenses.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LensNote {
-    /// How many translucent pixels were judged.
+    /// How many lens pixels were judged.
     pub judged: usize,
-    /// How many lenses (connected runs of judged pixels) there were, and
-    /// how many of them went whole as a haze the picture lacks.
+    /// How many lenses (connected runs of lens pixels with at least
+    /// `LENS_MIN_PX` judged) there were, and how many of them went whole as
+    /// a haze the picture lacks.
     pub lenses: usize,
     pub cleared: usize,
-    /// The share of the judged pixels' alpha that stayed (1 when none was
-    /// judged).
+    /// The share of those lenses' alpha that stayed (1 when there were
+    /// none).
     pub kept: f32,
+    /// The glasses' alignment to the picture ([`align_under`]).
+    pub shift: (i64, i64),
 }
 
 /// Re-derives the alpha of the lenses of `eyewear` (glasses) from `source`
-/// over `under`, the parts drawn beneath them composited. A translucent
-/// pixel (alpha under 128) is judged unless it is the frames' own
-/// antialiased edge (within `FRINGE` of an opaque pixel, its straight
-/// colour the frame's, judged with the frame by [`clean_accessory`]), under
-/// `guard` (what the rig draws above the glasses) or over no opaque part.
-/// The picture is aligned by the parts beneath ([`align_under`]). Each lens
-/// (a connected run of judged pixels) is first judged whole: it stays only
-/// when the parts beneath with it over them come nearer the picture than
-/// without it (`LENS_FIT`), else it goes as a haze the picture lacks. A lens
-/// that stays keeps, pixel by pixel, the opacity that best explains the
-/// picture, `S ≈ a·N + (1 − a)·U` for its colour `N` over the colour `U`
-/// beneath, at most its own, as the nose's alpha is re-derived over the
-/// face ([`matte_feature`]): the tint and highlights the picture shows.
+/// over `under`, the parts drawn beneath them composited. A lens is a
+/// connected run of lens pixels ([`Glass::Lens`]: translucent paint off the
+/// frames' antialiased edge, and the tint of a lens painted at least half
+/// opaque). Its pixels are judged unless within `FRINGE` of the frames
+/// (where a picture a pixel off shows the frame), under `guard` (what the
+/// rig draws above the glasses) or over no opaque part. The picture is
+/// aligned by the parts beneath ([`align_under`]). Each lens with at least
+/// `LENS_MIN_PX` judged pixels is first judged whole: it stays only when the
+/// parts beneath with it over them come nearer the picture than without it
+/// (`LENS_FIT`), else it goes whole, every pixel of it, as a haze the
+/// picture lacks. In a lens that stays, each judged pixel keeps the opacity
+/// that best explains the picture, `S ≈ a·N + (1 − a)·U` for its colour `N`
+/// over the colour `U` beneath, at most its own, as the nose's alpha is
+/// re-derived over the face ([`matte_feature`]): the tint and highlights the
+/// picture shows. Where `N` and `U` are too alike for the picture to tell
+/// (a white glare over an eye white), and at the pixels not judged, the
+/// lens keeps the share of its alpha its sure pixels keep (their median).
 pub(crate) fn matte_lens(eyewear: &mut RgbaImage, under: &RgbaImage, source: &RgbaImage, guard: &[u8]) -> LensNote {
-    let (w, h) = eyewear.dimensions();
-    let index = |x: i64, y: i64| (y as usize) * (w as usize) + x as usize;
+    let (w, h) = (i64::from(eyewear.width()), i64::from(eyewear.height()));
+    let index = |x: i64, y: i64| (y * w + x) as usize;
+    let inside = |x: i64, y: i64| (0..w).contains(&x) && (0..h).contains(&y);
+    let kinds = glass_kinds(eyewear);
     let guarded = |x: i64, y: i64| guard.get(index(x, y)).is_some_and(|&g| g >= GUARD_ALPHA);
-    let opaque = |x: i64, y: i64| at(eyewear, x, y).is_some_and(|p| p[3] >= 128);
-    let near_frame = |x: i64, y: i64| (-FRINGE..=FRINGE).any(|dy| (-FRINGE..=FRINGE).any(|dx| opaque(x + dx, y + dy)));
+    let near_frame = |x: i64, y: i64| {
+        (-FRINGE..=FRINGE).any(|dy| {
+            (-FRINGE..=FRINGE).any(|dx| inside(x + dx, y + dy) && kinds[index(x + dx, y + dy)] == Glass::Frame)
+        })
+    };
     let (ox, oy) = align_under(eyewear, under, source, guard);
-    let mut judged = vec![false; (w as usize) * (h as usize)];
-    for y in 0..i64::from(h) {
-        for x in 0..i64::from(w) {
-            let a = eyewear.get_pixel(x as u32, y as u32)[3];
-            judged[index(x, y)] = a > 0
-                && a < 128
+    let judged: Vec<bool> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            kinds[index(x, y)] == Glass::Lens
                 && !guarded(x, y)
                 && !near_frame(x, y)
-                && at(under, x, y).is_some_and(|u| u[3] >= FACE_OPAQUE);
-        }
-    }
-    let mut note = LensNote { judged: judged.iter().filter(|&&j| j).count(), lenses: 0, cleared: 0, kept: 1.0 };
+                && at(under, x, y).is_some_and(|u| u[3] >= FACE_OPAQUE)
+        })
+        .collect();
+    let mut note =
+        LensNote { judged: judged.iter().filter(|&&j| j).count(), lenses: 0, cleared: 0, kept: 1.0, shift: (ox, oy) };
     let (mut before, mut after) = (0.0f64, 0.0f64);
     let mut labelled = vec![false; judged.len()];
-    for sy in 0..i64::from(h) {
-        for sx in 0..i64::from(w) {
-            if !judged[index(sx, sy)] || labelled[index(sx, sy)] {
+    for sy in 0..h {
+        for sx in 0..w {
+            if kinds[index(sx, sy)] != Glass::Lens || labelled[index(sx, sy)] {
                 continue;
             }
-            // One lens: the judged pixels 8-connected to this one.
+            // One lens: the lens pixels 8-connected to this one.
             let mut lens = Vec::new();
             let mut stack = vec![(sx, sy)];
             labelled[index(sx, sy)] = true;
@@ -646,40 +807,90 @@ pub(crate) fn matte_lens(eyewear: &mut RgbaImage, under: &RgbaImage, source: &Rg
                 lens.push((x, y));
                 for (dx, dy) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))) {
                     let (nx, ny) = (x + dx, y + dy);
-                    let inside = nx >= 0 && ny >= 0 && nx < i64::from(w) && ny < i64::from(h);
-                    if inside && judged[index(nx, ny)] && !labelled[index(nx, ny)] {
+                    if inside(nx, ny) && kinds[index(nx, ny)] == Glass::Lens && !labelled[index(nx, ny)] {
                         labelled[index(nx, ny)] = true;
                         stack.push((nx, ny));
                     }
                 }
             }
+            let seen: Vec<(i64, i64)> = lens.iter().copied().filter(|&(x, y)| judged[index(x, y)]).collect();
+            if seen.len() < LENS_MIN_PX {
+                continue;
+            }
             // Its colour error against the picture with it over the parts
-            // beneath, and without it.
+            // beneath, and without it, where both are smooth (at an edge of
+            // the eyes a pixel the picture draws a little differently costs
+            // as much with the lens as without it, and swamped a faint tint).
+            let smooth = |img: &RgbaImage, x: i64, y: i64, opaque: u8| {
+                at(img, x, y).filter(|p| p[3] >= opaque).is_some_and(|p| {
+                    NEAR[1..].iter().all(|&(dx, dy)| {
+                        at(img, x + dx, y + dy).filter(|q| q[3] >= opaque).is_some_and(|q| {
+                            let d = sub(rgb(q), rgb(p));
+                            dot(d, d) <= LENS_STEP * LENS_STEP
+                        })
+                    })
+                })
+            };
+            let level: Vec<bool> = seen
+                .iter()
+                .map(|&(x, y)| smooth(under, x, y, FACE_OPAQUE) && smooth(source, x + ox, y + oy, SHOWN))
+                .collect();
+            let flat: Vec<(i64, i64)> = seen.iter().zip(&level).filter(|(_, l)| **l).map(|(p, _)| *p).collect();
+            let gated = flat.len() >= LENS_MIN_PX;
+            let fit = if gated { &flat } else { &seen };
             let colours = |&(x, y): &(i64, i64)| {
                 let n = eyewear.get_pixel(x as u32, y as u32);
                 let u = rgb(at(under, x, y).expect("judged over an opaque part"));
                 let s = at(source, x + ox, y + oy).filter(|s| s[3] >= SHOWN).map(rgb);
                 (rgb(n), f32::from(n[3]) / 255.0, u, s)
             };
-            let (mut with, mut without) = (0.0f32, 0.0f32);
-            for p in &lens {
+            let (mut with, mut without) = ([0.0f32; LENS_SCALES.len()], 0.0f32);
+            for p in fit {
                 let (n, a, u, s) = colours(p);
                 let Some(s) = s else { continue };
-                let over = [0, 1, 2].map(|i| a * n[i] + (1.0 - a) * u[i]);
-                with += dot(sub(s, over), sub(s, over)).sqrt();
+                for (sum, k) in with.iter_mut().zip(LENS_SCALES) {
+                    let over = [0, 1, 2].map(|i| k * a * n[i] + (1.0 - k * a) * u[i]);
+                    *sum += dot(sub(s, over), sub(s, over)).sqrt();
+                }
                 without += dot(sub(s, u), sub(s, u)).sqrt();
             }
-            let stays = with < LENS_FIT * without;
+            let stays = with.iter().any(|&with| with < LENS_FIT * without);
             note.lenses += 1;
             note.cleared += usize::from(!stays);
-            let alphas: Vec<u8> = lens
-                .iter()
-                .map(|p| {
-                    let (n, a, u, _) = colours(p);
-                    let kept = if stays { a.min(explained_opacity(n, u, source, p.0 + ox, p.1 + oy)) } else { 0.0 };
-                    (kept * 255.0).round() as u8
-                })
-                .collect();
+            let alphas: Vec<u8> = if stays {
+                // Judged pixels: the opacity the picture explains, and how
+                // sure that is (not at all at an edge of the parts beneath
+                // or the picture, where a darker neighbour explained more of
+                // a lens painted too opaque, outlining the eyes).
+                let matted: Vec<(f32, f32, f32)> = seen
+                    .iter()
+                    .zip(&level)
+                    .map(|(p, &level)| {
+                        let (n, a, u, _) = colours(p);
+                        let (t, sure) = explained_and_sure(n, u, source, p.0 + ox, p.1 + oy);
+                        (a, a.min(t), if level || !gated { sure } else { 0.0 })
+                    })
+                    .collect();
+                let mut shares: Vec<f32> =
+                    matted.iter().filter(|m| m.2 >= 1.0 && m.0 > 0.0).map(|&(a, m, _)| m / a).collect();
+                shares.sort_by(f32::total_cmp);
+                let share = shares.get(shares.len() / 2).copied().unwrap_or(1.0);
+                let mut by_pixel = matted.into_iter();
+                lens.iter()
+                    .map(|&(x, y)| {
+                        let a = f32::from(eyewear.get_pixel(x as u32, y as u32)[3]) / 255.0;
+                        let kept = if judged[index(x, y)] {
+                            let (_, m, sure) = by_pixel.next().expect("one per judged pixel");
+                            sure * m + (1.0 - sure) * share * a
+                        } else {
+                            share * a
+                        };
+                        (kept * 255.0).round() as u8
+                    })
+                    .collect()
+            } else {
+                vec![0; lens.len()]
+            };
             for (p, a8) in lens.iter().zip(alphas) {
                 let px = eyewear.get_pixel_mut(p.0 as u32, p.1 as u32);
                 before += f64::from(px[3]);
@@ -1045,15 +1256,15 @@ mod tests {
             assert!((a - want).abs() <= 4, "({x}, {y}): alpha {a}, want {want}");
         }
         // The picture shows the frame only: the tint and the highlight are a
-        // haze See-through painted, and the lens goes whole; the frame and
-        // its edge stay.
+        // haze See-through painted, and the lens goes whole, beside the
+        // frame too; the frame stays.
         let mut frame = RgbaImage::new(100, 100);
         ring(&mut frame, 50.0, 50.0, 26.0, 2.0, [40, 30, 30, 255]);
         let mut hazy = glasses.clone();
         let note = matte_lens(&mut hazy, &under, &composite(&under, &frame), &[]);
         assert!(note.kept == 0.0 && note.lenses == 1 && note.cleared == 1, "{note:?}");
         assert_eq!(hazy.get_pixel(50, 25)[3], 255, "the frame stays");
-        assert_eq!(hazy.get_pixel(50, 26)[3], 60, "the frame's edge is the frame's to judge");
+        assert_eq!(hazy.get_pixel(50, 26)[3], 0, "the haze beside the frame");
     }
 
     #[test]
@@ -1086,18 +1297,32 @@ mod tests {
     }
 
     #[test]
-    fn lens_pixels_under_the_bangs_or_over_nothing_are_left_alone() {
+    fn lens_pixels_under_the_bangs_or_over_nothing_go_or_stay_with_their_lens() {
         let (mut under, glasses) = lens_scene();
         // Nothing opaque under the lens's right half; the bangs over its top.
         rect(&mut under, 51, 0, 100, 100, [0, 0, 0, 0]);
         let mut guard = vec![0u8; 100 * 100];
         guard[..40 * 100].fill(255);
+        // The picture shows the tint where it can: the lens stays, and the
+        // pixels it cannot judge keep their alpha.
+        let mut out = glasses.clone();
+        let note = matte_lens(&mut out, &under, &composite(&under, &glasses), &guard);
+        assert!(note.judged > 0 && note.cleared == 0 && note.kept > 0.95, "{note:?}");
+        assert_eq!((alpha_at(&out, 40, 35), alpha_at(&out, 58, 52)), (60, 60));
+        // It shows no tint: the lens is a haze and goes whole, under the
+        // bangs and over nothing too (they left it a ring to slide out
+        // when the bangs sway).
         let mut out = glasses.clone();
         let note = matte_lens(&mut out, &under, &under, &guard);
-        assert_eq!(out.get_pixel(40, 35)[3], 60, "under the bangs");
-        assert_eq!(out.get_pixel(58, 52)[3], 60, "over nothing");
-        assert_eq!(out.get_pixel(35, 60)[3], 0, "judged: the picture shows no tint");
-        assert!(note.judged > 0 && note.kept == 0.0, "{note:?}");
+        assert!(note.judged > 0 && note.cleared == 1 && note.kept == 0.0, "{note:?}");
+        assert_eq!((alpha_at(&out, 40, 35), alpha_at(&out, 58, 52), alpha_at(&out, 35, 60)), (0, 0, 0));
+        // Under the bangs but for a sliver, too little of it is judged to
+        // tell: it is left as it is.
+        guard[..70 * 100].fill(255);
+        let mut out = glasses.clone();
+        let note = matte_lens(&mut out, &under, &under, &guard);
+        assert!(note.lenses == 0 && note.kept == 1.0, "{note:?}");
+        assert_eq!(out, glasses);
     }
 
     /// An eye on skin with a thick dark lash over it, strands around, and
@@ -1150,6 +1375,272 @@ mod tests {
             let mut wear = frames.clone();
             let notes = clean_accessory(&mut wear, &picture, &[], None);
             assert!(notes.iter().any(|n| n.erased > 0 || n.dropped), "{notes:?}");
+        }
+    }
+
+    /// An eye on plain skin (`under`): a white, an iris and an upper lash
+    /// line, with nothing else around it for an alignment to read.
+    fn bare_eye() -> RgbaImage {
+        let mut under = fill(100, 100, SKIN);
+        rect(&mut under, 34, 44, 66, 56, [255, 255, 255, 255]);
+        disc(&mut under, 50.0, 50.0, 7.0, [60, 90, 200, 255]);
+        rect(&mut under, 32, 41, 68, 44, [25, 15, 15, 255]);
+        under
+    }
+
+    /// Round glasses over [`bare_eye`]: a frame `width` px wide at radius 22
+    /// about (50, 50) and a lens of colour `lens` inside it.
+    fn round_glasses(width: f32, frame: [u8; 3], lens: [u8; 4]) -> RgbaImage {
+        let mut glasses = RgbaImage::new(100, 100);
+        disc(&mut glasses, 50.0, 50.0, 22.0 - width + 0.5, lens);
+        ring(&mut glasses, 50.0, 50.0, 22.0, width, [frame[0], frame[1], frame[2], 255]);
+        glasses
+    }
+
+    /// Runs both checks of the glasses, as the mapper does.
+    fn check_glasses(glasses: &mut RgbaImage, under: &RgbaImage, picture: &RgbaImage) -> (Vec<IslandNote>, LensNote) {
+        let notes = clean_accessory(glasses, picture, &[], Some(under));
+        let lens = matte_lens(glasses, under, picture, &[]);
+        (notes, lens)
+    }
+
+    fn alpha_at(img: &RgbaImage, x: u32, y: u32) -> i32 {
+        i32::from(img.get_pixel(x, y)[3])
+    }
+
+    #[test]
+    fn a_rim_lying_on_a_lash_line_keeps_its_whole_thickness() {
+        // Square frames whose 3 px top bar lies exactly on the lash line, as
+        // the picture shows them. A bar pixel was judged when a neighbour's
+        // part beneath (the skin above the lash, the white below) differed
+        // from it, and then found unshown, since the picture holds no frame
+        // there: the bar's top and bottom rows were erased.
+        let under = bare_eye();
+        let mut frames = RgbaImage::new(100, 100);
+        let c = [40, 30, 30, 255];
+        rect(&mut frames, 30, 41, 70, 44, c);
+        rect(&mut frames, 30, 41, 32, 62, c);
+        rect(&mut frames, 68, 41, 70, 62, c);
+        rect(&mut frames, 30, 60, 70, 62, c);
+        let picture = composite(&under, &frames);
+        let mut wear = frames.clone();
+        let notes = clean_accessory(&mut wear, &picture, &[], Some(&under));
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(wear, frames);
+    }
+
+    #[test]
+    fn tinted_glasses_a_few_pixels_off_the_picture_are_aligned_by_the_eye_behind_the_lens() {
+        // Any tint hid the eye from the alignment, as paint the parts
+        // beneath cannot show: what was left was the flat skin around the
+        // glasses, every shift scored alike, and the tie went to (0, 0).
+        let under = bare_eye();
+        let glasses = round_glasses(2.0, [40, 30, 30], [200, 225, 255, 60]);
+        for (dx, dy) in [(2u32, 1u32), (3, 2)] {
+            let picture = offset(&composite(&under, &glasses), dx, dy);
+            assert_eq!(align_under(&glasses, &under, &picture, &[]), (i64::from(dx), i64::from(dy)));
+            let mut wear = glasses.clone();
+            let (notes, lens) = check_glasses(&mut wear, &under, &picture);
+            assert!(notes.is_empty(), "({dx}, {dy}): {notes:?}");
+            assert!(lens.cleared == 0 && lens.kept > 0.9, "({dx}, {dy}): {lens:?}");
+            assert_eq!(alpha_at(&wear, 50, 28), 255, "the frame's top");
+            assert!((alpha_at(&wear, 40, 62) - 60).abs() <= 4, "the tint: {}", alpha_at(&wear, 40, 62));
+        }
+    }
+
+    #[test]
+    fn the_alignment_reads_colour_steps_not_colours() {
+        // The layers' face a little lighter than the picture's, and shaded
+        // darker to the right: compared colour for colour, the face 3 px to
+        // the right matched better than the lash line matched itself.
+        let shade = |img: &mut RgbaImage, bias: u8| {
+            for (x, _, p) in img.enumerate_pixels_mut() {
+                let d = x as u8 + bias;
+                p.0 = [p[0].saturating_sub(d), p[1].saturating_sub(d), p[2].saturating_sub(d), p[3]];
+            }
+        };
+        let mut base = fill(100, 100, SKIN);
+        rect(&mut base, 35, 47, 65, 50, [25, 15, 15, 255]);
+        let glasses = round_glasses(2.0, [40, 30, 30], [0, 0, 0, 0]);
+        let mut picture = composite(&base, &glasses);
+        shade(&mut base, 0);
+        shade(&mut picture, 8);
+        assert_eq!(align_under(&glasses, &base, &picture, &[]), (0, 0));
+    }
+
+    #[test]
+    fn a_semi_opaque_lens_the_picture_shows_lighter_is_matted_not_erased() {
+        // A sunglass tint painted at alpha 170 was judged as frame: shown
+        // lighter, it was erased whole; shown at 140 it kept 170; and with
+        // 1 px frames the whole pair went, the tint being most of it.
+        let under = bare_eye();
+        let tint = [70, 50, 40];
+        for (width, shown) in [(2.0, 110u8), (2.0, 140), (1.0, 100)] {
+            let painted = round_glasses(width, [90, 50, 40], [tint[0], tint[1], tint[2], 170]);
+            let picture = composite(&under, &round_glasses(width, [90, 50, 40], [tint[0], tint[1], tint[2], shown]));
+            let mut wear = painted.clone();
+            let (notes, lens) = check_glasses(&mut wear, &under, &picture);
+            assert!(notes.is_empty(), "{width} px, shown at {shown}: {notes:?}");
+            assert!(lens.cleared == 0, "{width} px, shown at {shown}: {lens:?}");
+            assert_eq!(alpha_at(&wear, 50, 28), 255, "the frame's top");
+            for (x, y) in [(50, 50), (40, 62), (62, 38)] {
+                let a = alpha_at(&wear, x, y);
+                assert!((a - i32::from(shown)).abs() <= 6, "{width} px, shown at {shown}: ({x}, {y}) alpha {a}");
+            }
+            // No darker outline along the eye's edges inside the lens (where
+            // a darker neighbour, the iris or the lash, explained more of it).
+            for (x, y, p) in wear.enumerate_pixels() {
+                let d = ((x as f32 + 0.5 - 50.0).powi(2) + (y as f32 + 0.5 - 50.0).powi(2)).sqrt();
+                if d < 22.0 - width - 0.5 {
+                    let a = i32::from(p[3]);
+                    assert!((a - i32::from(shown)).abs() <= 8, "{width} px, shown at {shown}: ({x}, {y}) alpha {a}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_haze_cleared_whole_takes_its_ring_by_the_frame_and_its_part_under_the_bangs() {
+        // Only the judged pixels of a haze the picture lacks were cleared:
+        // its 2 px ring inside the frames and what the bangs cover stayed.
+        // The frames' own antialiased edge, of their colour, is theirs.
+        let (under, mut glasses) = lens_scene();
+        ring(&mut glasses, 50.0, 50.0, 27.0, 1.0, [40, 30, 30, 100]);
+        let mut frame = RgbaImage::new(100, 100);
+        ring(&mut frame, 50.0, 50.0, 26.0, 2.0, [40, 30, 30, 255]);
+        let mut guard = vec![0u8; 100 * 100];
+        guard[..40 * 100].fill(255);
+        let note = matte_lens(&mut glasses, &under, &composite(&under, &frame), &guard);
+        assert!(note.cleared == 1 && note.kept == 0.0, "{note:?}");
+        assert_eq!(alpha_at(&glasses, 50, 26), 0, "the haze by the frame");
+        assert_eq!(alpha_at(&glasses, 45, 35), 0, "the haze under the bangs");
+        assert_eq!(alpha_at(&glasses, 50, 25), 255, "the frame");
+        assert_eq!(alpha_at(&glasses, 50, 23), 100, "the frame's edge");
+    }
+
+    #[test]
+    fn a_kept_lens_keeps_its_highlight_where_the_picture_cannot_tell() {
+        // A white glare streak runs from the skin up over the eye white.
+        // Over the white the picture cannot show it, and the matte faded it
+        // to nothing there: a notch the iris would show through on a gaze.
+        let (under, mut glasses) = lens_scene();
+        rect(&mut glasses, 60, 46, 63, 66, [255, 255, 255, 110]);
+        let picture = composite(&under, &glasses);
+        let note = matte_lens(&mut glasses, &under, &picture, &[]);
+        assert!(note.cleared == 0, "{note:?}");
+        for (x, y) in [(61, 62), (61, 50)] {
+            assert!((alpha_at(&glasses, x, y) - 110).abs() <= 6, "({x}, {y}): {}", alpha_at(&glasses, x, y));
+        }
+    }
+
+    #[test]
+    fn a_faint_tint_survives_an_eye_the_picture_draws_a_little_differently() {
+        // The picture's iris is 2 px wider than the layer's and its eye white
+        // 1 px taller: their edges add the same large error with the lens
+        // and without it, which swamped a faint tint the picture shows, and
+        // the lens went whole.
+        let under = bare_eye();
+        let mut drawn = under.clone();
+        disc(&mut drawn, 50.0, 50.0, 9.0, [60, 90, 200, 255]);
+        rect(&mut drawn, 34, 43, 66, 44, [255, 255, 255, 255]);
+        let small = |a: u8| {
+            let mut g = RgbaImage::new(100, 100);
+            disc(&mut g, 50.0, 50.0, 11.5, [200, 225, 255, a]);
+            ring(&mut g, 50.0, 50.0, 13.0, 1.5, [40, 30, 30, 255]);
+            g
+        };
+        for a in [12, 24] {
+            let mut glasses = small(a);
+            let note = matte_lens(&mut glasses, &under, &composite(&drawn, &small(a)), &[]);
+            assert!(note.cleared == 0 && note.kept > 0.8, "alpha {a}: {note:?}");
+            // And it still goes where the picture lacks it.
+            let mut glasses = small(a);
+            let note = matte_lens(&mut glasses, &under, &drawn, &[]);
+            assert!(note.cleared == 1, "alpha {a}: {note:?}");
+        }
+    }
+
+    #[test]
+    fn a_frame_the_picture_shows_darker_than_any_opacity_of_it_is_not_shown() {
+        // A medium grey frame painted on a face that wears none, over a
+        // shadow the picture draws darker than the frame: the picture's
+        // colour lies on the line from the skin through the frame's, but
+        // past the frame's own colour, which no opacity of it gives.
+        let mut under = fill(100, 100, SKIN);
+        rect(&mut under, 34, 44, 66, 56, [255, 255, 255, 255]);
+        let frames = round_glasses(2.0, [140, 130, 125], [0, 0, 0, 0]);
+        let mut picture = under.clone();
+        ring(&mut picture, 50.0, 50.0, 23.0, 4.0, [90, 80, 75, 255]);
+        let mut wear = frames.clone();
+        let notes = clean_accessory(&mut wear, &picture, &[], Some(&under));
+        assert!(notes.len() == 1 && notes[0].dropped, "{notes:?}");
+    }
+
+    /// `img` with a fixed pattern of colour noise (up to `amp` levels a
+    /// channel either way), as between a decomposition's layers and its
+    /// picture.
+    fn noisy(img: &RgbaImage, amp: i32) -> RgbaImage {
+        let mut out = img.clone();
+        for (x, y, p) in out.enumerate_pixels_mut() {
+            for c in 0..3u32 {
+                let hash = (x * 73 + y * 151 + c * 37).wrapping_mul(2_654_435_761) >> 24;
+                let n = hash as i32 % (2 * amp + 1) - amp;
+                p[c as usize] = (i32::from(p[c as usize]) + n).clamp(0, 255) as u8;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn light_frames_painted_on_a_face_that_wears_none_are_dropped() {
+        // White, silver, gold and pastel frames lie under 80 (RGB distance)
+        // from pale skin, which left them unjudged everywhere but where they
+        // crossed an eye: with no judged pixel they stayed whole.
+        let under = bare_eye();
+        for c in [[255, 255, 255], [200, 200, 205], [225, 195, 145], [245, 175, 185]] {
+            let frames = round_glasses(2.0, c, [0, 0, 0, 0]);
+            let mut fake = frames.clone();
+            let notes = clean_accessory(&mut fake, &noisy(&under, 8), &[], Some(&under));
+            assert!(notes.len() == 1 && notes[0].dropped, "{c:?}: {notes:?}");
+            // Worn, they stay whole.
+            let mut real = frames.clone();
+            let notes = clean_accessory(&mut real, &noisy(&composite(&under, &frames), 8), &[], Some(&under));
+            assert!(notes.is_empty(), "{c:?}: {notes:?}");
+        }
+    }
+
+    #[test]
+    fn thin_frames_the_picture_draws_at_a_third_of_their_strength_are_kept() {
+        // A 1 or 2 px frame a small picture draws as a faint line, at 35 to
+        // 47 % over the skin: under the half opacity once required, the
+        // whole pair went.
+        let under = bare_eye();
+        for (width, a) in [(1.0, 90u8), (2.0, 120)] {
+            let frames = round_glasses(width, [40, 30, 30], [0, 0, 0, 0]);
+            let soft = round_glasses(width, [40, 30, 30], [0, 0, 0, 0]);
+            let soft = RgbaImage::from_fn(100, 100, |x, y| {
+                let p = *soft.get_pixel(x, y);
+                if p[3] > 0 { Rgba([p[0], p[1], p[2], a]) } else { p }
+            });
+            let mut wear = frames.clone();
+            let notes = clean_accessory(&mut wear, &noisy(&composite(&under, &soft), 6), &[], Some(&under));
+            assert!(notes.is_empty(), "{width} px drawn at {a}: {notes:?}");
+            assert_eq!(wear, frames);
+        }
+    }
+
+    #[test]
+    fn a_tint_painted_up_to_twice_as_opaque_as_the_picture_shows_is_matted_not_cleared() {
+        // Judged at its own opacity alone, a tint painted 1.9 times too
+        // opaque fitted the picture worse than no tint, and went whole.
+        let under = bare_eye();
+        for (lens, painted, shown) in [([70, 50, 40], 170u8, 90u8), ([200, 225, 255], 60, 30)] {
+            let tinted = |a: u8| round_glasses(2.0, [90, 50, 40], [lens[0], lens[1], lens[2], a]);
+            let mut wear = tinted(painted);
+            let (notes, note) = check_glasses(&mut wear, &under, &composite(&under, &tinted(shown)));
+            assert!(notes.is_empty() && note.cleared == 0, "{painted} shown at {shown}: {notes:?} {note:?}");
+            let a = alpha_at(&wear, 50, 50);
+            assert!((a - i32::from(shown)).abs() <= 4, "{painted} shown at {shown}: alpha {a}");
         }
     }
 }

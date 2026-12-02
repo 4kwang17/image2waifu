@@ -546,21 +546,36 @@ paint the picture never showed; `mapping.json` lists what it did (`dropped`,
   at 30 % kept its hidden 70 % drawn over the bangs; earwear under the hair,
   a hairpin 2–3 px off and a sheer ribbon were judged as unseen too.)*
 - **Glasses** (See-through's `eyewear` tag, the `eyewear` role) are an
-  accessory checked the same way, the bangs guarding them, but judged over
-  the parts beneath them, which are known by then: the roles mapped so far
-  and the nose and the mouth as See-through drew them (they are cleaned
-  only later, with the glasses guarding them; left out, the sample-sized
-  nose mark of a synthetic test pulled the alignment 3 px off), composited.
-  The picture is aligned by those parts, not by the frames: the shift within
-  ±3 px with the least mean colour difference over the glasses' box grown
-  by 8 px, more than 3 px from their paint (where the picture shows the
-  glasses and the parts beneath cannot), so the layers' common offset places
-  the glasses too. A frame pixel is judged only where a part beneath it,
-  here or one pixel away, differs from its colour by RGB distance 80 (over a
-  dark lash a dark frame looks the same worn or not), and it is shown when,
-  at such a pixel, the picture holds its colour (within 40) or explains it
-  over that part at opacity 0.5 at least (`S ≈ a·N + (1 − a)·U`, the
-  nose's matte below, with its miss rule). Islands are then kept, dropped
+  accessory checked the same way, the bangs guarding them and so does a
+  hand, a held object or a scarf the picture shows in front of them (the
+  rig draws those under the face, so a rim erased where a hand lay left a
+  gap in the frame over the face), but judged over the parts beneath them,
+  which are known by then: the roles mapped so far (the back hair already
+  recoloured, below: See-through's grey fill showed beside the sample's
+  end pieces, 53 from the picture's hair) and the nose and the mouth as
+  See-through drew them (they are cleaned only later, with the glasses
+  guarding them; left out, the sample-sized nose mark of a synthetic test
+  pulled the alignment 3 px off), composited. Only the frames are judged
+  so, opaque paint (alpha ≥ 128) in a line; a lens's tint is the lens
+  matte's below even when See-through paints it at least half opaque:
+  paint under alpha 240 within 2 px of a pixel whose whole 5 × 5 square is
+  that opaque and that translucent is a lens's fill, not a frame's line
+  (the sample has none; its frames are thinner). The picture is aligned by
+  the parts beneath, not by the frames: the shift within ±3 px whose colour
+  steps (each pixel to its right and lower neighbour, as the nose's matte
+  aligns) best match the picture's over the glasses' box grown by 8 px,
+  more than 3 px from their frames (where the picture shows the frames and
+  the parts beneath cannot; a lens's tint they show through, so the eyes
+  behind it count), so the layers' common offset places the glasses too. A
+  frame pixel is judged only where the part beneath it differs from its
+  colour by RGB distance 50 (over a dark lash a dark frame looks the same
+  worn or not, 26 apart, while white, silver, gold and pastel frames over
+  pale skin are 54 to 76 apart), and it is shown when, at it or a
+  neighbour over such a part, the picture holds its colour (within 40) or
+  explains it over that part at 0.35 of its own opacity at least
+  (`S ≈ a·N + (1 − a)·U`, the nose's matte below, with its miss rule), and
+  not past its colour by more than 1.25 of the line from the part's colour
+  through it (no opacity of it gives that). Islands are then kept, dropped
   or trimmed as above. Measured: the sample's frames show 100 % and stay
   whole; round glasses painted over silver's eyes (as See-through might
   hallucinate them) show 0 % and go whole; silver's own `eyewear.png` is
@@ -570,37 +585,67 @@ paint the picture never showed; `mapping.json` lists what it did (`dropped`,
   layer's `[42, 34, 29]`, matched no colour and 64 source px of it were
   erased; and with the shift free to make the most of the frames, the
   glasses painted over silver slid onto her lashes and a third of them
-  stayed.)* The lenses: a translucent pixel (alpha under 128) is judged
-  unless it is the frames' antialiased edge (within 2 px of an opaque
-  pixel: its straight colour is the frame's), under the bangs, or over no
-  opaque part. Each lens, a connected run of judged pixels, stays only when
-  the parts beneath with it over them come nearer the picture than without
-  it (their summed RGB error under 0.85 of the error without), and then each
-  pixel keeps the opacity that best explains the picture, at most its own
-  (the nose's matte): the tint and the highlights the picture shows. A tint
-  painted over silver's eyes fits at 2.66 when the picture lacks it (pixel
-  by pixel the matte alone kept 63 % of it, from the noise between the
-  layers and the picture) and at 0.37 when the picture shows it. The
-  sample's glasses have no lens beyond the frames' edge. The rig draws the
-  glasses under the bangs, and `mapping.json` says how they lie against
-  them in the picture: where both are opaque, at how many pixels the picture
-  is nearer the bangs' colour or the glasses' by 8 (the sample: 118 px, the
-  bangs at 16, the glasses at 44, the rest alike). Where a strand of the
-  bangs crosses the frames (at the bridge, at the frame's left end) the
-  picture shows the strand in front; the 44 lie at the right end piece,
-  over the ear, where See-through's bangs paint the lock over the ear as
-  well (both hidden at rest, 6). The sample's picture draws the top rims
-  inside the thick lash lines, and See-through put them in the lash layer:
-  its glasses are the lower rims and the bridge (6).
+  stayed. Revised after review: a pixel was judged where a neighbour's part
+  beneath differed from it, so a rim lying on a lash line lost its top and
+  bottom rows; any tint hid the eyes from the alignment, which then read
+  the flat skin around the glasses and left tinted glasses 2–3 px off the
+  picture cut up; a tint painted at alpha 170 was judged as frame and
+  erased, with 1 px frames the whole pair; at distance 80 light frames
+  painted on a face that wears none were never judged and stayed, and at
+  half their opacity 1 and 2 px frames a small picture draws at 35–47 %
+  went whole.)* The lenses: a lens is a connected run of lens pixels, the
+  translucent paint off the frames' antialiased edge (within 2 px of the
+  frame and within RGB distance 60 of its colour there) and the tint fills
+  above. Its pixels are judged unless within 2 px of the frames (a picture
+  a pixel off shows the frame there), under the bangs or a raised hand, or
+  over no opaque part; a lens with fewer than 16 judged pixels is left as
+  it is. Each lens stays only when the parts beneath with it over them come
+  nearer the picture than without it: their summed RGB error under 0.85 of
+  the error without, at its own opacity or at 0.75 or 0.5 of it, the best
+  counting (a decomposition can paint a real tint up to twice as opaque as
+  the picture shows it), measured where neither the parts beneath nor the
+  picture step by more than 32 to a neighbour (at the eyes' edges a pixel
+  the picture draws a little differently costs as much with the lens as
+  without it, and swamped a faint tint). Otherwise it goes whole, every
+  pixel of it, judged or not (a ring of haze inside the frames and its
+  part under the bangs stayed, to slide out when they sway). In a lens that
+  stays, each judged pixel keeps the opacity that best explains the
+  picture, at most its own (the nose's matte), where the parts beneath and
+  the picture are smooth; at their edges (where a darker neighbour
+  explained more of a lens painted too opaque and outlined the eyes), where
+  its colour is too like the part beneath for the picture to tell (a white
+  glare over an eye white, which the matte faded to nothing), and at the
+  pixels not judged, the lens keeps the share of its alpha its sure pixels
+  keep (their median). A tint painted at alpha 50 over silver's eyes fits
+  at 2.25–3.06 (1.54–1.93 at half its opacity) when the picture lacks it
+  and at 0.30–0.45 when the picture shows it (pixel by pixel the matte
+  alone kept 63 % of such a haze, from the noise between the layers and the
+  picture). The sample's glasses have no lens beyond the frames' edge. The
+  rig draws the glasses under the bangs, and `mapping.json` says how they
+  lie against them in the picture: where both are opaque, at how many
+  pixels the picture, at the pixel the glasses' alignment puts there, is
+  nearer the bangs' colour or the glasses' by 8 (the sample: 118 px, the
+  bangs at 35, the glasses at 52, the rest alike; the nearest colour of
+  each anywhere around a pixel found both beside a thin frame, so glasses
+  the picture shows over the bangs read "either"). Where a strand of the
+  bangs crosses the frames (at the bridge, along the frame's left end) the
+  picture shows the strand in front; the 52 lie mostly at the right end
+  piece, over the ear, where See-through's bangs paint the lock over the
+  ear as well (both hidden at rest, 6). The sample's picture draws the top
+  rims inside the thick lash lines, and See-through put them in the lash
+  layer: its glasses are the lower rims and the bridge (6).
 - **The nose and the mouth** get their alpha re-derived from the picture:
   where the face lies opaque underneath and nothing in front of the features
   covers the spot, a pixel of feature colour `N` over face colour `F` keeps
   the opacity `a` that best explains the picture's colour `S`,
   `S ≈ a·N + (1 − a)·F`, at most its own (and none where `N` is within RGB
   distance 4 of `F`, ramping in over the next 12). In front: the cleaned
-  bangs (with their headwear), the cleaned glasses (read raw from disk
-  before, a nose pad of glasses the picture lacks guarded the nose's skin
-  disc from this cleanup), the eyes, brows and lashes, the
+  bangs (with their headwear), the cleaned glasses where they are at least
+  half opaque (read raw from disk before, a nose pad of glasses the picture
+  lacks guarded the nose's skin disc from this cleanup; and the picture
+  shows a feature through a lens's translucent tint, while a haze there,
+  which the lens matte then cleared, shielded a skin disc under it), the
+  eyes, brows and lashes, the
   hands, held objects and neckwear (a hand or a mask over the mouth), and,
   for the nose, the cleaned mouth, which the rig draws above it (so the
   mouth is cleaned first, and a nose's hallucinated disc never shields the
@@ -630,8 +675,10 @@ paint the picture never showed; `mapping.json` lists what it did (`dropped`,
   paints each layer whole and filled the sample's hidden back hair with
   grey. For `hair_back` and `hair_front` (`recolour.rs`), a solid pixel
   (alpha ≥ 200) is **confirmed** when nothing drawn in front of the layer
-  (every other role, the cleaned glasses included, for the back hair; the cleaned headwear, a
-  hand or a held object, for the bangs) has alpha ≥ 128 within 2 px and the
+  (every other role for the back hair, with the nose, the mouth and the
+  glasses as See-through drew them: the back hair is recoloured before the
+  glasses are judged over it; the cleaned headwear, a hand or a held
+  object, for the bangs) has alpha ≥ 128 within 2 px and the
   picture holds a colour within RGB distance 36 within 2 px. The bangs are
   recoloured before their headwear goes on top, so a hat or a flower never
   teaches them its colours and a pin the accessory check keeps 3 px off the

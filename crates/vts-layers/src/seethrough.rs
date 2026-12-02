@@ -44,10 +44,20 @@ const ACCESSORY_TAGS: [&str; 3] = ["headwear", "earwear", "eyewear"];
 /// them, not the feature, so it is not cleaned there.
 const FEATURE_GUARD_TAGS: [&str; 7] = ["eyebrow", "eyelash", "eyewhite", "irides", "handwear", "objects", "neckwear"];
 
+/// What the body role holds that can be raised in front of a face: a hand
+/// (adjusting the glasses, on a cheek), a held object, a scarf or mask. The
+/// rig draws them under the face, so where they cover an earring or the
+/// glasses in the picture, those are kept as See-through drew them rather
+/// than erased as unseen (a hole the face would show at rest).
+const RAISED_TAGS: [&str; 3] = ["handwear", "objects", "neckwear"];
+
 /// Where the glasses and the bangs are both opaque, the picture shows one
 /// of them when its colour is nearer the picture's than the other's by at
 /// least this (RGB distance; the order check of the report).
 const ORDER_MARGIN: f32 = 8.0;
+/// A picture pixel this opaque shows something (the source has a
+/// transparent letterbox).
+const SHOWN: u8 = 128;
 
 /// Tags merged into the single `body` role, back to front.
 const BODY_TAGS: [&str; 10] =
@@ -128,10 +138,11 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
                 if let Some(mut img) = tags.load(name)? {
                     if let Some(src) = source.as_ref().filter(|_| ACCESSORY_TAGS.contains(name)) {
                         // Earwear lies in the face and the glasses over the
-                        // eyes, both under the bangs: where they cover it, the
-                        // picture rightly does not show it.
+                        // eyes, both under the bangs and any hand raised in
+                        // front: where they cover it, the picture rightly
+                        // does not show it.
                         let guard = match *name {
-                            "earwear" | "eyewear" => roles.get(&Role::HairFront).map(alpha).unwrap_or_default(),
+                            "earwear" | "eyewear" => raised_guard(tags, roles)?,
                             _ => Vec::new(),
                         };
                         for island in clean::clean_accessory(&mut img, src, &guard, under) {
@@ -227,6 +238,23 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         None => skipped.push("eyelash".to_owned()),
     }
 
+    // Hair painted in colours the picture shows of it nowhere, where the
+    // picture does not show it (See-through's grey behind the face), takes
+    // the hair's own colours (the bangs' were above), before the glasses
+    // are judged over it (the grey showed beside the sample's end pieces,
+    // 53 from the picture's hair). Everything else is drawn in front of the
+    // back hair: the roles mapped so far and the nose, the mouth and the
+    // glasses as See-through drew them.
+    if let Some(src) = &source {
+        let mut front = tags.coverage(["nose", "mouth", "eyewear"])?;
+        for (_, img) in roles.iter().filter(|(r, _)| **r != Role::HairBack) {
+            cover(&mut front, img);
+        }
+        if let Some(img) = roles.get_mut(&Role::HairBack) {
+            note_recolour(Role::HairBack, recolour_unseen(img, src, &front), &mut cleaned);
+        }
+    }
+
     // The glasses: their own role, drawn over the eyes and the brows and
     // under the bangs. What the picture does not show of them goes (a face
     // that wears none keeps none), before they guard the features below.
@@ -235,7 +263,7 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
     // with the glasses guarding them); a mark left out would pull the
     // alignment off.
     let mut under_glasses = None;
-    if source.is_some() && tags.dir.join("eyewear.png").is_file() {
+    if source.is_some() && tags.load("eyewear")?.is_some() {
         let mut under: BTreeMap<Role, &RgbaImage> = roles.range(..Role::Eyewear).map(|(r, img)| (*r, img)).collect();
         let mut raw = Vec::new();
         for (tag, role) in [("nose", Role::Nose), ("mouth", Role::Mouth)] {
@@ -254,15 +282,21 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
     }
     merge(Role::Eyewear, &["eyewear"], &tags, &mut roles, under_glasses.as_ref())?;
 
-    // What lies in front of the features: the cleaned bangs and glasses and
-    // the guard tags; the mouth, drawn above the nose, guards the nose once
-    // it is cleaned itself (and the nose, drawn under the mouth, never
-    // guards it).
+    // What lies in front of the features: the cleaned bangs, the cleaned
+    // glasses where they are at least half opaque (the picture shows a
+    // feature through a lens's translucent tint, and a haze the lens matte
+    // below clears shielded a nose's skin disc from this cleanup), and the
+    // guard tags; the mouth, drawn above the nose, guards the nose once it
+    // is cleaned itself (and the nose, drawn under the mouth, never guards
+    // it).
     let mut guard = tags.coverage(FEATURE_GUARD_TAGS)?;
-    for role in [Role::HairFront, Role::Eyewear] {
-        if let Some(img) = roles.get(&role) {
-            cover(&mut guard, img);
-        }
+    if let Some(img) = roles.get(&Role::HairFront) {
+        cover(&mut guard, img);
+    }
+    if let Some(img) = roles.get(&Role::Eyewear) {
+        let mut opaque = img.clone();
+        ops::clear_faint(&mut opaque, 128);
+        cover(&mut guard, &opaque);
     }
     for (tag, role) in [("mouth", Role::Mouth), ("nose", Role::Nose)] {
         match tags.load(tag)? {
@@ -311,8 +345,7 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         && let Some(mut eyewear) = roles.remove(&Role::Eyewear)
     {
         let under = beneath(&roles, Role::Eyewear, eyewear.dimensions());
-        let bangs = roles.get(&Role::HairFront);
-        let lens = clean::matte_lens(&mut eyewear, &under, src, &bangs.map(alpha).unwrap_or_default());
+        let lens = clean::matte_lens(&mut eyewear, &under, src, &raised_guard(&tags, &roles)?);
         if lens.judged > 0 {
             cleaned.push(format!(
                 "eyewear: the lenses' alpha re-derived from the source picture over the parts under them, {:.0} % \
@@ -324,22 +357,8 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
                 lens.cleared
             ));
         }
-        cleaned.extend(bangs.and_then(|b| order_note(&eyewear, b, src)));
+        cleaned.extend(roles.get(&Role::HairFront).and_then(|b| order_note(&eyewear, b, src, lens.shift)));
         roles.insert(Role::Eyewear, eyewear);
-    }
-
-    // Hair painted in colours the picture shows of it nowhere, where the
-    // picture does not show it (See-through's grey behind the face), takes
-    // the hair's own colours (the bangs' were above). Everything else,
-    // glasses included, is drawn in front of the back hair.
-    if let Some(src) = &source {
-        let mut front = Vec::new();
-        for (_, img) in roles.iter().filter(|(r, _)| **r != Role::HairBack) {
-            cover(&mut front, img);
-        }
-        if let Some(img) = roles.get_mut(&Role::HairBack) {
-            note_recolour(Role::HairBack, recolour_unseen(img, src, &front), &mut cleaned);
-        }
     }
 
     // A half can come out empty, e.g. a brow hidden under the bangs.
@@ -359,6 +378,10 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         let names: Vec<String> = missing.iter().map(Role::to_string).collect();
         return Err(unusable(dir, &format!("is missing required roles after mapping: {}", names.join(", "))));
     }
+    // Only roles the set holds were merged into (glasses whose lenses alone
+    // were left, gone as a haze, are absent).
+    let kept: Vec<String> = set.iter().map(|(r, _)| r.to_string()).collect();
+    merged.retain(|role, _| kept.contains(role));
 
     let report = Report {
         centre_x,
@@ -368,7 +391,7 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         cleaned,
         crop: [crop.x0, crop.y0, crop.x1, crop.y1],
         canvas: [width, height],
-        roles: set.iter().map(|(r, _)| r.to_string()).collect(),
+        roles: kept,
     };
     Ok((set, report))
 }
@@ -440,6 +463,17 @@ fn beneath(roles: &BTreeMap<Role, RgbaImage>, role: Role, (w, h): (u32, u32)) ->
     out
 }
 
+/// What the rig draws over an earring or the glasses, or the picture can
+/// show in front of them: the bangs (cleaned, with their headwear) and a
+/// hand, a held object or a scarf (`RAISED_TAGS`), an alpha per pixel.
+fn raised_guard(tags: &Tags<'_>, roles: &BTreeMap<Role, RgbaImage>) -> Result<Vec<u8>, LayersError> {
+    let mut guard = tags.coverage(RAISED_TAGS)?;
+    if let Some(bangs) = roles.get(&Role::HairFront) {
+        cover(&mut guard, bangs);
+    }
+    Ok(guard)
+}
+
 /// Every pixel's alpha, row by row.
 fn alpha(img: &RgbaImage) -> Vec<u8> {
     img.pixels().map(|p| p[3]).collect()
@@ -459,20 +493,21 @@ fn cover(guard: &mut Vec<u8>, img: &RgbaImage) {
 /// How the glasses lie against the bangs in the picture, for the user's
 /// layer check: the rig draws the glasses under the bangs, so where both are
 /// opaque the picture should show the bangs (strands crossing the frames).
-/// Counts the source pixels where the picture's colour, here or one pixel
-/// away, is nearer the bangs' or the glasses' by `ORDER_MARGIN`; `None` when
-/// they do not overlap.
-fn order_note(eyewear: &RgbaImage, bangs: &RgbaImage, source: &RgbaImage) -> Option<String> {
+/// Counts the source pixels where the picture's colour, at the pixel the
+/// glasses' alignment (`shift`) puts there and where it shows something, is
+/// nearer the bangs' or the glasses' by `ORDER_MARGIN`; `None` when they do
+/// not overlap. One pixel: the nearest colour of each anywhere around it
+/// found both beside a thin frame, so every such pixel read "either".
+fn order_note(eyewear: &RgbaImage, bangs: &RgbaImage, source: &RgbaImage, shift: (i64, i64)) -> Option<String> {
     let rgb = |p: &image::Rgba<u8>| [f32::from(p[0]), f32::from(p[1]), f32::from(p[2])];
-    let nearest = |c: [f32; 3], x: u32, y: u32| -> f32 {
-        let mut best = f32::INFINITY;
-        for sy in y.saturating_sub(1)..=(y + 1).min(source.height() - 1) {
-            for sx in x.saturating_sub(1)..=(x + 1).min(source.width() - 1) {
-                let s = rgb(source.get_pixel(sx, sy));
-                best = best.min(((s[0] - c[0]).powi(2) + (s[1] - c[1]).powi(2) + (s[2] - c[2]).powi(2)).sqrt());
-            }
-        }
-        best
+    let distance =
+        |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    let shown = |x: u32, y: u32| {
+        let (sx, sy) = (u32::try_from(i64::from(x) + shift.0).ok()?, u32::try_from(i64::from(y) + shift.1).ok()?);
+        (sx < source.width() && sy < source.height())
+            .then(|| source.get_pixel(sx, sy))
+            .filter(|s| s[3] >= SHOWN)
+            .map(rgb)
     };
     let (mut both, mut hair, mut glasses) = (0usize, 0usize, 0usize);
     for (x, y, e) in eyewear.enumerate_pixels() {
@@ -481,7 +516,8 @@ fn order_note(eyewear: &RgbaImage, bangs: &RgbaImage, source: &RgbaImage) -> Opt
             continue;
         }
         both += 1;
-        let (to_glasses, to_hair) = (nearest(rgb(e), x, y), nearest(rgb(b), x, y));
+        let Some(s) = shown(x, y) else { continue };
+        let (to_glasses, to_hair) = (distance(rgb(e), s), distance(rgb(b), s));
         if to_hair + ORDER_MARGIN < to_glasses {
             hair += 1;
         } else if to_glasses + ORDER_MARGIN < to_hair {
@@ -861,5 +897,148 @@ mod tests {
             assert_eq!(set.get(Role::Eyewear).is_some(), worn, "{:?}", report.dropped);
             assert_eq!(under_pad, if worn { 255 } else { 0 }, "worn {worn}: {:?}", report.cleaned);
         }
+    }
+
+    /// Thin round frames (`width` px, colour `frame`) about `write_tags`'
+    /// eyes at height `cy`, with a bridge and no lens.
+    fn frames(cy: f32, width: f32, frame: [u8; 3]) -> RgbaImage {
+        let mut img = RgbaImage::new(W, H);
+        let rim = Rgba([frame[0], frame[1], frame[2], 255]);
+        for cx in [177.5f32, 222.5] {
+            for y in 0..H {
+                for x in 0..W {
+                    let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+                    if d <= 17.0 && d > 17.0 - width {
+                        img.put_pixel(x, y, rim);
+                    }
+                }
+            }
+        }
+        let by = cy as u32;
+        for y in by - 2..by + 1 {
+            for x in 193..207 {
+                img.put_pixel(x, y, rim);
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn glasses_the_picture_shows_over_the_bangs_are_reported_as_such() {
+        // Glasses pushed up onto the hair, drawn over the bangs in the
+        // picture. Comparing the nearest colour of each anywhere around a
+        // pixel found both beside a 2 px frame, so the note read "the bangs
+        // at 0, the glasses at 14 and either at the rest" of 452.
+        let dir = temp("on-the-hair");
+        frames(105.0, 2.0, [90, 50, 40]).save(dir.join("eyewear.png")).unwrap();
+        picture_of(&dir, &["front hair", "eyewear"]);
+        let (_, report) = map_dir(&dir, Options { width: 300 }).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let order = report.cleaned.iter().find(|c| c.starts_with("eyewear: drawn under the bangs")).unwrap();
+        assert!(order.contains("of the 452 source px") && order.contains("the glasses at 452 "), "{order}");
+    }
+
+    #[test]
+    fn glasses_under_a_hand_in_the_picture_are_not_erased_there() {
+        // A hand raised to the glasses covers the left lens's lower rim in
+        // the picture. The rig draws the hand under the face, so the rim
+        // erased as unseen left a gap in the frame over the face.
+        let dir = temp("hand-on-glasses");
+        glasses([90, 50, 40]).save(dir.join("eyewear.png")).unwrap();
+        let hand = [(160, 166, 200, 200)];
+        blob(&hand, [235, 190, 170]).save(dir.join("handwear.png")).unwrap();
+        picture_of(&dir, &["eyewear", "handwear"]);
+        let (set, report) = map_dir(&dir, Options { width: 300 }).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(report.dropped.is_empty(), "{:?}", report.dropped);
+        // Canvas px = source px - (50, 10): the rim's bottom, under the hand.
+        assert_eq!(set.get(Role::Eyewear).unwrap().get_pixel(127, 163)[3], 255);
+    }
+
+    #[test]
+    fn a_haze_the_lens_matte_clears_shields_no_feature_from_its_cleanup() {
+        // See-through painted a translucent haze (alpha 100) over a nose
+        // skin disc the picture lacks, beside real glasses. Guarding the
+        // nose from alpha 64, the haze kept the disc under it, and once the
+        // lens matte cleared the haze the disc lay bare.
+        let dir = temp("haze-on-nose");
+        let mut nose = blob(&[(190, 178, 210, 198)], [232, 196, 180]);
+        ops::over(&mut nose, &blob(&[(199, 182, 201, 190)], [140, 70, 60]));
+        nose.save(dir.join("nose.png")).unwrap();
+        let mut eyewear = glasses([90, 50, 40]);
+        ops::over(
+            &mut eyewear,
+            &RgbaImage::from_fn(W, H, |x, y| {
+                if (188..212).contains(&x) && (180..196).contains(&y) {
+                    Rgba([200, 225, 255, 100])
+                } else {
+                    Rgba([0; 4])
+                }
+            }),
+        );
+        eyewear.save(dir.join("eyewear.png")).unwrap();
+        glasses([90, 50, 40]).save(dir.join("worn.png")).unwrap();
+        let mut src = blob(&[(0, 0, W, H)], [255, 255, 255]);
+        for name in ["topwear", "face", "eyewhite", "irides", "eyelash", "mouth", "worn", "front hair"] {
+            ops::over(&mut src, &image::open(dir.join(format!("{name}.png"))).unwrap().into_rgba8());
+        }
+        ops::over(&mut src, &blob(&[(199, 182, 201, 190)], [140, 70, 60]));
+        fs::remove_file(dir.join("worn.png")).unwrap();
+        src.save(dir.join("src_img.png")).unwrap();
+        let (set, report) = map_dir(&dir, Options { width: 300 }).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        // Canvas px = source px - (50, 10): the disc under the haze goes,
+        // and the haze with it; the mark stays.
+        let nose = set.get(Role::Nose).unwrap();
+        assert_eq!(nose.get_pixel(143, 182)[3], 0, "{:?}", report.cleaned);
+        assert_eq!(nose.get_pixel(149, 176)[3], 255);
+        assert_eq!(set.get(Role::Eyewear).unwrap().get_pixel(143, 182)[3], 0, "{:?}", report.cleaned);
+    }
+
+    #[test]
+    fn glasses_left_with_nothing_are_not_reported_as_merged() {
+        // An eyewear tag holding only a haze over the eyes, which the
+        // picture lacks: the lens matte clears it all and the set has no
+        // glasses, but mapping.json still listed the tag as merged.
+        let dir = temp("haze-only");
+        RgbaImage::from_fn(W, H, |x, y| {
+            if (160..240).contains(&x) && (140..175).contains(&y) { Rgba([200, 225, 255, 60]) } else { Rgba([0; 4]) }
+        })
+        .save(dir.join("eyewear.png"))
+        .unwrap();
+        picture_of(&dir, &["front hair"]);
+        let (set, report) = map_dir(&dir, Options { width: 300 }).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(set.get(Role::Eyewear).is_none(), "{:?}", report.cleaned);
+        assert!(!report.merged.contains_key("eyewear"), "{:?}", report.merged);
+        assert!(report.merged.keys().all(|role| report.roles.contains(role)), "{:?}", report.merged);
+    }
+
+    #[test]
+    fn glasses_are_judged_over_the_back_hair_as_recoloured() {
+        // See-through filled hidden back hair grey where the picture shows
+        // it dark, and painted a grey temple piece there that the picture
+        // lacks. Judged over the grey before the back hair was recoloured,
+        // grey on grey could not be told, and the piece stayed.
+        let dir = temp("temple");
+        let mut back = blob(&[(100, 60, 300, 300)], [30, 25, 25]);
+        ops::over(&mut back, &blob(&[(250, 140, 275, 185)], [128, 128, 128]));
+        back.save(dir.join("back hair.png")).unwrap();
+        let mut eyewear = glasses([90, 50, 40]);
+        ops::over(&mut eyewear, &blob(&[(252, 156, 268, 158)], [120, 120, 125]));
+        eyewear.save(dir.join("eyewear.png")).unwrap();
+        let mut src = blob(&[(0, 0, W, H)], [255, 255, 255]);
+        ops::over(&mut src, &blob(&[(100, 60, 300, 300)], [30, 25, 25]));
+        for name in ["topwear", "face", "eyewhite", "irides", "eyelash", "mouth", "front hair"] {
+            ops::over(&mut src, &image::open(dir.join(format!("{name}.png"))).unwrap().into_rgba8());
+        }
+        ops::over(&mut src, &glasses([90, 50, 40]));
+        src.save(dir.join("src_img.png")).unwrap();
+        let (set, report) = map_dir(&dir, Options { width: 300 }).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let notes: Vec<&String> = report.dropped.iter().filter(|d| d.starts_with("eyewear")).collect();
+        assert!(notes.len() == 1 && notes[0].starts_with("eyewear: an island at x 202..218"), "{notes:?}");
+        // Canvas px = source px - (50, 10): the frames stay.
+        assert_eq!(set.get(Role::Eyewear).unwrap().get_pixel(127, 163)[3], 255);
     }
 }
