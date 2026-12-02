@@ -25,7 +25,7 @@ and the user redoes those or keeps them as they are.
   status logic is pure (no files, no clock; it builds for `wasm32`); the
   folder I/O is a native-only layer above it.
 - `vts-studio`: one eframe app. Natively: the wizard, the viewer and
-  companion mode. In the browser: the player only (a model by URL, file
+  companion mode, where the character talks (section 5). In the browser: the player only (a model by URL, file
   picker or drop; idle motion, follow-mouse gaze, expressions, the
   lip-sync test). The wizard is behind `cfg(not(target_arch = "wasm32"))`.
 
@@ -535,11 +535,91 @@ Chrome 158, driven over the DevTools protocol from a scratch script:
   --use-angle=vulkan` on the NVIDIA RTX 5070: `BrowserWebGpu`, an
   `Rgba8Unorm` framebuffer, the model drawn as on WebGL2.
 
-## 5. Deferred
+## 5. Talking in companion mode (`vts-studio`, native)
 
-- Talking to the character: the chat runtime (vts-persona's `chat`) with
-  the voice streamed as it is generated and lip-sync driving the puppet,
-  in the viewer and companion mode.
+`vts-studio --companion --project DIR` opens a character project to talk
+to: its model in the transparent companion window (`docs/design/rig.md`
+section 5) with the conversation's bar under it, and the conversation
+itself in vts-live (`docs/design/live.md`): the reply streams from the
+LLM, each sentence is spoken as soon as it is written, and the puppet's
+mouth and face follow what is heard. The project is read, never written
+(`vts_live::Character`: the card, the voice, the model); stages not
+approved are logged, and a project without a voice talks in text.
+
+### 5.1 The window
+
+- **The bar** (62 points under the puppet; the companion window grows by
+  it and is at least 320 points wide): ⚙ (the settings), ■ (stop, while
+  she thinks or speaks) and the text box ("Talk to Luna (Enter)"); Enter
+  sends and keeps the keyboard in the box. Under them the status line: a
+  dot and listening / thinking / speaking, the voice when it is loading or
+  missing, the last reply's time to its first sound, and the last problem
+  (the LLM's error, no sound device; whole on hover).
+- **The subtitle bubble** over the top of the puppet: the reply as far as
+  it has been heard (all of it as text without a voice), `…` while she
+  thinks; it stays 12 s after the reply ends. It takes no clicks, so the
+  puppet stays draggable under it.
+- **Esc** stops her while she thinks or speaks (the audio at once, the LLM
+  stream and the voice; the history keeps what was heard, live.md 3), and
+  closes the settings when they are open; otherwise it leaves companion
+  mode as before. Leaving companion mode stops her and hands the mouth and
+  face back to the viewer (`LipSync::Live` is the viewer's mode while the
+  conversation drives the mouth: its own lip-sync steps aside).
+- **The settings popover** (⚙, over the puppet): the LLM server as the
+  wizard keeps it (address, model with "List models", key variable, or a
+  key typed for the session: the rules of 3.4: never written, only to the
+  server it was given for, none in the clear beyond the local network);
+  "Use" talks through it from the next turn, "Save" keeps the server and
+  the voice device in the user's settings (`wizard.json`, 3.3), never the
+  key and never in the project. The voice: where it runs (auto, the CPU,
+  the GPU in a GPU build) and the Base model (0.6B or 1.7B), "Reload"
+  loads it there (the old model dropped first). The language she speaks
+  (한국어 / 日本語) from the next reply.
+
+Each frame the conversation's snapshot is read (a clone under a lock), the
+due cues applied to the puppet (`vts_live::PuppetDriver`) before its
+update, and the conversation asks for a frame whenever its snapshot
+changes. The voice plays on the default sound device (cpal, at 24 kHz when
+it offers it, live.md 5); a device that fails is opened again on the next
+frame, and without one the replies are timed by a silent output and shown
+as text with a note.
+
+### 5.2 Command line and screenshots
+
+`--companion --project DIR` with `--say TEXT` (repeatable: each turn after
+the last reply), `--audio-out WAV` (the voice to a file instead of the
+speakers) and `--voice-device auto|cpu|gpu` (this session's voice device;
+default the settings'). With `--screenshot`, frames do not count while
+scripted turns wait, the voice loads or she thinks, so the capture shows
+her speaking, the bubble and the status.
+
+```sh
+VTS_STUDIO_CONFIG=wizard.json vts-studio --companion --project workspace/out/integrate/projects/silver \
+    --say "안녕!" --audio-out talk.wav --screenshot talk.png --frames 300
+```
+
+Checked on the laptop with the user's llama.cpp server (Qwen3-VL-8B on the
+GPU) and the voice on the CPU: the bubble showed the first sentence
+(`안녕하세요~`), the status "speaking · first sound 2.1 s", the mouth open
+on the vowel, her face smiling; the WAV held the reply.
+
+### 5.3 Tests
+
+`egui_kittest` on wgpu with a fake LLM and a fake voice (synthetic vowels):
+a typed turn answered aloud (the status, the bubble with the first sentence
+and then the whole reply, the mouth opening past 0.3 while she speaks, the
+record kept, the text box emptied); Esc stopping her (the record cut) and
+staying in companion mode, a second Esc leaving it; the settings popover
+saving the server and device but never the key, a typed key refused for
+another server and over plain http beyond the local network, Esc closing
+it; the window sized for the bar; the flags. Renders go to
+`workspace/out/live/kittest-talk-*.png`.
+
+## 6. Deferred
+
+- Talking to the character in the editor's viewer and in the browser
+  (companion mode talks, section 5); push-to-talk from vts-stt; opening
+  the conversation from the wizard's Finish step.
 - Playing a take while it is generated (the pieces already arrive every
   0.32 s); designing several candidate voices side by side.
 - Downloading missing checkpoints from the wizard.

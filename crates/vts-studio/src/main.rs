@@ -11,6 +11,8 @@
 //! - `companion`: the transparent, always-on-top companion window.
 //! - `wizard` (native): picture → layers → rig → persona → voice, each
 //!   step checked by the user, over a `vts-project` folder.
+//! - `talk` (native): talking to a character project in companion mode
+//!   (vts-live: the reply spoken as it streams, lip-sync, expressions).
 //! - `app`: the eframe app tying them together; `native` (command line,
 //!   `--screenshot` in `screenshot`) and `web` are the entry points.
 
@@ -23,6 +25,8 @@ mod render;
 #[cfg(not(target_arch = "wasm32"))]
 mod screenshot;
 mod state;
+#[cfg(not(target_arch = "wasm32"))]
+mod talk;
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(not(target_arch = "wasm32"))]

@@ -15,7 +15,11 @@ use crate::app::{Startup, StudioApp, display_name};
 use crate::companion::Companion;
 use crate::screenshot::{Outcome, Screenshot};
 use crate::state::Studio;
+use crate::talk::{Talk, TalkOptions};
+use crate::wizard::config::Config;
 use crate::wizard::{self, Wizard};
+use vts_live::Character;
+use vts_persona::Emotion;
 
 /// View a vtuber-studio model and run it as a desktop companion.
 #[derive(Debug, Parser)]
@@ -51,13 +55,30 @@ pub struct Args {
     /// Start in the character creation wizard.
     #[arg(long, conflicts_with_all = ["model", "companion"])]
     pub wizard: bool,
-    /// Open this character project in the wizard.
-    #[arg(long, value_name = "DIR", conflicts_with_all = ["model", "companion"])]
+    /// Open this character project in the wizard; with `--companion`,
+    /// talk to the character in companion mode.
+    #[arg(long, value_name = "DIR", conflicts_with = "model")]
     pub project: Option<PathBuf>,
     /// The wizard step to show: picture, layers, rig, persona, voice or
     /// finish (default: the first one not approved yet).
-    #[arg(long, value_name = "STEP", requires = "project", value_parser = parse_step)]
+    #[arg(long, value_name = "STEP", requires = "project", conflicts_with = "companion", value_parser = parse_step)]
     pub step: Option<wizard::Step>,
+    /// Say this to the character (repeat for more turns, each after the
+    /// last reply): for scripted screenshots.
+    #[arg(long, value_name = "TEXT", requires_all = ["project", "companion"])]
+    pub say: Vec<String>,
+    /// Write the character's voice to this WAV file instead of the
+    /// speakers.
+    #[arg(long, value_name = "WAV", requires_all = ["project", "companion"])]
+    pub audio_out: Option<PathBuf>,
+    /// Where the voice runs this session: auto (the GPU when it has room),
+    /// cpu or gpu (default: the settings' choice).
+    #[arg(long, value_name = "DEVICE", requires_all = ["project", "companion"], value_parser = parse_device)]
+    pub voice_device: Option<vts_voice::DeviceChoice>,
+}
+
+fn parse_device(text: &str) -> Result<vts_voice::DeviceChoice, String> {
+    text.parse()
 }
 
 fn parse_step(text: &str) -> Result<wizard::Step, String> {
@@ -77,7 +98,11 @@ pub fn main() -> anyhow::Result<()> {
         let model = Model::load(path).with_context(|| format!("cannot open {}", path.display()))?;
         studio.load(model, display_name(path)).with_context(|| format!("cannot run {}", path.display()))?;
     }
-    let wizard = if let Some(dir) = &args.project {
+    let talk = match (&args.project, args.companion) {
+        (Some(dir), true) => Some(open_talk(dir, &args, &mut studio)?),
+        _ => None,
+    };
+    let wizard = if let Some(dir) = args.project.as_ref().filter(|_| talk.is_none()) {
         let mut wizard = Wizard::new();
         wizard.open(dir).with_context(|| format!("cannot open the project {}", dir.display()))?;
         if let Some(step) = args.step {
@@ -87,7 +112,8 @@ pub fn main() -> anyhow::Result<()> {
     } else {
         args.wizard.then(Wizard::new)
     };
-    let companion = Companion::new(args.companion);
+    let mut companion = Companion::new(args.companion);
+    companion.chat = talk.is_some();
     let mut viewport = companion.root_viewport(studio.loaded.as_ref().map(|l| l.framing));
     if args.maximized {
         viewport = viewport.with_maximized(true);
@@ -102,7 +128,7 @@ pub fn main() -> anyhow::Result<()> {
     if let Some(screenshot) = &screenshot {
         screenshot.spawn_watchdog();
     }
-    let startup = Startup { studio, companion, screenshot, wizard };
+    let startup = Startup { studio, companion, screenshot, wizard, talk };
     // eframe flattens the app's error into one line; keep it whole.
     let startup_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::default();
     let slot = Arc::clone(&startup_error);
@@ -131,6 +157,27 @@ pub fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Opens a character project to talk to: its model in the viewer's state
+/// (so the companion window fits it before it opens) and the conversation.
+fn open_talk(dir: &std::path::Path, args: &Args, studio: &mut Studio) -> anyhow::Result<Talk> {
+    let character = Character::open(dir).with_context(|| format!("cannot open the project {}", dir.display()))?;
+    for note in &character.notes {
+        log::warn!("{}: {note}", dir.display());
+    }
+    let path = character.model.clone().context("the project has no rigged model yet: rig it in the wizard first")?;
+    let model = Model::load(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    let loaded = studio.load(model, display_name(&path)).with_context(|| format!("cannot run {}", path.display()))?;
+    let expressions =
+        loaded.puppet.rig().model().expressions.iter().filter_map(|e| Emotion::from_expression_id(&e.id)).collect();
+    let options = TalkOptions {
+        audio_out: args.audio_out.clone(),
+        script: args.say.clone(),
+        voice_device: args.voice_device,
+        expressions: Some(expressions),
+    };
+    Talk::open(character, Config::load(), options)
 }
 
 /// eframe's wgpu setup: the device limits vts-render is written against
@@ -229,5 +276,36 @@ mod tests {
         assert!(Args::try_parse_from(["vts-studio", "--project", "p", "--step", "nope"]).is_err());
         assert!(Args::try_parse_from(["vts-studio", "m.vts.json", "--project", "p"]).is_err());
         assert!(Args::try_parse_from(["vts-studio", "--wizard", "--companion"]).is_err());
+    }
+
+    #[test]
+    fn parses_the_talk_flags() {
+        let args = Args::try_parse_from([
+            "vts-studio",
+            "--companion",
+            "--project",
+            "luna",
+            "--say",
+            "안녕!",
+            "--say",
+            "뭐 해?",
+            "--audio-out",
+            "talk.wav",
+            "--voice-device",
+            "cpu",
+        ])
+        .unwrap();
+        assert!(args.companion);
+        assert_eq!(args.say, ["안녕!", "뭐 해?"]);
+        assert_eq!(args.audio_out, Some(PathBuf::from("talk.wav")));
+        assert_eq!(args.voice_device, Some(vts_voice::DeviceChoice::Cpu));
+        assert!(
+            Args::try_parse_from(["vts-studio", "--project", "p", "--say", "hi"]).is_err(),
+            "talk needs --companion"
+        );
+        assert!(Args::try_parse_from(["vts-studio", "--companion", "--project", "p", "--step", "rig"]).is_err());
+        assert!(
+            Args::try_parse_from(["vts-studio", "--companion", "--project", "p", "--voice-device", "tpu"]).is_err()
+        );
     }
 }

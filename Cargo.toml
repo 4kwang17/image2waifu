@@ -17,6 +17,7 @@ vts-render = { path = "crates/vts-render" }
 vts-project = { path = "crates/vts-project" }
 vts-persona = { path = "crates/vts-persona" }
 vts-voice = { path = "crates/vts-voice" }
+vts-live = { path = "crates/vts-live" }
 # Shared external crates. wgpu is exactly the version egui-wgpu 0.37.0 (eframe
 # 0.37.0) depends on, so vts-render and vts-studio share one wgpu; bump the two
 # together.

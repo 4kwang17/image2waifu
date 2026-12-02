@@ -30,6 +30,14 @@ const MIN_WIDTH: f32 = 200.0;
 /// The aspect of a companion window without a model (width : height).
 const EMPTY_ASPECT: Rect = Rect { x: 0.0, y: 0.0, width: 3.0, height: 4.0 };
 
+/// The conversation's bar under the puppet (talk mode), logical points:
+/// the window grows by its height.
+pub const CHAT_BAR: f32 = 62.0;
+
+/// The narrowest a companion window with the conversation's bar gets:
+/// room for the text box beside the buttons.
+const CHAT_MIN_WIDTH: f32 = 320.0;
+
 /// Companion window heights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Size {
@@ -72,6 +80,8 @@ pub enum Action {
 pub struct Companion {
     pub active: bool,
     pub size: Size,
+    /// Whether the window holds the conversation's bar under the puppet.
+    pub chat: bool,
     /// The editor window to restore on leaving.
     editor: Option<EditorWindow>,
     /// Whether the last fit did not know the monitor's size: a window
@@ -94,7 +104,7 @@ struct EditorWindow {
 
 impl Companion {
     pub fn new(active: bool) -> Self {
-        Self { active, size: Size::Medium, editor: None, fitted_blind: false, restoring: false }
+        Self { active, size: Size::Medium, chat: false, editor: None, fitted_blind: false, restoring: false }
     }
 
     /// The root window's builder. The window is always transparent (see the
@@ -120,10 +130,12 @@ impl Companion {
     /// at the chosen height, at least [`MIN_WIDTH`] wide, kept inside the
     /// monitor.
     fn window_size(&self, framing: Option<Rect>, monitor: Option<egui::Vec2>) -> [f32; 2] {
-        let max = monitor.map(|m| [m.x - MONITOR_MARGIN, m.y - MONITOR_MARGIN]);
+        let bar = if self.chat { CHAT_BAR } else { 0.0 };
+        let max = monitor.map(|m| [m.x - MONITOR_MARGIN, m.y - MONITOR_MARGIN - bar]);
         let [width, height] = fit_size(framing.unwrap_or(EMPTY_ASPECT), self.size.height(), max);
         let widest = max.map_or(f32::INFINITY, |[w, _]| w.max(1.0).round());
-        [width.max(MIN_WIDTH.min(widest)), height]
+        let narrowest = if self.chat { CHAT_MIN_WIDTH } else { MIN_WIDTH };
+        [width.max(narrowest.min(widest)), height + bar]
     }
 
     /// Switches the window into companion mode.
@@ -308,6 +320,19 @@ mod tests {
         // 1080p at 150 %: 1280 × 720 points, less than the large height.
         let monitor = egui::vec2(1280.0, 720.0);
         assert_eq!(companion.window_size(None, Some(monitor)), [504.0, 672.0]);
+    }
+
+    #[test]
+    fn the_conversation_bar_adds_its_height_and_a_wider_minimum() {
+        let mut companion = Companion::new(true);
+        companion.chat = true;
+        let framing = Rect { x: 10.0, y: 10.0, width: 300.0, height: 600.0 };
+        assert_eq!(companion.window_size(Some(framing), None), [320.0, 480.0 + CHAT_BAR]);
+        // The bar comes out of the monitor's room, not the puppet's aspect.
+        companion.size = Size::Large;
+        let monitor = egui::vec2(1280.0, 720.0);
+        let [_, height] = companion.window_size(Some(framing), Some(monitor));
+        assert_eq!(height, 720.0 - MONITOR_MARGIN);
     }
 
     #[test]

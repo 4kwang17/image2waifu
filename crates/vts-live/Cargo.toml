@@ -1,0 +1,36 @@
+[package]
+name = "vts-live"
+description = "The live conversation runtime of vtuber-studio: a user turn streams the character's reply from the LLM, speaks it sentence by sentence in the project's voice, and moves the puppet's mouth and face in time with what is heard."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# The voice on an NVIDIA GPU (building needs the CUDA toolkit's nvcc) or an
+# Apple GPU; without either it runs on the CPU (docs/design/voice.md, GPU).
+cuda = ["vts-voice/cuda"]
+metal = ["vts-voice/metal"]
+
+[dependencies]
+# The audio output: the version rodio 0.23 (the wizard's player) already
+# pulls in, so the app links one cpal. ALSA on Linux (which PipeWire and
+# PulseAudio serve), CoreAudio, WASAPI.
+cpal = "0.18.2"
+thiserror = "2.0.21"
+vts-engine.workspace = true
+vts-model.workspace = true
+vts-persona.workspace = true
+vts-project.workspace = true
+vts-rig.workspace = true
+vts-voice.workspace = true
+
+[dev-dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+# Plots of the lip-sync track for a look.
+image = { version = "0.25.9", default-features = false, features = ["png"] }
+
+[lints]
+workspace = true

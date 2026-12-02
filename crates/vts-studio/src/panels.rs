@@ -186,6 +186,10 @@ fn expressions(ui: &mut egui::Ui, loaded: &mut Loaded) {
 }
 
 fn lip_sync(ui: &mut egui::Ui, mode: &mut LipSync, open: &mut f32, rate: &mut f32) {
+    if *mode == LipSync::Live {
+        ui.weak("The conversation moves the mouth.");
+        return;
+    }
     ui.horizontal(|ui| {
         ui.radio_value(mode, LipSync::Off, "Off");
         ui.radio_value(mode, LipSync::Manual, "Slider");

@@ -15,6 +15,8 @@ use crate::render;
 use crate::screenshot::Screenshot;
 use crate::state::{Loaded, Studio, gaze_from_pointer};
 #[cfg(not(target_arch = "wasm32"))]
+use crate::talk::Talk;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::wizard::{self, Wizard};
 
 /// What the app starts with.
@@ -28,6 +30,10 @@ pub struct Startup {
     /// The wizard, when the app starts in it (`--wizard`, `--project`).
     #[cfg(not(target_arch = "wasm32"))]
     pub wizard: Option<Wizard>,
+    /// A conversation with a character project in companion mode
+    /// (`--companion --project`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub talk: Option<Talk>,
     /// A model to fetch at start (`?model=<url>`).
     #[cfg(target_arch = "wasm32")]
     pub model_url: Option<String>,
@@ -51,6 +57,9 @@ pub struct StudioApp {
     /// Whether the wizard, not the viewer, fills the window.
     #[cfg(not(target_arch = "wasm32"))]
     wizard_shown: bool,
+    /// The conversation, shown in companion mode.
+    #[cfg(not(target_arch = "wasm32"))]
+    talk: Option<Talk>,
     /// Model files the browser reads asynchronously (dropped, picked or
     /// fetched) arrive here.
     #[cfg(target_arch = "wasm32")]
@@ -90,9 +99,18 @@ impl StudioApp {
         render::install(render_state);
         #[cfg(not(target_arch = "wasm32"))]
         let wizard_shown = startup.wizard.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut companion = startup.companion;
+        #[cfg(target_arch = "wasm32")]
+        let companion = startup.companion;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(talk) = &startup.talk {
+            talk.set_repaint(&cc.egui_ctx);
+            companion.chat = true;
+        }
         let mut app = Self {
             studio: startup.studio,
-            companion: startup.companion,
+            companion,
             error: None,
             shown_generation: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -101,6 +119,8 @@ impl StudioApp {
             wizard: startup.wizard,
             #[cfg(not(target_arch = "wasm32"))]
             wizard_shown,
+            #[cfg(not(target_arch = "wasm32"))]
+            talk: startup.talk,
             #[cfg(target_arch = "wasm32")]
             incoming: std::sync::mpsc::channel(),
             #[cfg(target_arch = "wasm32")]
@@ -255,10 +275,29 @@ impl StudioApp {
     }
 
     fn companion(&mut self, ui: &mut egui::Ui) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(talk) = &mut self.talk {
+            talk.update();
+            // Esc stops her first; companion mode has it otherwise.
+            talk.take_escape(ui.ctx());
+            egui::Panel::bottom("talk")
+                .frame(egui::Frame::NONE)
+                .exact_size(crate::companion::CHAT_BAR)
+                .show(ui, |ui| talk.bar(ui));
+        }
         let action = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(talk) = &mut self.talk {
+                    let dt = ui.input(|i| i.stable_dt);
+                    talk.drive(&mut self.studio, dt);
+                }
                 let response = puppet_view(&mut self.studio, ui, egui::Sense::click_and_drag());
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(talk) = &mut self.talk {
+                    talk.overlays(ui.ctx(), response.rect);
+                }
                 if self.studio.loaded.is_none() {
                     companion::empty_hint(ui, response.rect, "Drop a .vts.json model here");
                 } else if self.studio.shows_nothing() {
@@ -279,7 +318,13 @@ impl StudioApp {
                 self.companion.size = size;
                 self.companion.fit(ctx, framing);
             }
-            Some(Action::Leave) => self.companion.leave(ctx),
+            Some(Action::Leave) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(talk) = &mut self.talk {
+                    talk.release(&mut self.studio);
+                }
+                self.companion.leave(ctx);
+            }
             Some(Action::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             None => {}
         }
@@ -311,7 +356,8 @@ impl StudioApp {
     /// for it).
     #[cfg(not(target_arch = "wasm32"))]
     fn busy(&self) -> bool {
-        self.wizard_shown && self.wizard.as_ref().is_some_and(Wizard::busy)
+        let talking = self.companion.active && self.talk.as_ref().is_some_and(Talk::screenshot_busy);
+        talking || (self.wizard_shown && self.wizard.as_ref().is_some_and(Wizard::busy))
     }
 }
 
@@ -327,6 +373,18 @@ impl StudioApp {
 
     pub(crate) fn wizard_shown_for_test(&self) -> bool {
         self.wizard_shown
+    }
+
+    pub(crate) fn talk_for_test(&self) -> Option<&Talk> {
+        self.talk.as_ref()
+    }
+
+    pub(crate) fn talk_for_test_mut(&mut self) -> Option<&mut Talk> {
+        self.talk.as_mut()
+    }
+
+    pub(crate) fn companion_for_test(&self) -> &Companion {
+        &self.companion
     }
 }
 
@@ -419,6 +477,10 @@ impl eframe::App for StudioApp {
         if let Some(wizard) = &mut self.wizard {
             wizard.shutdown();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(talk) = self.talk.take() {
+            talk.shutdown();
+        }
     }
 }
 
@@ -484,7 +546,7 @@ mod tests {
         let mut studio = Studio::new(Some(1));
         studio.idle_on_load = false;
         studio.load(model, "small.vts.json").unwrap();
-        let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None };
+        let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None, talk: None };
         let gpu = crate::gpu_setup_lock();
         let mut harness = Harness::builder()
             .with_size(size)
@@ -683,7 +745,7 @@ mod tests {
     fn a_startup_model_that_cannot_be_drawn_fails_the_app() {
         let mut studio = Studio::new(Some(1));
         studio.load(broken_model(), "broken.vts.json").unwrap();
-        let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None };
+        let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None, talk: None };
         let mut failure = None;
         let _gpu = crate::gpu_setup_lock();
         let harness = Harness::builder().wgpu().build_eframe(|cc| {
@@ -694,6 +756,7 @@ mod tests {
                     companion: Companion::new(false),
                     screenshot: None,
                     wizard: None,
+                    talk: None,
                 };
                 StudioApp::new(cc, empty).expect("the app starts without a model")
             })
@@ -801,7 +864,7 @@ mod tests {
         let mut studio = Studio::new(Some(1));
         studio.idle_on_load = false;
         studio.load(model, "sample.vts.json").unwrap();
-        let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None };
+        let startup = Startup { studio, companion: Companion::new(false), screenshot: None, wizard: None, talk: None };
         let gpu = crate::gpu_setup_lock();
         let mut harness = Harness::builder()
             .with_size(egui::vec2(1000.0, 1300.0))

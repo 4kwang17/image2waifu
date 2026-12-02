@@ -17,7 +17,7 @@ mod audio;
 mod card;
 mod command;
 mod common;
-mod config;
+pub(crate) mod config;
 mod finish;
 mod images;
 mod jobs;
@@ -1372,7 +1372,7 @@ fn sync_disk(dir: &mut ProjectDir) -> anyhow::Result<Vec<Stage>> {
 
 /// The server an address names, as `host:port` (the scheme's port when
 /// none is given), for binding a typed key to it.
-fn server(base_url: &str) -> String {
+pub(crate) fn server(base_url: &str) -> String {
     let url = base_url.trim();
     let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -1392,7 +1392,7 @@ fn server(base_url: &str) -> String {
 /// Whether `base_url` is plain http to a machine beyond this one and the
 /// local network (loopback, private and link-local addresses, `.local`
 /// names), where an API key would cross the internet unencrypted.
-fn sends_in_the_clear(base_url: &str) -> bool {
+pub(crate) fn sends_in_the_clear(base_url: &str) -> bool {
     let url = base_url.trim();
     let Some((scheme, _)) = url.split_once("://") else { return true };
     if !scheme.eq_ignore_ascii_case("http") {
@@ -1416,7 +1416,7 @@ fn sends_in_the_clear(base_url: &str) -> bool {
 /// Whether `name` can name an environment variable (or is empty): letters,
 /// digits and `_`, not starting with a digit, at most 64 long. A key pasted
 /// there (with its `-`, or its length) is not.
-fn is_variable_name(name: &str) -> bool {
+pub(crate) fn is_variable_name(name: &str) -> bool {
     let mut chars = name.chars();
     name.len() <= 64
         && chars.next().is_none_or(|first| {

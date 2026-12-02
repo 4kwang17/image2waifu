@@ -56,6 +56,7 @@ fn harness(wizard: Wizard) -> Harness<'static, StudioApp> {
         companion: Companion::new(false),
         screenshot: None,
         wizard: Some(wizard),
+        talk: None,
     };
     // The wizard shows Korean and Japanese text, which the app draws with
     // the system's fonts (eframe's fallback) and the headless harness has

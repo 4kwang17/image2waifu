@@ -66,6 +66,9 @@ pub enum LipSync {
     Manual,
     /// A speech-like oscillator ([`talk_envelope`]).
     Talk,
+    /// The conversation drives the mouth (`vts_live::PuppetDriver`, the
+    /// companion's talk mode): `step` leaves it alone.
+    Live,
 }
 
 /// A model that is loaded and running.
@@ -218,16 +221,19 @@ impl Studio {
         };
         let puppet = &mut loaded.puppet;
         let open = match self.lip_sync {
-            LipSync::Off => None,
-            LipSync::Manual => Some(self.mouth_open),
+            LipSync::Off => Some(None),
+            LipSync::Manual => Some(Some(self.mouth_open)),
             LipSync::Talk => {
                 if dt.is_finite() {
                     self.talk_clock += f64::from(dt.clamp(0.0, vts_engine::MAX_DT));
                 }
-                Some(talk_envelope(self.talk_clock, self.talk_rate))
+                Some(Some(talk_envelope(self.talk_clock, self.talk_rate)))
             }
+            LipSync::Live => None,
         };
-        puppet.set_lip_sync(open);
+        if let Some(open) = open {
+            puppet.set_lip_sync(open);
+        }
         puppet.idle_mut().set_gaze_target(if self.follow_mouse { pointer_gaze } else { None });
         puppet.update(dt);
     }
@@ -237,11 +243,11 @@ impl Studio {
         self.last_change = now;
     }
 
-    /// True while the puppet moves on its own: idle motion or the talk
-    /// oscillator.
+    /// True while the puppet moves on its own: idle motion, the talk
+    /// oscillator or a conversation.
     pub fn animating(&self) -> bool {
         let idle = self.loaded.as_ref().is_some_and(|l| l.puppet.idle_enabled());
-        idle || (self.loaded.is_some() && self.lip_sync == LipSync::Talk)
+        idle || (self.loaded.is_some() && matches!(self.lip_sync, LipSync::Talk | LipSync::Live))
     }
 
     /// Whether to paint another frame: always while animating, else for
@@ -568,6 +574,12 @@ pub(crate) mod tests {
         studio.lip_sync = LipSync::Off;
         studio.step(1.0 / 60.0, None);
         assert_eq!(mouth(&studio), 0.0);
+        // A conversation's mouth is left as it set it.
+        studio.lip_sync = LipSync::Live;
+        studio.loaded.as_mut().unwrap().puppet.set_lip_sync(Some(0.4));
+        studio.step(1.0 / 60.0, None);
+        assert_eq!(mouth(&studio), 0.4);
+        assert!(studio.animating());
     }
 
     #[test]
