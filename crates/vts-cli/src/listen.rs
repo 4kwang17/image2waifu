@@ -2,6 +2,9 @@
 //! Transcribes a WAV file (cut into turns by the voice activity detector
 //! when longer than Whisper's 30 s), or listens to the microphone and
 //! prints each turn as it is heard: always, or push-to-talk with Enter.
+//! Either way a turn passes the listener's checks before it is printed, so
+//! what is printed is what the conversation would hear (`--raw` shows a
+//! file's pieces as Whisper wrote them).
 
 use std::io::BufRead as _;
 use std::path::PathBuf;
@@ -13,8 +16,8 @@ use clap::Args;
 use vts_live::ears::SttDevice;
 use vts_live::{EarSettings, ListenMode};
 use vts_stt::audio::Audio;
-use vts_stt::listener::{Event, Listener, Source};
-use vts_stt::vad::{self, VadConfig};
+use vts_stt::listener::{Discard, Event, Listener, Source};
+use vts_stt::vad;
 
 /// Which recogniser and where it runs (shared with `vts talk`).
 #[derive(Args, Debug, Clone)]
@@ -56,9 +59,15 @@ pub struct ListenArgs {
     /// The language spoken: ko, ja or auto (Korean or Japanese, detected)
     #[arg(long, value_name = "LANG", default_value = "auto")]
     lang: String,
-    /// What the file says: print the character error rate against it
+    /// What the file says: print the character error rate against it (over
+    /// the pieces printed)
     #[arg(long, value_name = "TEXT", requires = "wav")]
     reference: Option<String>,
+    /// Print every piece of the file as Whisper wrote it, without the
+    /// listener's checks (no speech, phrases Whisper invents over noise, low
+    /// confidence)
+    #[arg(long, requires = "wav")]
+    raw: bool,
     /// Push-to-talk on the microphone: Enter starts talking, Enter again
     /// stops
     #[arg(long, conflicts_with = "wav")]
@@ -94,30 +103,48 @@ pub fn run(args: ListenArgs) -> Result<()> {
     let (transcriber, place) = settings.load().map_err(anyhow::Error::msg)?;
     eprintln!("{place} ({:.1} s to load)", started.elapsed().as_secs_f32());
     match &args.wav {
-        Some(wav) => transcribe(transcriber, &settings, wav, args.reference.as_deref()),
+        Some(wav) => transcribe(transcriber, &settings, wav, args.reference.as_deref(), args.raw),
         None => listen(transcriber, &settings, &args),
     }
 }
 
-/// A file: each turn's text, its timings and the model's confidence.
+/// Why a turn was not heard, in a few words.
+fn describe(reason: &Discard) -> String {
+    match reason {
+        Discard::TooShort => "too short to be speech".into(),
+        Discard::Muted => "muted, or she was speaking".into(),
+        Discard::NoSpeech => "no speech".into(),
+        Discard::LowConfidence { text, confidence } => format!("unsure ({confidence:.2}): {text}"),
+        Discard::Phrase { text } => format!("what Whisper writes over noise: {text}"),
+        Discard::Failed { error } => format!("not transcribed: {error}"),
+    }
+}
+
+/// A file: each turn's text, its timings and the model's confidence. A
+/// piece the listener's checks drop (Whisper's "MBC 뉴스 ..." over silence)
+/// is reported on stderr and left out of the CER, unless `raw`.
 fn transcribe(
     transcriber: vts_stt::Transcriber,
     settings: &EarSettings,
     wav: &PathBuf,
     reference: Option<&str>,
+    raw: bool,
 ) -> Result<()> {
-    let options = settings.listener_config().transcribe;
+    let config = settings.listener_config();
     let audio = Audio::read_wav(wav)?.to_16k();
     let pieces: Vec<(f64, Vec<f32>)> = if audio.samples.len() <= vts_stt::mel::CHUNK_SAMPLES {
         vec![(0.0, audio.samples)]
     } else {
-        let vad = VadConfig { end_silence_ms: settings.end_silence_ms, ..VadConfig::default() };
-        vad::split(&audio.samples, &vad).into_iter().map(|s| (s.audio_start, s.samples)).collect()
+        vad::split(&audio.samples, &config.vad).into_iter().map(|s| (s.audio_start, s.samples)).collect()
     };
     let mut text = Vec::new();
     for (start, samples) in pieces {
-        let t = transcriber.transcribe(&samples, &options)?;
-        println!("[{start:6.2} s] [{}] {}", t.language, t.text);
+        let t = transcriber.transcribe(&samples, &config.transcribe)?;
+        let dropped = if raw { None } else { config.judge(&t) };
+        match &dropped {
+            None => println!("[{start:6.2} s] [{}] {}", t.language, t.text),
+            Some(reason) => eprintln!("[{start:6.2} s] dropped: {}", describe(reason)),
+        }
         eprintln!(
             "  {:.2} s of audio: encoder {:.2} s, decoder {:.2} s; confidence {:.2}, no-speech {:.2}{}",
             t.audio_secs,
@@ -127,7 +154,9 @@ fn transcribe(
             t.no_speech_prob,
             if t.no_speech { " (no speech)" } else { "" }
         );
-        text.push(t.text);
+        if dropped.is_none() {
+            text.push(t.text);
+        }
     }
     if let Some(reference) = reference {
         let heard = text.join(" ");
@@ -185,7 +214,9 @@ fn listen(transcriber: vts_stt::Transcriber, settings: &EarSettings, args: &List
                     u.ended_at.elapsed().as_secs_f64()
                 );
             }
-            Ok(Event::Discarded { start, end, reason }) => eprintln!("[{start:6.2}–{end:6.2} s] dropped: {reason:?}"),
+            Ok(Event::Discarded { start, end, reason }) => {
+                eprintln!("[{start:6.2}–{end:6.2} s] dropped: {}", describe(&reason))
+            }
             Ok(Event::Error(e)) => eprintln!("error: {e}"),
             Ok(Event::Finished) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}

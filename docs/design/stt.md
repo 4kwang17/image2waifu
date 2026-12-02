@@ -528,11 +528,17 @@ queue up and none is shed ("Not built yet").
 ## Tools
 
 `vts listen [WAV] [--lang ko|ja|auto] [--stt-model M] [--stt-device D]
-[--reference TEXT] [--ptt] [--input NAME] [--seconds N] [--meter]
+[--reference TEXT] [--raw] [--ptt] [--input NAME] [--seconds N] [--meter]
 [--devices]` (the command line, `crates/vts-cli/src/listen.rs`): a file
 transcribed (with the CER against `--reference`), or the microphone,
-always or push-to-talk with Enter. `vts talk` hears through the live
-runtime's ears (`docs/design/live.md` 8).
+always or push-to-talk with Enter. Each piece of a file passes the
+listener's checks (`ListenerConfig::judge`), so what is printed is what
+the conversation would hear: over 3 s of silence whisper-small writes
+"MBC 뉴스 김지경입니다." (no-speech 0.94), which is now "dropped: no
+speech" on stderr and left out of the CER; `--raw` prints Whisper's text
+unjudged. A file longer than 30 s is cut with the listener's detector
+settings (`--end-silence` clamped to 200 to 5000 ms as there). `vts talk`
+hears through the live runtime's ears (`docs/design/live.md` 8).
 
 `cargo run --release -p vts-stt --example stt --`:
 
@@ -597,7 +603,12 @@ the project's Python environment, `python -I`).
   long-form transcription with conditioning on the previous text (files
   are cut by the detector instead).
 - A test set of real recordings (several speakers, real microphones and
-  rooms), with consent, to rank the models beyond TTS clips.
+  rooms), with consent, to rank the models beyond TTS clips, and to tune
+  the listener's checks (no-speech above 0.6 with confidence below 0.5,
+  `min_confidence` 0.4, the drop phrases), which were set on one TTS
+  speaker: short real answers (네, うん) may fall below them, and a 0.66 s
+  fragment at the end of a 32 s file came through as "오늘은
+  여기까지입니다." at confidence 0.50.
 - Bounded queues: shedding turns that went stale while transcription fell
   behind real time, a time limit on a turn's whole fallback chain, and a
   capture callback that does not allocate (it copies each buffer into a

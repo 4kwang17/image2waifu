@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release -p vts-stt --example stt -- transcribe clip.wav --model small --lang ko
-//! cargo run --release -p vts-stt --example stt -- listen --mic --seconds 20 --lang auto
+//! cargo run --release -p vts-stt --example stt -- listen --seconds 20 --lang auto
 //! cargo run --release -p vts-stt --example stt -- listen --file talk.wav --realtime
 //! cargo run --release -p vts-stt --example stt -- devices
 //! cargo run --release -p vts-stt --example stt -- cer workspace/out/integrate/gpu/cer.json \
@@ -315,7 +315,9 @@ fn cer_run(
     // A clip listed twice (re-measured) is transcribed once.
     let mut seen = std::collections::HashSet::new();
     clips.retain(|c| seen.insert(c.wav.clone()) && c.wav.is_file() && only.is_none_or(|o| o == c.lang));
-    let (t, base) = setup(args, Some("ko"))?;
+    // The default model for the clips' language (kotoba-whisper for
+    // Japanese on a GPU); for both languages, a multilingual one.
+    let (t, base) = setup(args, Some(only.unwrap_or("ko")))?;
     if let Some(dir) = &write_16k {
         std::fs::create_dir_all(dir)?;
     }
