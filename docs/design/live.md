@@ -1,11 +1,15 @@
 # The live conversation runtime
 
 Status: v1, implemented by `vts-live` and used by the desktop companion
-(`vts-studio --companion --project DIR`, `docs/design/app.md` section 5).
-Speech recognition (`vts-stt`) plugs into its input (6.3); until then the
-user types.
+(`vts-studio --companion --project DIR`, `docs/design/app.md` section 5)
+and the terminal (`vts talk`, 8). The user types or speaks: speech
+recognition (`vts-stt`, `docs/design/stt.md`) is the conversation's ears
+(6.3), push-to-talk or always listening, and a spoken turn goes through
+the same pipeline as a typed one.
 
 ```
+mic / WAV ──► ears (Whisper) ──┐ start of speech ──► stop
+                               ▼
 user turn ──► ChatSession ──► LLM stream ──► ReplyParser ──► [smile] ──────────────────────► cues ──► expressions
 (text, lang,   (vts-persona)   (a thread     (vts-persona)   sentences ──► TTS worker              │
  ended at)                      per turn)                    (in order)   (vts-voice, streamed,     │
@@ -40,13 +44,15 @@ comment; `NOTICE` lists them.
 | `lipsync`, `calibrate` | the mouth from the voice's samples; vowel templates measured on the voice (4) |
 | `cues` | mouth frames and expression changes at playout positions; `PuppetDriver` applies them to a `vts_engine::Puppet` (4.4) |
 | `runtime` | `Live`: the conductor's thread, the LLM threads, the TTS worker; `TurnSender` (6) |
+| `ears` | speech recognition as the input: `Ears` (the listener on the microphone or a file, the model loaded off the UI thread), `Bridge` (its events into turns and stops), `ListenMode` (6.3) |
 | `backend` | the `Llm` and `Tts` traits; `Client` (vts-persona) and `VoiceTts` (vts-voice) behind them (6.2) |
 | `device`, `sink` | the sound device (cpal) and the WAV file sink (5) |
 | `character` | a character project's card, voice and model, read without changing it |
 | `clock` | the system clock, and a manual one for tests |
 
-The crate is native only (cpal, threads, ureq); vts-studio depends on it
-behind `cfg(not(target_arch = "wasm32"))`.
+The crate is native only (cpal, threads, ureq, Whisper on candle);
+vts-studio depends on it behind `cfg(not(target_arch = "wasm32"))`. Its
+`cuda` and `metal` features build the voice's and Whisper's GPU kernels.
 
 ## 2. The pipeline (`Conductor`)
 
@@ -192,16 +198,18 @@ which peak is which.
   Base, a soft, breathy young woman) holding 아, 이, 우, 에, 오: the median
   bands of each clip's loud frames, 90 numbers in `lipsync.rs`.
 - **Measured on the voice** (`calibrate`): once the voice is ready and the
-  conversation idle, the TTS worker speaks the five vowels in the voice's
-  language (`아아아아.` ... or `ああああ。` ...), one clip at a time, each
-  abandoned when a turn comes (and spoken again later), and sends the
-  templates to the conductor. They are kept in the user's cache
-  (`vtuber-studio/lipsync/<voice>.txt` in `$XDG_CACHE_HOME` or `~/.cache`,
-  `~/Library/Caches`, `%LOCALAPPDATA%`; `VTS_LIVE_CACHE` names another),
-  named by an FNV-1a hash of the checkpoint, the clip's transcript and its
-  codec frames, so it happens once per voice. On the CPU it takes about a
-  minute of idle time; meanwhile a turn can wait for one prefill (up to
-  about a second). `VoiceSettings::calibrate = false` skips it.
+  conversation idle (no reply under way, and the user neither speaking nor
+  being transcribed: `TurnSender::hearing`), the TTS worker speaks the
+  five vowels in the voice's language (`아아아아.` ... or `ああああ。` ...), one
+  clip at a time, each abandoned when a turn comes (and spoken again
+  later), and sends the templates to the conductor. They are kept in the
+  user's cache (`vtuber-studio/lipsync/<voice>.txt` in `$XDG_CACHE_HOME`
+  or `~/.cache`, `~/Library/Caches`, `%LOCALAPPDATA%`; `VTS_LIVE_CACHE`
+  names another), named by an FNV-1a hash of the checkpoint, the clip's
+  transcript and its codec frames, so it happens once per voice. On the
+  CPU it takes about a minute of idle time; meanwhile a turn can wait for
+  one prefill (up to about a second). `VoiceSettings::calibrate = false`
+  skips it.
 - **Synthetic** (`VowelProfile::synthetic`): pulse trains at 260 Hz through
   resonators at the formant table (a 880/1450, i 340/2800, u 390/1350,
   e 530/2350, o 500/950 Hz): a fallback with the right mouth shapes.
@@ -315,15 +323,53 @@ Dropping it stops the threads (a voice still loading finishes on its own).
   approved card that a later rule catches still talks, with a note), its
   voice profile and model path; stages not approved are notes.
 
-### 6.3 Speech recognition's input
+### 6.3 The ears (speech recognition's input)
 
-`Live::turns()` gives a `TurnSender` (cloneable, any thread): speech
-recognition calls `interrupt()` when the user starts speaking (vts-stt's
-`SpeechStarted`: the voice stops at once) and `user_turn(text, language,
-ended_at)` with the transcript (`Utterance`), the end of speech as
-`ended_at` so the latencies count from it. The snapshot's phase tells the
-recogniser when the character speaks (`ListenerHandle::set_speaking`), for
-echo suppression.
+`Ears::start(live.turns(), EarSettings, source)` loads Whisper on a thread
+of its own (`EarSettings::load`: the model named, a repository id or a
+directory, else `ModelId::default_for`, whisper-small on the CPU; the
+CPU by default, the GPU being the chat model's and the voice's), so the
+UI never waits for it, and runs a vts-stt `Listener` on the source: the
+microphone (`Source::Microphone`) or a WAV file (`Source::File`, at the
+pace of real time: how the end-to-end run asks its questions, 7).
+`Ears::listen(source)` replaces the source; the model passes from one
+listener to the next, and a source that cannot open (no microphone, a
+bad file) hands it back (`Listener::try_start`). The bridge
+(`ears::Bridge`, tested with synthetic events) carries the listener's
+events to the conversation:
+
+| listener event | the conversation |
+|---|---|
+| `SpeechStarted` | `TurnSender::interrupt()`: she stops; a reply still being thought of is cancelled, and the next turn joins this one (3) |
+| `Utterance { text, language, ended_at }` | `TurnSender::user_turn(text, language, ended_at)`: the same pipeline as a typed turn. The language (Korean or Japanese, detected per turn unless fixed) switches her reply's (2); the latencies count from the end of speech |
+| `SpeechEnded`, `Discarded`, `Error`, `Finished` | the ears' snapshot: transcribing, why a turn was dropped (a cough, no words, unsure), errors, the source done |
+
+How it listens (`ListenMode`); in every mode `Ears::press` (the
+companion's F2 or 🎤, an empty line in `vts talk`) stops her at once:
+
+- **Push-to-talk** (the default): only what is said while the key is
+  held is heard (and 200 ms after the release); the press opens the
+  microphone even while she speaks, so the key is barge-in. No echo, no
+  stray turns.
+- **Continuous, half-duplex**: always listening, but deaf while the
+  phase is `Speaking` and for the 300 ms echo tail after it
+  (`ListenerHandle::set_speaking`, checked every 10 ms), so her voice from
+  the speakers is not taken for the user's. Speaking cannot stop her; the
+  key can. A start of speech while she is still thinking cancels the
+  reply (the user went on after a pause) and the two phrases become one
+  turn.
+- **Headphones, full-duplex**: always listening, also while she speaks:
+  speaking stops her (barge-in by voice). Only with headphones or a
+  microphone with echo cancellation: through speakers she hears herself
+  and stops (stt.md, "Echo").
+
+`Ears::snapshot` (loading, ready with the model and its device, or
+failed; hearing; transcribing; the input level; the last turn heard; why
+the last one was dropped) and `Ears::heard` (every turn with its
+confidence, its transcription time and its delay after the end of speech)
+are for the UI and the reports; `Ears::set_notify` wakes the UI when more
+than the level changes. `TurnSender::phase` tells the bridge when she
+speaks.
 
 ## 7. The GPU memory budget
 
@@ -337,10 +383,10 @@ session): auto takes the GPU only when the checkpoint fits in what is free
 
 | setup | GPU memory | voice | notes |
 |---|---|---|---|
-| 8B LLM on the GPU, voice on the CPU | 7.2 GB (LLM) | 0.6B f32 on the CPU: RTF 1.2 to 1.3 measured here, 2.1 to 2.3 with two builds running | measured end to end (below): first sound 1.3 to 1.5 s; each sentence is held back so it plays whole, with gaps between sentences |
-| small local LLM and the voice on the GPU | LLM + 2.6 GB | 0.6B bf16: RTF 0.19, first audio 0.07 s after the call (voice.md) | e.g. a 2 to 4B model in `Q4_K_M` (the chat needs no vision); not measured end to end here (the GPU was taken) |
-| cloud LLM, the voice on the GPU | 2.6 GB (4.6 GB for 1.7B) | as above | the key from an environment variable or typed for the session, never in the project |
-| no GPU | — | 0.6B on the CPU | the LLM on another machine or a cloud provider |
+| 8B LLM on the GPU, voice and Whisper on the CPU | 7.2 GB (LLM) | 0.6B f32 on the CPU: RTF 1.2 to 1.3 measured here, 2.1 to 2.3 with two builds running | measured end to end (below): first sound 1.3 to 1.5 s after a typed turn; each sentence is held back so it plays whole, with gaps between sentences. Spoken turns add 2.6 s (whisper-small on the CPU) |
+| **small local LLM and the voice on the GPU, Whisper on the CPU** (recommended on an 8 GB card for talking) | 7.3 GB at the peak (2B LLM 4.2 to 4.6 GB + voice 2.6 GB) | 0.6B bf16: RTF 0.33, no gaps | measured end to end (setup C below): first sound 3.2 to 4.2 s after the end of speech, of which 2.6 s is the transcript. A 2 to 4B model in `Q4_K_M` under llama.cpp takes less memory than the transformers server measured here (the chat needs no vision); Whisper on the GPU as well ran out of memory |
+| cloud LLM, the voice and Whisper on the GPU | 2.6 GB + 0.6 to 1.8 GB (small or turbo, f16) | as above | Whisper turbo on the GPU has the text 1 s after the end of speech (setup B); the key from an environment variable or typed for the session, never in the project |
+| no GPU | — | 0.6B on the CPU | the LLM on another machine or a cloud provider; a 2B model under transformers on this CPU took 15 s to its first token (setup B), far too slow |
 
 **End to end** (`tests/e2e.rs`, `VTS_TEST_LIVE=1`; the sample project, the
 user's llama.cpp server with Qwen3-VL-8B on the RTX 5070 Laptop, the 0.6B
@@ -361,11 +407,74 @@ The first token comes at once (the 8B model on the GPU, a warm cache); the
 first audio is the first sentence plus about 0.7 s of the voice's prefill
 and first piece on the CPU; the hold adds 0.4 s at an RTF of 1.2. What is
 left is the gap between sentences while the next one's prefill runs. The
-voice on the GPU (RTF 0.19, first audio 0.07 s after its call) removes
-both, beside a small or cloud LLM.
+voice on the GPU (RTF 0.33 in the run below) removes both, beside a small
+or cloud LLM.
+
+**Spoken end to end** (`vts talk --hear`, 8; the integration run). Two
+questions spoken by a designed male voice (not the character's: `vts voice
+design`, then `vts voice say` with 0.6B Base), 2.4 s each, padded with
+0.5 s of silence before and 1.5 s after as a microphone turn would be:
+`요즘 밤하늘에서 제일 좋아하는 별이 뭐야?` and
+`今日はどんな一日だったか教えてくれる？`. Each is read at the pace of real
+time through the ears (half-duplex) into the silver project's
+conversation; the reply goes to a WAV file with the lip-sync and
+expression timeline logged every 10 ms and a report per turn. The
+user's llama.cpp server was not running, so the LLM was our own small
+server (Qwen3-VL-2B-Instruct in bf16 under transformers, the project's
+`vl_server.py`); the GPU also held the user's game for part of the run.
+Seconds after the end of speech:
+
+| setup | turn | heard (CER) | transcript | first token | first audio | first sound | voice RTF | gaps | mouth ~ audio r (lag) |
+|---|---|---|---|---|---|---|---|---|---|
+| A: 2B LLM on the GPU; voice 0.6B f32 and whisper-small f32 on the CPU | ko | exact (0) | 2.56 | 2.74 | 3.62 | 4.04 | 1.28 | 4.6 s | 0.88 (0 ms) |
+| | ja | exact (0) | 2.62 | 2.87 | 3.79 | 4.20 | 1.30 | 4.2 s | 0.90 (−10 ms) |
+| B: 2B LLM on the CPU; voice bf16 and whisper-large-v3-turbo f16 on the GPU | ko | exact (0) | 1.13 | 17.17 | 25.02 | 25.03 | 0.32 | 59 s | 0.92 (−10 ms) |
+| | ja | exact (0) | 0.95 | 15.45 | 19.13 | 19.13 | 0.34 | 57 s | 0.93 (−10 ms) |
+| C: 2B LLM and voice bf16 on the GPU; whisper-small f32 on the CPU | ko | exact (0) | 2.55 | 3.84 | 4.24 | 4.24 | 0.34 | 0 | 0.86 (−10 ms) |
+| | ja | exact (0) | 2.58 | 2.85 | 3.20 | 3.21 | 0.33 | 0 | 0.85 (−20 ms) |
+
+- **The transcript** is the 600 ms end-of-turn silence plus Whisper:
+  small on the CPU 1.95 to 2.0 s, turbo on the GPU 0.35 to 0.53 s. In the
+  first runs the voice measured its vowels (4.2) while the user spoke and
+  took the processor from Whisper: 2.6 to 2.8 s of transcription, the
+  transcript at 3.2 to 3.4 s and the first sound at 5.2 to 5.4 s in setup
+  A. The ears now tell the conversation while the user speaks or is
+  transcribed (`TurnSender::hearing`), and that background work waits.
+- **The LLM** decides the rest: on the GPU its first token came 0.2 to
+  1.3 s after the transcript; under transformers on the CPU, 14 to 16 s,
+  and it then wrote slower than she speaks (57 to 59 s of gaps). A 2B
+  model asked for Japanese wrote many sentences in Korean anyway; each
+  sentence is now spoken in the language its letters are in
+  (`script_language`: Hangul Korean, kana Japanese, else the session's),
+  not garbled in the session's. The 8B model keeps to the language.
+- **The mouth moves with the audio**: the lip-sync's opening against the
+  audio's level (20 ms RMS in dBFS) over each reply has a Pearson r of
+  0.85 to 0.93, best at a lag of 0 to 20 ms, and the mouth is open in 96
+  to 100 % of the voiced 10 ms frames (the puppet's own `ParamMouthOpenY`,
+  after its 20 ms follow: r 0.82 to 0.92). Expressions came where their
+  sentences started, e.g. smile, laugh at the second sentence, rest at the
+  end (C, Korean), and smile, neutral, rest (C, Japanese).
+- Files: `workspace/out/integrate4/{a,b,c}.{wav,tsv,json,log}` (the reply
+  as heard, the timeline, the report, the console), the questions
+  `q_ko.wav`, `q_ja.wav` with their text in `.txt`.
 
 ## 8. Tools and tests
 
+- `vts talk --project DIR [--listen off|ptt|continuous|headphones]
+  [--hear WAV ...] [--say TEXT ...] [--barge-after S] [-o OUT.wav |
+  --volume X] [--voice-device D] [--base 0.6b|1.7b] [--no-voice]
+  [--lang ko|ja] [--stt-model M] [--stt-device D] [--timeline TSV]
+  [--report JSON]` (`crates/vts-cli/src/talk/`): the conversation in the
+  terminal, typed or spoken (push-to-talk with an empty line, or always
+  listening), her voice to the speakers or a WAV file; the LLM from the
+  same flags and `VTS_LLM_*` variables as `vts persona`. Scripted runs
+  (`--hear` files, then `--say` lines) end after the last reply;
+  `--timeline` logs every 10 ms the position heard, the phase, the turn,
+  the lip-sync frame's opening, the puppet's mouth (the project's model
+  driven as the companion drives it), the vowel, the expression and the
+  cues; `--report` writes per turn what was heard and its CER (against
+  `FILE.txt` beside `FILE.wav`), the reply, the latencies from the end of
+  speech, and the mouth against the audio (7).
 - `cargo run --release -p vts-live --example talk -- --project DIR
   [--wav OUT.wav | --speakers [--volume 0.5]] [--device auto|cpu|gpu]
   [--base 0.6b|1.7b] [--no-voice] [--lang ko|ja] [--say TEXT ...
@@ -391,8 +500,14 @@ both, beside a small or cloud LLM.
   slow voice held back); the threads with a fake LLM, a fake voice and a
   silent real-time output (order and latencies, barge-in stopping the
   audio, the LLM and the voice, a stop from another thread, no LLM); the
-  sample project opened; with the sample audio present, the lip-sync on
-  real sentences (and plots); with `VTS_TEST_VOICE=1`, the real voice
+  sample project opened; the ears' bridge with synthetic listener events
+  (a turn heard becomes a user turn timed from the end of speech,
+  half-duplex deaf only while she speaks, speaking stopping her with
+  headphones, a Japanese turn switching her language, coughs, unsure and
+  failed transcriptions answering their turns, a missing model failing to
+  load); with `VTS_TEST_EARS=1`, whisper-small hearing a real clip
+  through `Ears` and the reply following; with the sample audio present,
+  the lip-sync on real sentences (and plots); with `VTS_TEST_VOICE=1`, the real voice
   holding the five vowels in Korean and Japanese (4.2); with
   `VTS_TEST_LIVE=1`, the end-to-end run (7); with `VTS_TEST_AUDIO=1`, 0.3 s
   of a quiet tone on the default sound device (on the laptop: PipeWire
@@ -404,15 +519,18 @@ both, beside a small or cloud LLM.
 
 ## 9. Deferred
 
-- Voice activity from the microphone (vts-stt) wired to `interrupt` and
-  `user_turn`, and the companion's push-to-talk (the integration step).
-- Echo: the character's own voice reaching a microphone; the recogniser
-  is told when she speaks, nothing subtracts her audio yet.
+- Echo cancellation: in half-duplex the recogniser is deaf while she
+  speaks, and only headphones allow barge-in by voice; nothing subtracts
+  her audio from the microphone yet (stt.md, "Echo").
+- An end-of-turn judgement from the text: a pause mid-sentence ends the
+  turn (600 ms), and a start of speech while she thinks cancels the reply
+  and joins the phrases, which costs the LLM's work so far.
 - A web build: the browser needs a fetch LLM transport (persona.md 6), an
   AudioWorklet output and the voice in wasm or on a server.
 - Streaming TTS across sentences (one prompt per reply instead of per
   sentence) and a voice that runs ahead in parallel with the LLM's
-  prefill; a GPU voice measured end to end beside a small LLM.
+  prefill; the recommended setup (an 8B LLM under llama.cpp) measured with
+  spoken turns, and a small LLM under llama.cpp beside the GPU voice.
 - Underruns are measured (gaps) but not hidden beyond holding a sentence's
   start: no time-stretching, and a slow voice still stops between
   sentences while the next one's prefill runs.
@@ -420,6 +538,8 @@ both, beside a small or cloud LLM.
   interrupted reply's text but not that it was interrupted.
 - Calibration per speaking rate and a check of the measured templates
   against more voices (a man's voice, a child's); the default templates
-  are one voice's.
+  are one voice's. The measurement runs while the conversation is idle
+  and the user silent, so short scripted runs never finish it (each
+  starts over).
 - A cancelled LLM thread waiting for a slow first token lingers until it
   comes or the stream's idle timeout (60 s in the companion).

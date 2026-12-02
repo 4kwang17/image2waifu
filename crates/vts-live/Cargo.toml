@@ -9,9 +9,10 @@ license.workspace = true
 [features]
 default = []
 # The voice on an NVIDIA GPU (building needs the CUDA toolkit's nvcc) or an
-# Apple GPU; without either it runs on the CPU (docs/design/voice.md, GPU).
-cuda = ["vts-voice/cuda"]
-metal = ["vts-voice/metal"]
+# Apple GPU, and Whisper there when asked; without either they run on the
+# CPU (docs/design/voice.md, GPU; docs/design/stt.md).
+cuda = ["vts-voice/cuda", "vts-stt/cuda"]
+metal = ["vts-voice/metal", "vts-stt/metal"]
 
 [dependencies]
 # The audio output: the version rodio 0.23 (the wizard's player) already
@@ -24,6 +25,8 @@ vts-model.workspace = true
 vts-persona.workspace = true
 vts-project.workspace = true
 vts-rig.workspace = true
+# The ears: Whisper, the voice activity detector and the microphone.
+vts-stt.workspace = true
 vts-voice.workspace = true
 
 [dev-dependencies]

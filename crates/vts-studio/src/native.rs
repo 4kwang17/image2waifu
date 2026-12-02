@@ -75,6 +75,16 @@ pub struct Args {
     /// cpu or gpu (default: the settings' choice).
     #[arg(long, value_name = "DEVICE", requires_all = ["project", "companion"], value_parser = parse_device)]
     pub voice_device: Option<vts_voice::DeviceChoice>,
+    /// How she listens this session: off, ptt (hold F2 or the button),
+    /// continuous (deaf while she speaks) or headphones (speaking stops
+    /// her) (default: the settings' choice, push-to-talk).
+    #[arg(long, value_name = "MODE", requires_all = ["project", "companion"])]
+    pub listen: Option<vts_live::Listening>,
+    /// Hear this WAV file as a spoken turn (repeat for more, each after the
+    /// last reply, before any --say): for scripted screenshots; the
+    /// microphone stays closed.
+    #[arg(long, value_name = "WAV", requires_all = ["project", "companion"])]
+    pub hear: Vec<PathBuf>,
 }
 
 fn parse_device(text: &str) -> Result<vts_voice::DeviceChoice, String> {
@@ -176,6 +186,8 @@ fn open_talk(dir: &std::path::Path, args: &Args, studio: &mut Studio) -> anyhow:
         script: args.say.clone(),
         voice_device: args.voice_device,
         expressions: Some(expressions),
+        listen: args.listen.map(|l| l.0),
+        hear: args.hear.clone(),
     };
     Talk::open(character, Config::load(), options)
 }
@@ -293,9 +305,19 @@ mod tests {
             "talk.wav",
             "--voice-device",
             "cpu",
+            "--listen",
+            "continuous",
+            "--hear",
+            "question.wav",
         ])
         .unwrap();
         assert!(args.companion);
+        assert_eq!(args.listen, Some(vts_live::Listening(Some(vts_live::ListenMode::HalfDuplex))));
+        assert_eq!(args.hear, [PathBuf::from("question.wav")]);
+        let off = Args::try_parse_from(["vts-studio", "--companion", "--project", "p", "--listen", "off"]).unwrap();
+        assert_eq!(off.listen, Some(vts_live::Listening(None)));
+        assert!(Args::try_parse_from(["vts-studio", "--companion", "--project", "p", "--listen", "loud"]).is_err());
+        assert!(Args::try_parse_from(["vts-studio", "--project", "p", "--hear", "q.wav"]).is_err());
         assert_eq!(args.say, ["안녕!", "뭐 해?"]);
         assert_eq!(args.audio_out, Some(PathBuf::from("talk.wav")));
         assert_eq!(args.voice_device, Some(vts_voice::DeviceChoice::Cpu));

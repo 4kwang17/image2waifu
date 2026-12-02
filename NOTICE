@@ -160,6 +160,11 @@ header comment:
 - crates/vts-live/src/lipsync.rs
   (packages/pipelines-audio/src/level.ts,
   packages/model-driver-lipsync/src/shared/wlipsync/vowel-driver.ts)
+- crates/vts-live/src/ears.rs
+  (packages/core-agent/src/voice/policy/rules.ts and
+  packages/core-agent/src/voice/input/attempt.ts: a speech onset
+  interrupts the turns under way; packages/stage-ui/src/stores/voice.ts:
+  the echo gate)
 - crates/vts-stt/src/vad.rs
   (packages/stage-ui/src/workers/vad/vad.ts: pre-roll, minimum speech,
   end-of-turn silence, speech start and cancel)

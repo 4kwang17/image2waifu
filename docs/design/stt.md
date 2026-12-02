@@ -29,8 +29,9 @@ CER is over the voice stage's 24 valid clips (18 Korean, 6 Japanese,
 "Accuracy" below); the real-time factor is computing time over audio time
 on the development laptop's CPU (Core Ultra 7 255HX, 20 threads) while two
 other agents compiled (load average 9 to 12), so an idle machine is faster.
-The GPU was held by the user's language model server for the whole
-session, so no GPU numbers are measured yet ("Devices and precision").
+On the GPU (RTX 5070 Laptop, f16) both run in well under half a second
+per utterance with the same tokens as on the CPU ("Devices and
+precision").
 
 **Defaults** (`ModelId::preference`): on the CPU, whisper-small for both
 languages: the large encoders cost 8 to 13 s per utterance whatever its
@@ -65,7 +66,10 @@ its CER equals the others').
   `audio::Resampler` (streaming).
 - `vad::{Vad, VadConfig, Segmenter, Mode, Segment, SegmentEvent, split}`.
 - `listener::{Listener, ListenerConfig, ListenerHandle, Source, Event,
-  Utterance, Discard}`.
+  Utterance, Discard, NotStarted}`; `Listener::try_start` hands the
+  transcriber back when the source cannot open, so the live runtime's ears
+  (`docs/design/live.md` 6.3) can try another source without loading the
+  model again.
 - `mic::{open, input_devices}` (the default `mic` feature).
 - `cer::{normalise, distance, cer}`.
 - `DeviceChoice` (`cpu`, the default; `auto`; `cuda:N`; `metal`),
@@ -264,13 +268,29 @@ with the chat model and the voice. `--features cuda` (and `metal`) builds
 candle's GPU kernels; `DeviceChoice::Auto` takes the GPU when it has 2.5 GB
 free, else the CPU. On a GPU the default precision is f16, the precision
 the checkpoints are published in (turbo is stored in f16, kotoba in bf16),
-with the softmax in f32. Not measured: the user's llama.cpp server held
-7.2 of the RTX 5070 Laptop's 8 GB the whole session, and the project rule
-is to leave it alone and run speech on the CPU, so the GPU path is built
-(`cargo check -p vts-stt --features cuda`) but its speed and its f16
-transcripts against f32 are unverified. `stt cer --device cuda --dtype f16`
-and `--dtype f32` are the comparison to run.
+with the softmax in f32.
 
+Measured on the RTX 5070 Laptop (8 GB; the integration run, with a small
+LLM holding 4.2 GB of it) over the same clips (`stt cer --device cuda`):
+
+| model, GPU f16 | Korean CER (18, exact) | Japanese CER (6) | tokens as on the CPU in f32 | encoder (mean, max) | decoder per clip |
+|---|---|---|---|---|---|
+| whisper-small | 0.063 (2) | 0.100 | 19 / 20 distinct clips | 0.06 s, 0.26 s | 0.07 s |
+| whisper-large-v3-turbo | 0.005 (15) | 0.110 | 20 / 20 | 0.23 s, 0.42 s | 0.04 s |
+
+f16 loses nothing measurable here: the CERs are the CPU's to the third
+decimal, and turbo's token sequences are the f32 ones on every clip. The
+whole 216.6 s of clips took 7.6 s with turbo (RTF 0.035) and 4.1 s with
+small (RTF 0.019), against 8.5 to 13 s per utterance for turbo's encoder on
+the CPU. turbo in f32 did not fit beside that LLM (out of memory); f32 is
+the CPU's precision anyway. Through the live runtime, with Whisper on the
+GPU the text came 0.95 to 1.13 s after the end of speech (600 ms of it the
+end-of-turn silence), against 2.55 to 2.62 s with small on the CPU
+(`docs/design/live.md` 7). Memory is the limit on an 8 GB card: with a 2B
+LLM (4.2 to 4.6 GB under transformers) and the voice in bf16 (2.6 GB),
+whisper-small's activations ran out of memory in the middle of a turn
+(that turn is `Discarded { Failed }`, and listening goes on), so beside
+both the recogniser stays on the CPU.
 ## Audio input
 
 - **Files**: `Audio::read_wav` (`hound`) reads 8 to 32-bit integer and
@@ -407,8 +427,19 @@ speech on the wall clock (the live runtime counts its latencies from it,
 - **LowConfidence**: confidence below 0.4 (`min_confidence`; `None` keeps
   everything). Real turns on the clips scored 0.72 to 0.97; the one false
   start in the microphone check scored 0.38.
+- **Failed**: the transcription itself failed (out of GPU memory, a model
+  error). Every `SpeechEnded` is answered by an `Utterance` or a
+  `Discarded`, so a caller counting turns in transcription never waits
+  for one that will not come.
 
 ## Tools
+
+`vts listen [WAV] [--lang ko|ja|auto] [--stt-model M] [--stt-device D]
+[--reference TEXT] [--ptt] [--input NAME] [--seconds N] [--meter]
+[--devices]` (the command line, `crates/vts-cli/src/listen.rs`): a file
+transcribed (with the CER against `--reference`), or the microphone,
+always or push-to-talk with Enter. `vts talk` hears through the live
+runtime's ears (`docs/design/live.md` 8).
 
 `cargo run --release -p vts-stt --example stt --`:
 
@@ -444,8 +475,8 @@ the project's Python environment, `python -I`).
 
 ## Not built yet
 
-- GPU measurements (speed, memory, f16 against f32 transcripts): the GPU
-  was taken; see "Devices and precision".
+- kotoba-whisper-v2.0 on the GPU (only small and turbo were measured
+  there), and GPU numbers on other cards.
 - Silero VAD on candle (its weights are an ONNX or TorchScript graph with an
   LSTM, not a safetensors checkpoint), and an end-of-turn judgement from
   the text (a sentence that ends in て or 고 is probably not finished).

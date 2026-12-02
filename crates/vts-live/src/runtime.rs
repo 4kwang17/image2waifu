@@ -18,7 +18,7 @@ use crate::backend::{Llm, Tts, TtsFactory};
 use crate::calibrate;
 use crate::clock::Clock;
 use crate::conductor::{
-    Conductor, ConductorOptions, Effect, Event, Snapshot, SpeechJob, Turn, TurnId, TurnRecord, VoiceState,
+    Conductor, ConductorOptions, Effect, Event, Phase, Snapshot, SpeechJob, Turn, TurnId, TurnRecord, VoiceState,
 };
 use crate::cues::{Cues, SharedCues};
 use crate::lipsync::VowelProfile;
@@ -30,6 +30,8 @@ const TICK: Duration = Duration::from_millis(5);
 
 enum Message {
     Event(Event),
+    /// The user is speaking or being transcribed (background work waits).
+    Hearing(bool),
     SetLlm(Option<Arc<dyn Llm>>),
     Notify(Option<Box<dyn Fn() + Send>>),
     Quit,
@@ -71,6 +73,7 @@ pub struct Live {
 pub struct TurnSender {
     messages: Sender<Message>,
     clock: Arc<dyn Clock>,
+    shared: Arc<Shared>,
 }
 
 impl TurnSender {
@@ -84,6 +87,19 @@ impl TurnSender {
     /// Stops the reply now.
     pub fn interrupt(&self) {
         let _ = self.messages.send(Message::Event(Event::Stop));
+    }
+
+    /// The user is speaking, or what was said is being transcribed: the
+    /// voice's background work (measuring its vowels) waits, so it takes no
+    /// processor from the recogniser and holds up no reply.
+    pub fn hearing(&self, active: bool) {
+        let _ = self.messages.send(Message::Hearing(active));
+    }
+
+    /// What the character is doing now (speech recognition stops listening
+    /// while she speaks: [`Phase::Speaking`]).
+    pub fn phase(&self) -> Phase {
+        self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).phase
     }
 }
 
@@ -142,6 +158,7 @@ impl Live {
                 shared: shared.clone(),
                 published: None,
                 records: 0,
+                hearing: false,
             };
             std::thread::Builder::new().name("vts-live conductor".into()).spawn(move || state.run(inbox)).ok()
         };
@@ -150,7 +167,7 @@ impl Live {
 
     /// A handle for speech recognition (or any other source of turns).
     pub fn turns(&self) -> TurnSender {
-        TurnSender { messages: self.messages.clone(), clock: self.clock.clone() }
+        TurnSender { messages: self.messages.clone(), clock: self.clock.clone(), shared: self.shared.clone() }
     }
 
     /// The user said `text` (typed: it ended now).
@@ -265,6 +282,8 @@ struct Runner {
     shared: Arc<Shared>,
     published: Option<Snapshot>,
     records: usize,
+    /// The user is speaking or being transcribed.
+    hearing: bool,
 }
 
 impl Runner {
@@ -274,6 +293,7 @@ impl Runner {
             let mut effects = Vec::new();
             match inbox.recv_timeout(wait) {
                 Ok(Message::Event(event)) => effects = self.conductor.handle(event, self.clock.now()),
+                Ok(Message::Hearing(active)) => self.hearing = active,
                 Ok(Message::SetLlm(llm)) => self.llm = llm,
                 Ok(Message::Notify(notify)) => self.notify = notify,
                 Ok(Message::Quit) | Err(RecvTimeoutError::Disconnected) => break,
@@ -283,7 +303,7 @@ impl Runner {
             for effect in effects {
                 self.execute(effect);
             }
-            self.flags.idle.store(!self.conductor.busy(), Ordering::SeqCst);
+            self.flags.idle.store(!self.conductor.busy() && !self.hearing, Ordering::SeqCst);
             self.publish();
         }
         for cancel in self.cancels.values() {

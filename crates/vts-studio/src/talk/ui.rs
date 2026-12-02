@@ -1,13 +1,17 @@
 //! The conversation's widgets in the companion window: the bar under the
-//! puppet (the text box, stop, settings and the status line), the reply's
-//! subtitle bubble over the puppet, and the settings popover.
+//! puppet (the text box, stop, push-to-talk, settings and the status
+//! line), the reply's subtitle bubble over the puppet, and the settings
+//! popover.
 
 use eframe::egui;
-use vts_live::{Phase, VoiceState};
+use vts_live::{EarState, ListenMode, Phase, VoiceState};
 use vts_persona::Language;
 use vts_voice::{Checkpoint, DeviceChoice};
 
 use super::Talk;
+
+/// Held, the microphone is open (with the window focused).
+const PUSH_TO_TALK: egui::Key = egui::Key::F2;
 
 /// The status dot's colour.
 fn phase_colour(phase: Phase) -> egui::Color32 {
@@ -59,6 +63,14 @@ impl Talk {
                 if stop.clicked() {
                     self.interrupt();
                 }
+                if self.listening() {
+                    // Held, not clicked: press, speak, let go.
+                    let mic = ui
+                        .add(egui::Button::new("🎤").selected(self.held).sense(egui::Sense::click_and_drag()))
+                        .on_hover_text("Hold to talk (or hold F2); a press stops her");
+                    let key = ui.input(|i| i.key_down(PUSH_TO_TALK));
+                    self.push_to_talk(mic.is_pointer_button_down_on() || key);
+                }
                 let hint = format!("Talk to {} (Enter)", self.name());
                 let edit = egui::TextEdit::singleline(&mut self.input)
                     .id_salt("talk-input")
@@ -87,17 +99,26 @@ impl Talk {
                     VoiceState::Off => parts.push("text only".to_owned()),
                     VoiceState::Ready(_) => {}
                 }
+                if let Some(ears) = self.ears_status() {
+                    parts.push(ears);
+                }
                 if let Some(sound) = self.snapshot.latencies.and_then(|l| l.first_sound) {
                     parts.push(format!("first sound {sound:.1} s"));
                 }
-                let error = self.snapshot.error.clone().or_else(|| self.message.clone());
+                let ear_error = match &self.ear.state {
+                    EarState::Failed(e) => Some(format!("Speech recognition: {e}")),
+                    _ => self.ear.error.clone(),
+                };
+                let error = self.snapshot.error.clone().or(ear_error).or_else(|| self.message.clone());
                 let detail = parts.join(" · ");
                 if !detail.is_empty() {
                     ui.label(egui::RichText::new(detail).small().weak());
                 }
                 if let Some(error) = error {
-                    let colour =
-                        if self.snapshot.error.is_some() { visuals.error_fg_color } else { visuals.weak_text_color() };
+                    let failed = self.snapshot.error.is_some()
+                        || self.ear.error.is_some()
+                        || matches!(self.ear.state, EarState::Failed(_));
+                    let colour = if failed { visuals.error_fg_color } else { visuals.weak_text_color() };
                     ui.add(egui::Label::new(egui::RichText::new(&error).small().color(colour)).truncate())
                         .on_hover_text(error);
                 }
@@ -139,6 +160,10 @@ impl Talk {
                     .show(ui, |ui| {
                         ui.set_max_width(width - 20.0);
                         ui.set_max_height(rect.height() * 0.4);
+                        if !self.snapshot.user.is_empty() {
+                            let user = format!("you: {}", self.snapshot.user);
+                            ui.add(egui::Label::new(egui::RichText::new(user).small().weak()).truncate());
+                        }
                         egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
                             ui.add(egui::Label::new(egui::RichText::new(text).size(15.0)).wrap());
                         });
@@ -170,6 +195,8 @@ impl Talk {
                         self.llm_settings(ui);
                         ui.separator();
                         self.voice_settings(ui);
+                        ui.separator();
+                        self.listen_settings(ui);
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.label("Speaks");
@@ -231,6 +258,51 @@ impl Talk {
                 self.save_settings();
             }
         });
+    }
+
+    /// What the ears are doing, for the status line.
+    fn ears_status(&self) -> Option<String> {
+        let mode = self.drafts.listen?;
+        if !self.listening() {
+            return None;
+        }
+        Some(match &self.ear.state {
+            EarState::Loading => "ears loading…".to_owned(),
+            EarState::Failed(_) => "mic off".to_owned(),
+            EarState::Ready(_) if self.ear.hearing => "hearing you…".to_owned(),
+            EarState::Ready(_) if self.ear.transcribing > 0 => "transcribing…".to_owned(),
+            EarState::Ready(_) if self.held => "talk now, let go to send".to_owned(),
+            EarState::Ready(_) => match mode {
+                ListenMode::PushToTalk => "hold F2 or 🎤 to talk".to_owned(),
+                ListenMode::HalfDuplex if self.snapshot.phase == Phase::Speaking => {
+                    "mic paused while she speaks".to_owned()
+                }
+                ListenMode::HalfDuplex => "mic on".to_owned(),
+                ListenMode::FullDuplex => "mic on (headphones)".to_owned(),
+            },
+        })
+    }
+
+    fn listen_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Listening").strong());
+        if let EarState::Ready(place) | EarState::Failed(place) = &self.ear.state {
+            ui.add(egui::Label::new(egui::RichText::new(place).small().weak()).wrap());
+        }
+        let mut listen = self.drafts.listen;
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(&mut listen, None, "off").on_hover_text("Typed turns only; the microphone stays closed");
+            ui.radio_value(&mut listen, Some(ListenMode::PushToTalk), "push-to-talk")
+                .on_hover_text("Hold F2 or 🎤 while you speak; a press stops her");
+            ui.radio_value(&mut listen, Some(ListenMode::HalfDuplex), "always")
+                .on_hover_text("Always listening, deaf while she speaks (her voice would be heard as yours)");
+            ui.radio_value(&mut listen, Some(ListenMode::FullDuplex), "always, headphones")
+                .on_hover_text("Always listening, also while she speaks: speaking stops her. Headphones only");
+        });
+        if listen != self.drafts.listen {
+            self.drafts.listen = listen;
+            self.apply_listen();
+        }
+        ui.weak("Speech is heard on this computer (Whisper); nothing leaves it but the text sent to the LLM.");
     }
 
     fn voice_settings(&mut self, ui: &mut egui::Ui) {

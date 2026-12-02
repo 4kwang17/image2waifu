@@ -243,6 +243,15 @@ pub fn save_refined(card: &Card, target: &Path) -> Result<Vec<vts_persona::Issue
 /// `needs_model`: the command sends chat requests (listing models needs
 /// none).
 pub fn client(args: &EndpointArgs, needs_model: bool) -> Result<Client<UreqTransport>> {
+    let endpoint = endpoint(args, needs_model)?;
+    // A local model reading a picture on a CPU is slow.
+    let timeouts =
+        Timeouts { request: Duration::from_secs(1200), stream_idle: Duration::from_secs(300), ..Timeouts::default() };
+    Ok(Client::with_transport(endpoint, UreqTransport::new(timeouts)))
+}
+
+/// The server, the model and the key the flags and `VTS_LLM_*` name.
+pub fn endpoint(args: &EndpointArgs, needs_model: bool) -> Result<Endpoint> {
     let provider = match &args.provider {
         Some(id) => Some(Provider::from_id(id).with_context(|| format!("unknown provider {id:?}"))?),
         None => None,
@@ -262,11 +271,7 @@ pub fn client(args: &EndpointArgs, needs_model: bool) -> Result<Client<UreqTrans
     if key.is_none() && args.api_key_env.is_some() {
         bail!("the environment variable {key_env} is not set");
     }
-    let endpoint = Endpoint::new(base_url, model).with_api_key(key);
-    // A local model reading a picture on a CPU is slow.
-    let timeouts =
-        Timeouts { request: Duration::from_secs(1200), stream_idle: Duration::from_secs(300), ..Timeouts::default() };
-    Ok(Client::with_transport(endpoint, UreqTransport::new(timeouts)))
+    Ok(Endpoint::new(base_url, model).with_api_key(key))
 }
 
 /// The server's base URL. A flag beats a variable: `--provider` must not be

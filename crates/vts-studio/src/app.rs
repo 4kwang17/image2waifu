@@ -85,7 +85,8 @@ impl StudioApp {
     /// model given on the command line fails the run as a model that does
     /// not parse does; and a `--screenshot` run on a framebuffer egui-wgpu
     /// cannot capture.
-    pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> anyhow::Result<Self> {
+    #[cfg_attr(target_arch = "wasm32", expect(unused_mut, reason = "the talk is native"))]
+    pub fn new(cc: &eframe::CreationContext<'_>, mut startup: Startup) -> anyhow::Result<Self> {
         let render_state =
             cc.wgpu_render_state.as_ref().context("vts-studio needs eframe's wgpu renderer, which did not start")?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -104,7 +105,7 @@ impl StudioApp {
         #[cfg(target_arch = "wasm32")]
         let companion = startup.companion;
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(talk) = &startup.talk {
+        if let Some(talk) = &mut startup.talk {
             talk.set_repaint(&cc.egui_ctx);
             companion.chat = true;
         }

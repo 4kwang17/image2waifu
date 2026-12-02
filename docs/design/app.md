@@ -550,11 +550,22 @@ approved are logged, and a project without a voice talks in text.
 
 - **The bar** (62 points under the puppet; the companion window grows by
   it and is at least 320 points wide): ⚙ (the settings), ■ (stop, while
-  she thinks or speaks) and the text box ("Talk to Luna (Enter)"); Enter
-  sends and keeps the keyboard in the box. Under them the status line: a
-  dot and listening / thinking / speaking, the voice when it is loading or
-  missing, the last reply's time to its first sound, and the last problem
-  (the LLM's error, no sound device; whole on hover).
+  she thinks or speaks), 🎤 (push-to-talk, while she listens: hold it, or
+  hold F2 with the window focused, speak, let go) and the text box ("Talk
+  to Luna (Enter)"); Enter sends and keeps the keyboard in the box. Under
+  them the status line: a dot and listening / thinking / speaking, the
+  voice when it is loading or missing, the ears (loading, "hold F2 or 🎤
+  to talk", mic on, mic paused while she speaks, hearing you,
+  transcribing), the last reply's time to its first
+  sound, and the last problem (the LLM's error, no sound device, no
+  microphone, a model not downloaded; whole on hover).
+- **Talking by voice** (`vts_live::Ears`, live.md 6.3): Whisper runs on
+  the CPU on the default microphone, which opens with the conversation
+  when the settings say she listens and whisper-small (or the model named)
+  is downloaded; otherwise the status line says what to download. A press
+  of 🎤 or F2 stops her at once; the turn heard goes through the same
+  pipeline as a typed one, in the language heard (her reply follows it),
+  and the bubble shows it as "you: …".
 - **The subtitle bubble** over the top of the puppet: the reply as far as
   it has been heard (all of it as text without a voice), `…` while she
   thinks; it stays 12 s after the reply ends. It takes no clicks, so the
@@ -569,12 +580,15 @@ approved are logged, and a project without a voice talks in text.
   wizard keeps it (address, model with "List models", key variable, or a
   key typed for the session: the rules of 3.4: never written, only to the
   server it was given for, none in the clear beyond the local network);
-  "Use" talks through it from the next turn, "Save" keeps the server and
-  the voice device in the user's settings (`wizard.json`, 3.3), never the
-  key and never in the project. The voice: where it runs (auto, the CPU,
-  the GPU in a GPU build) and the Base model (0.6B or 1.7B), "Reload"
-  loads it there (the old model dropped first). The language she speaks
-  (한국어 / 日本語) from the next reply.
+  "Use" talks through it from the next turn, "Save" keeps the server,
+  the voice device and how she listens in the user's settings
+  (`wizard.json`, 3.3: `listen`, `stt_model`), never the key and never in
+  the project. The voice: where it runs (auto, the CPU, the GPU in a GPU
+  build) and the Base model (0.6B or 1.7B), "Reload" loads it there (the
+  old model dropped first). Listening: off, push-to-talk (the default),
+  always (deaf while she speaks) or always with headphones (speaking stops
+  her), applied at once. The language she speaks (한국어 / 日本語) from
+  the next reply.
 
 Each frame the conversation's snapshot is read (a clone under a lock), the
 due cues applied to the puppet (`vts_live::PuppetDriver`) before its
@@ -587,11 +601,14 @@ as text with a note.
 ### 5.2 Command line and screenshots
 
 `--companion --project DIR` with `--say TEXT` (repeatable: each turn after
-the last reply), `--audio-out WAV` (the voice to a file instead of the
-speakers) and `--voice-device auto|cpu|gpu` (this session's voice device;
-default the settings'). With `--screenshot`, frames do not count while
-scripted turns wait, the voice loads or she thinks, so the capture shows
-her speaking, the bubble and the status.
+the last reply), `--hear WAV` (repeatable: a spoken turn read from a file
+through the ears, before the `--say` turns; the microphone stays closed),
+`--audio-out WAV` (the voice to a file instead of the speakers),
+`--voice-device auto|cpu|gpu` (this session's voice device; default the
+settings') and `--listen off|ptt|continuous|headphones` (this session's
+listening; default the settings'). With `--screenshot`, frames do not
+count while scripted turns wait, a file is being heard, the voice loads or
+she thinks, so the capture shows her speaking, the bubble and the status.
 
 ```sh
 VTS_STUDIO_CONFIG=wizard.json vts-studio --companion --project workspace/out/integrate/projects/silver \
@@ -609,8 +626,11 @@ on the vowel, her face smiling; the WAV held the reply.
 a typed turn answered aloud (the status, the bubble with the first sentence
 and then the whole reply, the mouth opening past 0.3 while she speaks, the
 record kept, the text box emptied); Esc stopping her (the record cut) and
-staying in companion mode, a second Esc leaving it; the settings popover
-saving the server and device but never the key, a typed key refused for
+staying in companion mode, a second Esc leaving it; F2 held stopping her
+(push-to-talk is barge-in) with 🎤 shown, and ears whose model is missing
+saying so on the status line; the settings popover (with its Listening
+section) saving the server, the device and the listening mode but never
+the key, a typed key refused for
 another server and over plain http beyond the local network, Esc closing
 it; the window sized for the bar; the flags. Renders go to
 `workspace/out/live/kittest-talk-*.png`.
@@ -618,8 +638,11 @@ it; the window sized for the bar; the flags. Renders go to
 ## 6. Deferred
 
 - Talking to the character in the editor's viewer and in the browser
-  (companion mode talks, section 5); push-to-talk from vts-stt; opening
-  the conversation from the wizard's Finish step.
+  (companion mode talks, section 5); opening the conversation from the
+  wizard's Finish step; a push-to-talk key that works while another window
+  has the focus (a global hotkey: F2 works only in the companion window);
+  choosing the microphone and the Whisper model in the settings (the
+  default input and `stt_model` in `wizard.json` for now); a level meter.
 - Playing a take while it is generated (the pieces already arrive every
   0.32 s); designing several candidate voices side by side.
 - Downloading missing checkpoints from the wizard.

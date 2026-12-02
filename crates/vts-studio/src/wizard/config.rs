@@ -37,6 +37,16 @@ pub struct Config {
     /// and the machine too, else the CPU; also when empty), `cpu` or `gpu`.
     #[serde(default)]
     pub voice_device: String,
+    /// How the companion listens: `ptt` (push-to-talk; also when empty),
+    /// `continuous` (deaf while she speaks), `headphones` (speaking stops
+    /// her) or `off` (typed turns only).
+    #[serde(default)]
+    pub listen: String,
+    /// The Whisper checkpoint the companion hears with (`small`,
+    /// `large-v3-turbo`, `kotoba-v2`, a directory); empty: the best
+    /// downloaded one for the CPU (whisper-small).
+    #[serde(default)]
+    pub stt_model: String,
     /// An API key typed in this session; never written anywhere.
     #[serde(skip)]
     pub session_key: SessionKey,
@@ -86,6 +96,15 @@ impl Config {
     /// unknown one).
     pub fn voice_device(&self) -> vts_voice::DeviceChoice {
         vts_voice::DeviceChoice::parse(&self.voice_device).unwrap_or_default()
+    }
+
+    /// How the companion listens (`None`: it does not); push-to-talk when
+    /// the settings name nothing or something unknown.
+    pub fn listen(&self) -> Option<vts_live::ListenMode> {
+        match self.listen.trim() {
+            "off" => None,
+            other => Some(vts_live::ListenMode::parse(other).unwrap_or_default()),
+        }
     }
 
     /// The user's settings; defaults when there are none yet or they cannot
@@ -190,6 +209,10 @@ mod tests {
         assert_eq!(config.recent[1], std::env::temp_dir().join("p9"));
         config.llm.model = "qwen2.5vl:7b".into();
         assert_eq!(config.voice_device(), vts_voice::DeviceChoice::Auto, "auto by default");
+        assert_eq!(config.listen(), Some(vts_live::ListenMode::PushToTalk), "push-to-talk by default");
+        config.listen = "off".into();
+        assert_eq!(config.listen(), None);
+        config.listen = "continuous".into();
         config.voice_device = "cpu".into();
         config.session_key = SessionKey("sk-secret".into());
         config.save().unwrap();
@@ -199,6 +222,7 @@ mod tests {
         let loaded = Config::load_from(path.clone());
         assert_eq!(loaded.llm, config.llm);
         assert_eq!(loaded.voice_device(), vts_voice::DeviceChoice::Cpu);
+        assert_eq!(loaded.listen(), Some(vts_live::ListenMode::HalfDuplex));
         assert_eq!(loaded, Config { session_key: SessionKey::default(), ..config.clone() });
         #[cfg(unix)]
         {

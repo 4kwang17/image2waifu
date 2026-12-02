@@ -25,6 +25,9 @@
 //! - [`Live`]: the threads (the conductor, one LLM stream per turn, the
 //!   TTS worker owning the model) around it, and [`TurnSender`], the
 //!   input speech recognition plugs into.
+//! - [`Ears`]: speech recognition (vts-stt) as the input: the
+//!   microphone or a WAV file, push-to-talk or always listening; a start
+//!   of speech stops her, a turn heard is a user turn.
 //! - [`Character`]: a character project's card, voice and model.
 //!
 //! The design is in `docs/design/live.md`.
@@ -36,6 +39,7 @@ pub mod clock;
 mod conductor;
 pub mod cues;
 mod device;
+pub mod ears;
 pub mod lipsync;
 mod playout;
 mod runtime;
@@ -50,6 +54,7 @@ pub use crate::conductor::{
 };
 pub use crate::cues::{Cue, Cues, PuppetDriver, SharedCues};
 pub use crate::device::DeviceOutput;
+pub use crate::ears::{EarSettings, EarSnapshot, EarState, Ears, Heard, ListenMode, Listening};
 pub use crate::lipsync::{Analyzer, LipSyncOptions, MouthFrame};
 pub use crate::playout::{Cut, FADE_SAMPLES, Playout};
 pub use crate::runtime::{Live, TurnSender};

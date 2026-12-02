@@ -1,11 +1,14 @@
 //! Talking to the character in companion mode (native only;
 //! `docs/design/app.md` section 5): a character project's model in the
-//! transparent companion window, a text box under it, the reply as a
-//! subtitle bubble over it, a status line, and a settings popover (the LLM
-//! server as the wizard keeps it, the key never in the project, where the
-//! voice runs). The conversation itself is `vts_live`: the reply streams
-//! from the LLM, each sentence is spoken as soon as it is written, and the
-//! puppet's mouth and face follow what is heard.
+//! transparent companion window, a text box and a push-to-talk button
+//! under it, the reply as a subtitle bubble over it, a status line, and a
+//! settings popover (the LLM server as the wizard keeps it, the key never
+//! in the project, where the voice runs, how she listens). The
+//! conversation itself is `vts_live`: the reply streams from the LLM, each
+//! sentence is spoken as soon as it is written, and the puppet's mouth and
+//! face follow what is heard; spoken turns come from its ears (Whisper on
+//! the microphone: push-to-talk with F2 or the button, or always
+//! listening) into the same pipeline as typed ones.
 //!
 //! - `ui`: the bar, the bubble and the settings.
 
@@ -20,9 +23,10 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use vts_live::ears::Source;
 use vts_live::{
-    Character, ConductorOptions, DeviceOutput, FileSink, Live, Llm, Phase, Playout, PuppetDriver, Snapshot,
-    SystemClock, VoiceSettings, VoiceState,
+    Character, ConductorOptions, DeviceOutput, EarSettings, EarSnapshot, EarState, Ears, FileSink, ListenMode, Live,
+    Llm, Phase, Playout, PuppetDriver, Snapshot, SystemClock, VoiceSettings, VoiceState,
 };
 use vts_persona::chat::{ChatOptions, PromptOptions};
 use vts_persona::llm::{ApiKey, Client, Endpoint, Timeouts, UreqTransport};
@@ -57,6 +61,20 @@ pub struct TalkOptions {
     pub voice_device: Option<DeviceChoice>,
     /// The expressions the model has (the prompt offers only these).
     pub expressions: Option<Vec<Emotion>>,
+    /// How she listens this session, overriding the settings (`Some(None)`:
+    /// not at all).
+    pub listen: Option<Option<ListenMode>>,
+    /// Spoken turns from WAV files, heard one after another before the
+    /// typed `script` (`--hear`, for screenshots); the microphone stays
+    /// closed.
+    pub hear: Vec<PathBuf>,
+}
+
+/// A scripted turn.
+#[derive(Debug, Clone)]
+enum Scripted {
+    Say(String),
+    Hear(PathBuf),
 }
 
 /// The settings popover's fields, applied with its buttons.
@@ -68,6 +86,8 @@ struct Drafts {
     device: DeviceChoice,
     base: Checkpoint,
     language: Language,
+    /// How she listens (`None`: she does not).
+    listen: Option<ListenMode>,
 }
 
 /// A conversation in companion mode.
@@ -88,7 +108,7 @@ pub struct Talk {
     /// What the conversation's own snapshot does not say (an audio output
     /// that did not open, settings applied), for the status line.
     message: Option<String>,
-    script: VecDeque<String>,
+    script: VecDeque<Scripted>,
     sent: usize,
     /// `GET /models` under way, and its answer.
     models: Option<Receiver<Result<Vec<String>, String>>>,
@@ -96,6 +116,15 @@ pub struct Talk {
     /// The snapshot this frame, and when the last reply ended.
     snapshot: Snapshot,
     ended_at: Option<Instant>,
+    /// Speech recognition, when she listens; its snapshot this frame.
+    ears: Option<Ears>,
+    ear: EarSnapshot,
+    /// Whether the push-to-talk key or button is held.
+    held: bool,
+    /// A scripted file being heard.
+    hearing_file: bool,
+    /// The UI to wake when the conversation or the ears change.
+    repaint: Option<eframe::egui::Context>,
 }
 
 impl Talk {
@@ -124,6 +153,7 @@ impl Talk {
             device,
             base: Checkpoint::Base0_6B,
             language: character.card.default_language,
+            listen: options.listen.unwrap_or_else(|| config.listen()),
         };
         let llm = match endpoint(&drafts, None) {
             Ok(endpoint) => Some(client(endpoint)),
@@ -144,7 +174,24 @@ impl Talk {
             voice,
             playout,
         );
-        Ok(Self::assemble(live, output, character, config, drafts, message, options.script))
+        let script: Vec<Scripted> = options
+            .hear
+            .iter()
+            .cloned()
+            .map(Scripted::Hear)
+            .chain(options.script.iter().cloned().map(Scripted::Say))
+            .collect();
+        let mut talk = Self::assemble(live, output, character, config, drafts, message, script);
+        // Scripted files are heard as always-listening hears them, with
+        // the microphone closed.
+        if !options.hear.is_empty() {
+            talk.drafts.listen = Some(match talk.drafts.listen {
+                Some(ListenMode::FullDuplex) => ListenMode::FullDuplex,
+                _ => ListenMode::HalfDuplex,
+            });
+        }
+        talk.start_ears(options.hear.is_empty());
+        Ok(talk)
     }
 
     /// A conversation over a running [`Live`] that plays nowhere (tests).
@@ -157,7 +204,9 @@ impl Talk {
             device: DeviceChoice::Cpu,
             base: Checkpoint::Base0_6B,
             language: character.card.default_language,
+            listen: None,
         };
+        let script = script.into_iter().map(Scripted::Say).collect();
         Ok(Self::assemble(live, output, character, Config::default(), drafts, None, script))
     }
 
@@ -168,7 +217,7 @@ impl Talk {
         config: Config,
         drafts: Drafts,
         message: Option<String>,
-        script: Vec<String>,
+        script: Vec<Scripted>,
     ) -> Self {
         Self {
             snapshot: live.snapshot(),
@@ -188,7 +237,42 @@ impl Talk {
             models: None,
             model_list: Vec::new(),
             ended_at: None,
+            ears: None,
+            ear: EarSnapshot::default(),
+            held: false,
+            hearing_file: false,
+            repaint: None,
         }
+    }
+
+    /// Starts the ears for the listening mode chosen (the microphone open
+    /// when `microphone`, else only scripted files), or stops them.
+    fn start_ears(&mut self, microphone: bool) {
+        let Some(mode) = self.drafts.listen else {
+            if let Some(ears) = self.ears.take() {
+                ears.shutdown(Duration::ZERO);
+            }
+            self.ear = EarSnapshot::default();
+            return;
+        };
+        if let Some(ears) = &self.ears {
+            ears.set_mode(mode);
+            return;
+        }
+        let settings = EarSettings { model: self.config.stt_model.trim().to_owned(), mode, ..EarSettings::default() };
+        if !settings.available() {
+            self.message =
+                Some("To talk by voice, download Whisper: hf download openai/whisper-small (then reopen)".to_owned());
+            return;
+        }
+        let source = microphone.then_some(Source::Microphone { device: None });
+        let ears = Ears::start(self.live.turns(), settings, source);
+        if let Some(notify) = &self.repaint {
+            let ctx = notify.clone();
+            ears.set_notify(Some(Box::new(move || ctx.request_repaint())));
+        }
+        self.ear = ears.snapshot();
+        self.ears = Some(ears);
     }
 
     /// The conversation (for tests and the screenshot's checks).
@@ -197,10 +281,15 @@ impl Talk {
         &self.live
     }
 
-    /// Asks egui for a frame whenever the conversation changes.
-    pub fn set_repaint(&self, ctx: &eframe::egui::Context) {
-        let ctx = ctx.clone();
-        self.live.set_notify(Some(Box::new(move || ctx.request_repaint())));
+    /// Asks egui for a frame whenever the conversation or the ears change.
+    pub fn set_repaint(&mut self, ctx: &eframe::egui::Context) {
+        let wake = ctx.clone();
+        self.live.set_notify(Some(Box::new(move || wake.request_repaint())));
+        if let Some(ears) = &self.ears {
+            let wake = ctx.clone();
+            ears.set_notify(Some(Box::new(move || wake.request_repaint())));
+        }
+        self.repaint = Some(ctx.clone());
     }
 
     /// The character's name.
@@ -231,7 +320,7 @@ impl Talk {
     /// loading, or a reply not heard yet.
     pub fn screenshot_busy(&self) -> bool {
         let loading = matches!(self.snapshot.voice, VoiceState::Loading);
-        !self.script.is_empty() || loading || self.snapshot.phase == Phase::Thinking
+        !self.script.is_empty() || loading || self.snapshot.phase == Phase::Thinking || self.hearing_file
     }
 
     /// Once per frame: takes the conversation's snapshot, sends the next
@@ -273,17 +362,64 @@ impl Talk {
                 }
             }
         }
-        let ready = !matches!(self.snapshot.voice, VoiceState::Loading);
+        if let Some(ears) = &self.ears {
+            let heard_before = self.ear.last.clone();
+            self.ear = ears.snapshot();
+            if self.ear.last != heard_before && self.ear.last.is_some() {
+                // A spoken turn went to the conversation.
+                self.sent += usize::from(self.hearing_file);
+                self.ended_at = None;
+            }
+            if self.hearing_file && self.ear.idle && self.ear.transcribing == 0 && !self.ear.hearing {
+                self.hearing_file = false;
+            }
+        }
+        let ready = !matches!(self.snapshot.voice, VoiceState::Loading)
+            && (self.ears.is_none() || !matches!(self.ear.state, EarState::Loading))
+            && !self.hearing_file;
         let answered = self.live.records().len() >= self.sent;
         if ready
             && (self.sent == 0 || (answered && self.snapshot.phase == Phase::Listening))
             && let Some(next) = self.script.pop_front()
         {
-            self.send(&next);
-            self.sent += 1;
-            // The snapshot catches up on the next frames.
-            self.snapshot.phase = Phase::Thinking;
+            match next {
+                Scripted::Say(text) => {
+                    self.send(&text);
+                    self.sent += 1;
+                    // The snapshot catches up on the next frames.
+                    self.snapshot.phase = Phase::Thinking;
+                }
+                Scripted::Hear(path) => match &self.ears {
+                    Some(ears) => {
+                        ears.listen(Source::File { path, realtime: true });
+                        self.hearing_file = true;
+                    }
+                    None => self.message = Some(format!("Cannot hear {}: no speech recognition", path.display())),
+                },
+            }
         }
+    }
+
+    /// The push-to-talk key (F2) or button is held (`true`) or let go:
+    /// a press stops her and opens the microphone, a release sends what
+    /// was said.
+    pub fn push_to_talk(&mut self, held: bool) {
+        if held == self.held {
+            return;
+        }
+        self.held = held;
+        if let Some(ears) = &self.ears {
+            if held {
+                ears.press();
+            } else {
+                ears.release();
+            }
+        }
+    }
+
+    /// Whether the ears are listening (for the button and the status).
+    pub fn listening(&self) -> bool {
+        self.ears.is_some()
     }
 
     /// Moves the puppet with what is heard; call before the puppet's
@@ -343,6 +479,12 @@ impl Talk {
         self.live.set_voice(factory);
     }
 
+    /// Listens as the popover says from now on.
+    fn apply_listen(&mut self) {
+        let microphone = !self.hearing_file;
+        self.start_ears(microphone);
+    }
+
     /// Keeps the LLM server and the voice device in the user's settings
     /// (`wizard.json`; never the key).
     fn save_settings(&mut self) {
@@ -356,6 +498,7 @@ impl Talk {
             api_key_env: self.drafts.llm.api_key_env.trim().to_owned(),
         };
         self.config.voice_device = self.drafts.device.to_string();
+        self.config.listen = self.drafts.listen.map_or("off", ListenMode::name).to_owned();
         self.message = Some(match self.config.save() {
             Ok(()) => "Settings saved (not the key).".into(),
             Err(e) => format!("Cannot save the settings: {e:#}"),
@@ -387,7 +530,10 @@ impl Talk {
 
     /// Stops the conversation's threads (the app's exit).
     pub fn shutdown(self) {
-        let Talk { live, output, .. } = self;
+        let Talk { live, output, ears, .. } = self;
+        if let Some(ears) = ears {
+            ears.shutdown(Duration::from_secs(1));
+        }
         live.shutdown(Duration::from_secs(2));
         if let Output::File(sink) = output
             && let Err(e) = sink.finish()

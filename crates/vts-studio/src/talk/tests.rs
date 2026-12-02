@@ -1,8 +1,8 @@
 //! The conversation in the companion window, driven headlessly on wgpu
 //! (`egui_kittest`) with a fake LLM and a fake voice: typing a turn, the
 //! status line, the subtitle bubble, the mouth moving, Esc stopping her,
-//! the settings popover and settings saved without the key. Renders go to
-//! `workspace/out/live/` for a look.
+//! the push-to-talk key stopping her, the settings popover and settings
+//! saved without the key. Renders go to `workspace/out/live/` for a look.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -182,6 +182,8 @@ fn the_settings_popover_saves_the_server_but_never_the_key() {
     harness.run_steps(2);
     harness.get_by_label("LLM server");
     harness.get_by_label("Runs on");
+    harness.get_by_label("Listening");
+    harness.get_by_label("push-to-talk");
     save(&mut harness, "kittest-talk-settings.png");
     let dir = std::env::temp_dir().join(format!("vts-studio-talk-{}", std::process::id()));
     let path = dir.join("wizard.json");
@@ -191,11 +193,14 @@ fn the_settings_popover_saves_the_server_but_never_the_key() {
         talk.drafts.llm.base_url = "http://127.0.0.1:8081/v1".into();
         talk.drafts.llm.model = "qwen3-vl-8b".into();
         talk.drafts.api_key = "sk-very-secret".into();
+        // (Set here: choosing it in the popover would open the microphone.)
+        talk.drafts.listen = Some(vts_live::ListenMode::HalfDuplex);
     }
     harness.get_by_label("Save").click();
     harness.run_steps(2);
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(saved.contains("qwen3-vl-8b") && saved.contains("8081"), "{saved}");
+    assert!(saved.contains(r#""listen": "continuous""#), "{saved}");
     assert!(!saved.contains("sk-very-secret"), "the key is never saved");
     // A key goes to no other server than the one it was given for.
     {
@@ -214,4 +219,32 @@ fn the_settings_popover_saves_the_server_but_never_the_key() {
     assert!(harness.query_by_label("LLM server").is_none(), "Esc closed the settings");
     assert!(harness.state().companion_for_test().active);
     std::fs::remove_dir_all(dir).ok();
+}
+
+/// The push-to-talk key stops her (barge-in) whatever the ears are doing;
+/// ears that cannot load say so on the status line. (A model that is not
+/// there: no microphone is opened in a test.)
+#[test]
+fn the_push_to_talk_key_stops_her_and_failed_ears_say_so() {
+    let mut talk = talk(vec!["이야기 해 줘".into()]);
+    assert!(!talk.listening());
+    let settings = vts_live::EarSettings { model: "/nonexistent/whisper".into(), ..vts_live::EarSettings::default() };
+    talk.ears = Some(vts_live::Ears::start(talk.live().turns(), settings, None));
+    talk.drafts.listen = Some(vts_live::ListenMode::PushToTalk);
+    let mut harness = harness(talk);
+    harness.get_by_label("🎤");
+    run_until(&mut harness, "her voice", Duration::from_secs(5), |t| t.snapshot.phase == Phase::Speaking);
+    harness.key_down(egui::Key::F2);
+    run_until(&mut harness, "the stop", Duration::from_secs(2), |t| !t.live().records().is_empty());
+    assert!(harness.state().talk_for_test().unwrap().held);
+    assert!(harness.state().talk_for_test().unwrap().live().records()[0].interrupted);
+    harness.key_up(egui::Key::F2);
+    harness.run_steps(2);
+    assert!(!harness.state().talk_for_test().unwrap().held);
+    run_until(&mut harness, "the ears' failure", Duration::from_secs(5), |t| {
+        matches!(t.ear.state, vts_live::EarState::Failed(_))
+    });
+    harness.step();
+    harness.get_by_label_contains("Speech recognition:");
+    harness.get_by_label_contains("mic off");
 }

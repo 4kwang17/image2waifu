@@ -12,7 +12,8 @@
 //! discarded later), [`Event::SpeechEnded`] when a turn is over and goes to
 //! the transcriber, and [`Event::Discarded`]; the *transcriber* thread sends
 //! [`Event::Utterance`] or a [`Event::Discarded`] for audio that held no
-//! words. A [`ListenerHandle`] mutes the microphone, tells the listener
+//! words or could not be transcribed, so every `SpeechEnded` is answered.
+//! A [`ListenerHandle`] mutes the microphone, tells the listener
 //! when the character speaks (half-duplex: its own voice from the speakers
 //! is not transcribed, see stt.md "Echo"), presses and releases
 //! push-to-talk, and stops it all.
@@ -167,6 +168,9 @@ pub enum Discard {
     LowConfidence { text: String, confidence: f32 },
     /// One of [`ListenerConfig::drop_phrases`].
     Phrase { text: String },
+    /// The transcription failed (out of GPU memory, a model error); the
+    /// listener goes on with the next turn.
+    Failed { error: String },
 }
 
 /// What the listener reports.
@@ -302,6 +306,19 @@ struct Chunk {
     rate: u32,
 }
 
+/// A listener that did not start: why, and the transcriber back (`None`
+/// only when the machine could not start a thread).
+pub struct NotStarted {
+    pub transcriber: Option<Transcriber>,
+    pub error: Error,
+}
+
+impl std::fmt::Debug for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotStarted").field("error", &self.error).finish_non_exhaustive()
+    }
+}
+
 /// A running listener. Dropping it stops it (without waiting).
 pub struct Listener {
     handle: ListenerHandle,
@@ -323,10 +340,24 @@ impl Listener {
     /// cannot be opened is an error here; later failures are
     /// [`Event::Error`]s.
     pub fn start(transcriber: Transcriber, source: Source, config: ListenerConfig) -> Result<Self, Error> {
+        Self::try_start(transcriber, source, config).map_err(|e| e.error)
+    }
+
+    /// [`start`](Self::start), giving the transcriber back when the source
+    /// cannot be opened (no microphone, an unreadable file), so a caller
+    /// can try another source without loading the model again. (`None`
+    /// only when the machine cannot start a thread.)
+    pub fn try_start(
+        transcriber: Transcriber,
+        source: Source,
+        config: ListenerConfig,
+    ) -> Result<Self, Box<NotStarted>> {
+        let fail = |transcriber, error| Box::new(NotStarted { transcriber, error });
         if let LanguageChoice::Fixed(code) = &config.transcribe.decode.language
             && !transcriber.knows_language(code)
         {
-            return Err(Error::Unsupported(format!("this model has no language {code:?}")));
+            let error = Error::Unsupported(format!("this model has no language {code:?}"));
+            return Err(fail(Some(transcriber), error));
         }
         let shared = Arc::new(Shared {
             muted: AtomicBool::new(config.muted),
@@ -344,18 +375,30 @@ impl Listener {
         let (chunk_tx, chunk_rx) = mpsc::channel::<Chunk>();
         let (job_tx, job_rx) = mpsc::channel::<Job>();
 
-        let source = spawn_source(source, chunk_tx, event_tx.clone(), handle.clone())?;
+        let source = match spawn_source(source, chunk_tx, event_tx.clone(), handle.clone()) {
+            Ok(thread) => thread,
+            Err(e) => return Err(fail(Some(transcriber), e)),
+        };
         let turns = {
             let (handle, events, config) = (handle.clone(), event_tx.clone(), config.clone());
             std::thread::Builder::new()
                 .name("vts-stt-turns".into())
                 .spawn(move || turns_thread(chunk_rx, job_tx, events, handle, config))
-                .map_err(|e| Error::Device(format!("cannot start a thread: {e}")))?
+        };
+        let turns = match turns {
+            Ok(thread) => thread,
+            Err(e) => {
+                handle.stop();
+                return Err(fail(Some(transcriber), Error::Device(format!("cannot start a thread: {e}"))));
+            }
         };
         let transcribe = std::thread::Builder::new()
             .name("vts-stt-transcribe".into())
             .spawn(move || transcribe_thread(transcriber, job_rx, event_tx, config))
-            .map_err(|e| Error::Device(format!("cannot start a thread: {e}")))?;
+            .map_err(|e| {
+                handle.stop();
+                fail(None, Error::Device(format!("cannot start a thread: {e}")))
+            })?;
         Ok(Self { handle, events, source: Some(source), turns: Some(turns), transcribe: Some(transcribe) })
     }
 
@@ -589,7 +632,8 @@ fn transcribe_thread(
         let t = match transcriber.transcribe(&segment.samples, &config.transcribe) {
             Ok(t) => t,
             Err(e) => {
-                let _ = events.send(Event::Error(format!("transcribing {start:.2}-{end:.2} s: {e}")));
+                let error = format!("transcribing {start:.2}-{end:.2} s: {e}");
+                let _ = events.send(Event::Discarded { start, end, reason: Discard::Failed { error } });
                 continue;
             }
         };
