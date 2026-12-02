@@ -13,15 +13,19 @@ below, next to the files that contain it.
 - AIRI (https://github.com/moeru-ai/airi): MIT.
 - transformers (https://github.com/huggingface/transformers): Apache-2.0
   (its Mimi model, which the Qwen3-TTS speech tokenizer's encoder is; the
-  Qwen2 tokenizer and the sampling order Qwen3-TTS generates with).
+  Qwen2 tokenizer and the sampling order Qwen3-TTS generates with; its
+  Whisper model, feature extractor, tokenizer decoding and generation
+  rules, which speech recognition runs).
 - librosa (https://github.com/librosa/librosa): ISC (the mel filter bank
-  the Qwen3-TTS speaker encoder reads).
+  the Qwen3-TTS speaker encoder and Whisper read).
 
 Model weights are not included. They are downloaded separately and remain
 under their own licenses:
 
 - See-through layer decomposition weights: CreativeML OpenRAIL++-M.
 - Qwen3-TTS weights: Apache-2.0.
+- Whisper weights (openai/whisper-small, openai/whisper-large-v3-turbo):
+  MIT; kotoba-whisper-v2.0 (kotoba-tech): Apache-2.0.
 
 Code ported from Iki
 --------------------
@@ -108,6 +112,17 @@ header comment:
 - crates/vts-voice/src/talker/sampling.rs
   (src/transformers/generation/utils.py,
   src/transformers/generation/logits_process.py)
+- crates/vts-stt/src/mel.rs
+  (src/transformers/models/whisper/feature_extraction_whisper.py,
+  src/transformers/audio_utils.py)
+- crates/vts-stt/src/whisper/model.rs
+  (src/transformers/models/whisper/modeling_whisper.py)
+- crates/vts-stt/src/whisper/decode.rs
+  (src/transformers/models/whisper/generation_whisper.py,
+  src/transformers/generation/logits_process.py)
+- crates/vts-stt/src/whisper/tokenizer.rs
+  (src/transformers/models/gpt2/tokenization_gpt2.py,
+  src/transformers/tokenization_utils_base.py)
 
 Code ported from librosa
 ------------------------
@@ -119,6 +134,8 @@ third_party/licenses/librosa-LICENSE.txt.
 
 - crates/vts-voice/src/talker/mel.rs (librosa/filters.py: mel, the Slaney
   mel scale and area normalisation)
+- crates/vts-stt/src/mel.rs (the same filter bank, through transformers'
+  audio_utils.py, which follows librosa)
 
 Code ported from AIRI
 ---------------------
@@ -138,3 +155,14 @@ header comment:
 - crates/vts-persona/src/chat/prompt.rs
   (packages/i18n/src/locales/en/base.yaml,
   packages/stage-ui/src/constants/prompts/live2d-act.ts)
+- crates/vts-live/src/conductor.rs
+  (packages/pipelines-audio/src/speech-pipeline.ts)
+- crates/vts-live/src/lipsync.rs
+  (packages/pipelines-audio/src/level.ts,
+  packages/model-driver-lipsync/src/shared/wlipsync/vowel-driver.ts)
+- crates/vts-stt/src/vad.rs
+  (packages/stage-ui/src/workers/vad/vad.ts: pre-roll, minimum speech,
+  end-of-turn silence, speech start and cancel)
+- crates/vts-stt/src/listener.rs
+  (packages/stage-ui/src/stores/voice.ts: speech is accepted while the
+  character speaks only with echo cancellation)

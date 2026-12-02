@@ -1,0 +1,41 @@
+[package]
+name = "vts-stt"
+description = "Speech recognition for vtuber-studio characters: Whisper on our own candle code (Korean and Japanese), a voice activity detector that finds turns, and a listener for the microphone or a file."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["mic"]
+# Microphone capture through cpal (ALSA on Linux, CoreAudio, WASAPI). Without
+# it the listener still runs on files and samples handed to it.
+mic = ["dep:cpal"]
+# GPU backends. CPU always works; these need the CUDA toolkit (nvcc) or macOS.
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+metal = ["candle-core/metal", "candle-nn/metal"]
+
+[dependencies]
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+# The version rodio (vts-studio) already brings in.
+cpal = { version = "0.18.2", optional = true }
+hound = "3.5.1"
+# zlib, for the compression-ratio check that catches repetition loops.
+miniz_oxide = "0.9.1"
+rayon = "1.12.0"
+# The short-time Fourier transform of the log-mel front end.
+realfft = "3.5.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+# NFKC for the character error rate.
+unicode-normalization = "0.1.24"
+
+[dev-dependencies]
+# The example is a binary.
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+
+[lints]
+workspace = true
