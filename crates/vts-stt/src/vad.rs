@@ -16,10 +16,15 @@
 //! not cut), and the turn ends after `end_silence_ms` of quiet; an
 //! utterance with less than `min_speech_ms` of speech is discarded (a
 //! cough, a click, a door). Push-to-talk mode: the utterance is what lies
-//! between press and release, with the same pre-roll and a short tail.
-//! Either way, while the segmenter is *gated* (muted, or the character is
-//! speaking: half-duplex) nothing starts, speech in progress is dropped,
-//! and the gated frames do not move the noise floor.
+//! between press and release, with the same pre-roll and a short tail, and
+//! once the floor rests on half a second of background, speech is judged
+//! against it alone (the press says someone speaks; a quiet microphone is
+//! not ignored). Either way, while the segmenter is *gated* (muted, or the
+//! character is speaking: half-duplex) nothing starts, speech in progress
+//! is dropped, and the gated frames neither move the noise floor nor stay
+//! in the pre-roll.
+//!
+//! Samples that are not numbers (NaN, infinite) are taken as silence.
 //!
 //! The structure (pre-roll, minimum speech, end-of-turn silence, speech
 //! start and cancel events) follows AIRI's VAD
@@ -139,13 +144,19 @@ impl Vad {
         *self.scratch.select_nth_unstable_by(k, f32::total_cmp).1
     }
 
-    /// Scores one frame ([`FRAME`] samples) against the current floor.
+    /// Scores one frame ([`FRAME`] samples) against the current floor. A
+    /// sample that is not a number counts as silence (one bad sample must
+    /// not poison the filter's state for good).
     pub fn score(&mut self, samples: &[f32]) -> Frame {
         // One-pole high-pass at 80 Hz.
         let a = 1.0 / (1.0 + 2.0 * std::f32::consts::PI * 80.0 / SAMPLE_RATE as f32);
         let mut energy = 0f64;
         for &x in samples {
-            let y = a * (self.prev_out + x - self.prev_in);
+            let x = if x.is_finite() { x } else { 0.0 };
+            let mut y = a * (self.prev_out + x - self.prev_in);
+            if !y.is_finite() {
+                y = 0.0;
+            }
             self.prev_in = x;
             self.prev_out = y;
             energy += f64::from(y) * f64::from(y);
@@ -160,6 +171,12 @@ impl Vad {
             starts: loud && level_db > floor_db + self.cfg.start_margin_db,
             keeps: loud && level_db > floor_db + self.cfg.keep_margin_db,
         }
+    }
+
+    /// Whether the floor rests on enough background (half a second) to be
+    /// trusted without the absolute minimum.
+    pub fn settled(&self) -> bool {
+        self.levels.len() as f64 * FRAME_SECS >= 0.5
     }
 
     /// Takes a frame's level as background: it counts towards the floor.
@@ -214,7 +231,8 @@ pub enum DiscardReason {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SegmentEvent {
     /// Speech began at this stream time (tentative: it may still be
-    /// discarded).
+    /// discarded). Every utterance and every discard follows one, the
+    /// continuation of an utterance cut at the length limit included.
     SpeechStarted { at: f64 },
     /// A finished utterance.
     Utterance(Segment),
@@ -240,6 +258,13 @@ enum State {
     },
 }
 
+/// Before the first onset, the pre-roll reaches back this far into the
+/// stream: a recording that begins mid-word has no background to learn the
+/// floor from, so its first frames set the floor and hold the onset back
+/// until the speaker's first pause (up to half a second on the voice
+/// clips); the words before it are kept all the same.
+const STARTUP_MS: u32 = 1000;
+
 /// Cuts a 16 kHz stream into utterances.
 #[derive(Debug, Clone)]
 pub struct Segmenter {
@@ -254,8 +279,10 @@ pub struct Segmenter {
     audio_origin: u64,
     /// Stream samples framed so far.
     pos: u64,
-    /// Push-to-talk key state, and whether it changed since the last frame.
+    /// Push-to-talk key state.
     pressed: bool,
+    /// Whether speech has started since the stream began.
+    heard: bool,
     events: Vec<SegmentEvent>,
     last: Option<Frame>,
 }
@@ -271,6 +298,7 @@ impl Segmenter {
             audio_origin: 0,
             pos: 0,
             pressed: false,
+            heard: false,
             events: Vec::new(),
             last: None,
         }
@@ -294,7 +322,7 @@ impl Segmenter {
     }
 
     /// Push-to-talk: the key went down or up. A release ends the utterance
-    /// at the next frame.
+    /// [`VadConfig::tail_ms`] later.
     pub fn set_pressed(&mut self, pressed: bool) {
         self.pressed = pressed;
     }
@@ -315,9 +343,9 @@ impl Segmenter {
     }
 
     /// Feeds 16 kHz samples; `gated` holds for all of them. Returns what
-    /// happened.
+    /// happened. Samples that are not numbers are taken as silence.
     pub fn push(&mut self, samples: &[f32], gated: bool) -> Vec<SegmentEvent> {
-        self.pending.extend_from_slice(samples);
+        self.pending.extend(samples.iter().map(|&x| if x.is_finite() { x } else { 0.0 }));
         let whole = self.pending.len() / FRAME * FRAME;
         let pending = std::mem::take(&mut self.pending);
         for frame in pending[..whole].as_chunks::<FRAME>().0 {
@@ -341,24 +369,34 @@ impl Segmenter {
         self.last = Some(score);
         let frame_start = self.pos;
         self.pos += FRAME as u64;
-        self.audio.extend(frame.iter().copied());
         if gated {
             self.drop_speech(DiscardReason::Muted);
             self.state = State::Idle { run: 0 };
-            self.trim_idle();
+            // What was heard while gated (the character's voice, its echo)
+            // is no one's pre-roll.
+            self.audio.clear();
+            self.audio_origin = self.pos;
             return;
         }
+        self.audio.extend(frame.iter().copied());
         let was_speech = self.in_speech();
         let cfg = self.config().clone();
+        // Push-to-talk judges speech against the floor alone once there is
+        // a floor: the press already says someone speaks, and a quiet
+        // microphone (below `min_level_db`) must not lose the turn.
+        let keeps = match self.mode {
+            Mode::PushToTalk if self.vad.settled() => score.level_db > score.floor_db + cfg.keep_margin_db,
+            _ => score.keeps,
+        };
         match self.mode {
             Mode::Continuous => self.continuous(score, frame_start, &cfg),
-            Mode::PushToTalk => self.push_to_talk(score, frame_start, &cfg),
+            Mode::PushToTalk => self.push_to_talk(keeps, frame_start, &cfg),
         }
         if let State::Speech { levels, .. } = &mut self.state {
             levels.push(score.level_db);
         }
         // Background: frames outside speech and quiet frames within it.
-        if !(was_speech || self.in_speech()) || !score.keeps {
+        if !(was_speech || self.in_speech()) || !keeps {
             self.vad.learn(score.level_db);
         }
         if !self.in_speech() {
@@ -372,7 +410,9 @@ impl Segmenter {
                 *run = if score.starts { *run + 1 } else { 0 };
                 if *run >= frames(cfg.onset_ms).max(1) {
                     let start = frame_start + FRAME as u64 - (*run * FRAME) as u64;
-                    let audio_start = start.saturating_sub(samples_of(cfg.pre_roll_ms)).max(self.audio_origin);
+                    let reach =
+                        if self.heard || start >= samples_of(STARTUP_MS) { samples_of(cfg.pre_roll_ms) } else { start };
+                    let audio_start = start.saturating_sub(reach).max(self.audio_origin);
                     self.state = State::Speech {
                         audio_start,
                         start,
@@ -381,6 +421,7 @@ impl Segmenter {
                         quiet_frames: 0,
                         levels: vec![score.level_db; *run],
                     };
+                    self.heard = true;
                     self.events.push(SegmentEvent::SpeechStarted { at: secs(start) });
                 }
             }
@@ -400,20 +441,27 @@ impl Segmenter {
                     self.end_speech(self.pos, true);
                     // The speaker goes on: a new utterance from here, with
                     // no pre-roll (the cut one has it).
-                    self.state = State::Speech {
-                        audio_start: self.pos,
-                        start: self.pos,
-                        last_loud: self.pos,
-                        speech_frames: 0,
-                        quiet_frames: 0,
-                        levels: Vec::new(),
-                    };
+                    self.continue_speech();
                 }
             }
         }
     }
 
-    fn push_to_talk(&mut self, score: Frame, frame_start: u64, cfg: &VadConfig) {
+    /// After a cut at the length limit: the next utterance starts at once,
+    /// announced like any other.
+    fn continue_speech(&mut self) {
+        self.state = State::Speech {
+            audio_start: self.pos,
+            start: self.pos,
+            last_loud: self.pos,
+            speech_frames: 0,
+            quiet_frames: 0,
+            levels: Vec::new(),
+        };
+        self.events.push(SegmentEvent::SpeechStarted { at: secs(self.pos) });
+    }
+
+    fn push_to_talk(&mut self, keeps: bool, frame_start: u64, cfg: &VadConfig) {
         match &mut self.state {
             State::Idle { .. } => {
                 if self.pressed {
@@ -422,15 +470,16 @@ impl Segmenter {
                         audio_start,
                         start: frame_start,
                         last_loud: self.pos,
-                        speech_frames: usize::from(score.keeps),
+                        speech_frames: usize::from(keeps),
                         quiet_frames: 0,
-                        levels: vec![score.level_db],
+                        levels: Vec::new(),
                     };
+                    self.heard = true;
                     self.events.push(SegmentEvent::SpeechStarted { at: secs(frame_start) });
                 }
             }
             State::Speech { speech_frames, quiet_frames, last_loud, audio_start, .. } => {
-                if score.keeps {
+                if keeps {
                     *speech_frames += 1;
                 }
                 if self.pressed {
@@ -444,14 +493,7 @@ impl Segmenter {
                     self.end_speech(self.pos, false);
                 } else if secs(self.pos - began) >= f64::from(cfg.max_utterance_secs) {
                     self.end_speech(self.pos, true);
-                    self.state = State::Speech {
-                        audio_start: self.pos,
-                        start: self.pos,
-                        last_loud: self.pos,
-                        speech_frames: 0,
-                        quiet_frames: 0,
-                        levels: Vec::new(),
-                    };
+                    self.continue_speech();
                 }
             }
         }
@@ -473,7 +515,10 @@ impl Segmenter {
         }
         let speech_secs = (speech_frames as f64 * FRAME_SECS) as f32;
         let speech_end = if self.mode == Mode::PushToTalk { last_loud } else { last_loud.min(end) };
-        if speech_secs * 1000.0 < self.config().min_speech_ms as f32 && !cut {
+        // In whole samples: 10 frames are exactly 200 ms.
+        let too_short = (speech_frames as u64 * FRAME as u64 * 1000)
+            < u64::from(self.config().min_speech_ms) * u64::from(SAMPLE_RATE);
+        if too_short && !cut {
             self.events.push(SegmentEvent::Discarded {
                 start: secs(start),
                 end: secs(speech_end),
@@ -508,10 +553,14 @@ impl Segmenter {
     }
 
     /// Outside speech, only the pre-roll (and the frames of a possible
-    /// onset) is kept.
+    /// onset) is kept; before the first onset, the stream's first second
+    /// too ([`STARTUP_MS`]).
     fn trim_idle(&mut self) {
         let cfg = self.config();
         let keep = (samples_of(cfg.pre_roll_ms) as usize) + frames(cfg.onset_ms).max(1) * FRAME + FRAME;
+        if !self.heard && self.pos <= samples_of(STARTUP_MS) + keep as u64 {
+            return;
+        }
         while self.audio.len() > keep {
             let excess = self.audio.len() - keep;
             self.audio.drain(..excess);
@@ -667,6 +716,146 @@ mod tests {
         assert!(utts.iter().all(|u| u.samples.len() as f64 / 16_000.0 <= 4.0 + 0.05));
         // Nothing is lost between the pieces.
         assert!((utts[1].audio_start - (utts[0].audio_start + utts[0].samples.len() as f64 / 16_000.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_continuation_of_a_cut_utterance_is_announced() {
+        // A listener that hears `SpeechEnded` for the cut piece must learn
+        // that the speaker goes on, in either mode.
+        let audio = scene(12.0, 0.003, 0.3, &[(0.5, 11.0)], 7);
+        let cfg = VadConfig { max_utterance_secs: 4.0, ..VadConfig::default() };
+        for mode in [Mode::Continuous, Mode::PushToTalk] {
+            let mut seg = Segmenter::new(cfg.clone(), mode);
+            seg.set_pressed(true);
+            let mut events = Vec::new();
+            for (i, c) in audio.chunks(320).enumerate() {
+                seg.set_pressed((i as f64 * 0.02) < 11.0);
+                events.extend(seg.push(c, false));
+            }
+            events.extend(seg.finish());
+            let utts = utterances(&events);
+            assert!(utts.len() >= 3 && utts[0].cut, "{mode:?}: {events:?}");
+            // Each utterance (and each discard) is preceded by its own start.
+            let mut open = false;
+            for e in &events {
+                match e {
+                    SegmentEvent::SpeechStarted { .. } => {
+                        assert!(!open, "{mode:?}: two starts in a row: {events:?}");
+                        open = true;
+                    }
+                    SegmentEvent::Utterance(_) | SegmentEvent::Discarded { .. } => {
+                        assert!(open, "{mode:?}: an end without a start: {events:?}");
+                        open = false;
+                    }
+                }
+            }
+            let cut_end = utts[0].audio_start + utts[0].samples.len() as f64 / 16_000.0;
+            let next = events
+                .iter()
+                .skip_while(|e| !matches!(e, SegmentEvent::Utterance(_)))
+                .find_map(|e| match e {
+                    SegmentEvent::SpeechStarted { at } => Some(*at),
+                    _ => None,
+                })
+                .expect("a start after the cut");
+            assert!((next - cut_end).abs() < 1e-9, "{mode:?}: continuation at {next}, cut at {cut_end}");
+        }
+    }
+
+    #[test]
+    fn gated_audio_does_not_become_the_next_pre_roll() {
+        // The character speaks until 2.0 s (gated); the user starts at
+        // 2.06 s, inside what would be the pre-roll.
+        let audio = scene(5.0, 0.003, 0.3, &[(1.0, 2.0), (2.06, 3.5)], 11);
+        let mut seg = Segmenter::new(VadConfig::default(), Mode::Continuous);
+        let mut events = Vec::new();
+        for (i, c) in audio.chunks(320).enumerate() {
+            events.extend(seg.push(c, (i as f64 * 0.02) < 2.0));
+        }
+        events.extend(seg.finish());
+        let utts = utterances(&events);
+        assert_eq!(utts.len(), 1, "{events:?}");
+        assert!(utts[0].audio_start >= 2.0 - 1e-9, "gated audio from {:.3} s", utts[0].audio_start);
+        let first = (utts[0].audio_start * 16_000.0).round() as usize;
+        assert_eq!(&utts[0].samples[..100], &audio[first..first + 100]);
+    }
+
+    #[test]
+    fn a_sample_that_is_not_a_number_does_not_deafen_the_detector() {
+        let mut audio = scene(10.0, 0.003, 0.3, &[(4.0, 6.0)], 3);
+        audio[16_000] = f32::NAN;
+        audio[16_500] = f32::INFINITY;
+        let mut seg = Segmenter::new(VadConfig::default(), Mode::Continuous);
+        let events = run(&mut seg, &audio, 320);
+        let utts = utterances(&events);
+        assert_eq!(utts.len(), 1, "{events:?} last frame {:?}", seg.last_frame());
+        assert!((utts[0].start - 4.0).abs() < 0.08);
+        assert!(seg.last_frame().is_some_and(|f| f.level_db.is_finite() && f.floor_db.is_finite()));
+        // A bad sample inside an utterance reaches the recogniser as silence.
+        audio[4 * 16_000 + 4000] = f32::NAN;
+        let utts = split(&audio, &VadConfig::default());
+        assert!(utts.iter().all(|u| u.samples.iter().all(|x| x.is_finite())));
+    }
+
+    #[test]
+    fn push_to_talk_hears_a_quiet_microphone() {
+        // Clear speech at about -61 dBFS over a -85 dBFS floor: below the
+        // absolute minimum, so continuous listening ignores it, but a held
+        // key takes it.
+        let audio = scene(5.0, 0.0001, 0.003, &[(1.2, 2.8)], 12);
+        let mut seg = Segmenter::new(VadConfig::default(), Mode::PushToTalk);
+        let mut events = Vec::new();
+        for (i, c) in audio.chunks(320).enumerate() {
+            seg.set_pressed((1.0..3.0).contains(&(i as f64 * 0.02)));
+            events.extend(seg.push(c, false));
+        }
+        events.extend(seg.finish());
+        let utts = utterances(&events);
+        assert_eq!(utts.len(), 1, "{events:?}");
+        assert!(utts[0].speech_secs > 1.0, "{}", utts[0].speech_secs);
+        assert!(split(&audio, &VadConfig::default()).is_empty());
+    }
+
+    #[test]
+    fn a_recording_that_begins_mid_word_keeps_the_word() {
+        // A vowel from the first sample to 0.4 s (no background before it to
+        // learn the floor from), a breath, then syllables.
+        let mut audio = scene(4.0, 0.003, 0.3, &[(0.5, 2.0)], 13);
+        for (i, x) in audio.iter_mut().enumerate().take(6400) {
+            let t = i as f64 / 16_000.0;
+            let voice: f64 = (1..6).map(|h| (2.0 * std::f64::consts::PI * 220.0 * h as f64 * t).sin() / h as f64).sum();
+            *x += (voice * 0.15) as f32;
+        }
+        let utts = split(&audio, &VadConfig::default());
+        assert_eq!(utts.len(), 1, "{utts:?}");
+        assert_eq!(utts[0].audio_start, 0.0, "the first word is lost: {:?}", (utts[0].audio_start, utts[0].start));
+        assert_eq!(&utts[0].samples[..100], &audio[..100]);
+        // Later onsets keep the ordinary pre-roll.
+        let audio = scene(6.0, 0.003, 0.3, &[(0.5, 1.5), (3.0, 4.0)], 14);
+        let utts = split(&audio, &VadConfig::default());
+        assert_eq!(utts.len(), 2);
+        assert!((utts[1].start - utts[1].audio_start - 0.3).abs() < 0.03);
+    }
+
+    #[test]
+    fn a_turn_of_exactly_the_minimum_speech_is_kept() {
+        // 803 frames of a 500 Hz tone (16.06 s, faded in and out within its
+        // first and last frames, so the high-pass rings into neither
+        // neighbour) against a 16 060 ms minimum: in f32 milliseconds
+        // 803 × 0.02 s × 1000 comes out just under 16 060.
+        let mut audio = scene(19.0, 0.003, 0.0, &[], 15);
+        let (from, n, fade) = (16_000, 803 * FRAME, 80);
+        for (i, x) in audio[from..from + n].iter_mut().enumerate() {
+            let edge = (i.min(n - 1 - i) as f64 / fade as f64).min(1.0);
+            let gain = 0.5 - 0.5 * (std::f64::consts::PI * edge).cos();
+            *x += ((2.0 * std::f64::consts::PI * 500.0 * i as f64 / 16_000.0).sin() * gain) as f32 * 0.3;
+        }
+        let cfg = VadConfig { min_speech_ms: 16_060, ..VadConfig::default() };
+        let mut seg = Segmenter::new(cfg, Mode::Continuous);
+        let events = run(&mut seg, &audio, 320);
+        let utts = utterances(&events);
+        assert_eq!(utts.len(), 1, "{events:?}");
+        assert_eq!(utts[0].speech_secs, (803.0 * FRAME_SECS) as f32);
     }
 
     #[test]

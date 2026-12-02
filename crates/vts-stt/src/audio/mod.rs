@@ -9,6 +9,18 @@ pub use resample::{Resampler, resample};
 
 use crate::{Error, SAMPLE_RATE};
 
+/// The highest sample rate taken (384 kHz, the fastest audio interfaces).
+pub const MAX_SAMPLE_RATE: u32 = 384_000;
+
+/// Refuses a sample rate that is not audio: 0, or above
+/// [`MAX_SAMPLE_RATE`].
+pub fn check_rate(rate: u32) -> Result<(), Error> {
+    if rate == 0 || rate > MAX_SAMPLE_RATE {
+        return Err(Error::Audio(format!("a sample rate of {rate} Hz (1 to {MAX_SAMPLE_RATE} Hz is audio)")));
+    }
+    Ok(())
+}
+
 /// Mono audio.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Audio {
@@ -26,8 +38,8 @@ impl Audio {
         self.samples.len() as f64 / f64::from(self.sample_rate.max(1))
     }
 
-    /// Reads a WAV file (8 to 32-bit integer or 32-bit float PCM),
-    /// averaging its channels.
+    /// Reads a WAV file (8 to 32-bit integer or 32-bit float PCM, at a
+    /// sample rate [`check_rate`] takes), averaging its channels.
     pub fn read_wav(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
         let bad = |e: hound::Error| match e {
@@ -36,7 +48,11 @@ impl Audio {
         };
         let reader = hound::WavReader::open(path).map_err(bad)?;
         let spec = reader.spec();
-        let channels = usize::from(spec.channels.max(1));
+        check_rate(spec.sample_rate).map_err(|e| Error::Audio(format!("{}: {e}", path.display())))?;
+        if spec.channels == 0 {
+            return Err(Error::Audio(format!("{}: no channels", path.display())));
+        }
+        let channels = usize::from(spec.channels);
         let interleaved: Vec<f32> = match spec.sample_format {
             hound::SampleFormat::Float => reader.into_samples::<f32>().collect::<Result<_, _>>().map_err(bad)?,
             hound::SampleFormat::Int => {
@@ -117,6 +133,43 @@ mod tests {
         assert_eq!(b.sample_rate, 8000);
         assert_eq!(b.samples, vec![0.25, -1.0]);
         assert!(Audio::read_wav(dir.join("missing.wav")).unwrap_err().to_string().contains("missing.wav"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A 16-bit mono WAV with any header sample rate (hound refuses to
+    /// write a rate of 0, so the header is written by hand).
+    fn wav_with_rate(path: &Path, rate: u32) {
+        let data: Vec<u8> = [0i16, 1000, -1000, 0].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut b = Vec::new();
+        b.extend(b"RIFF");
+        b.extend((36 + data.len() as u32).to_le_bytes());
+        b.extend(b"WAVEfmt ");
+        b.extend(16u32.to_le_bytes());
+        b.extend(1u16.to_le_bytes()); // PCM
+        b.extend(1u16.to_le_bytes()); // mono
+        b.extend(rate.to_le_bytes());
+        b.extend(rate.wrapping_mul(2).to_le_bytes());
+        b.extend(2u16.to_le_bytes());
+        b.extend(16u16.to_le_bytes());
+        b.extend(b"data");
+        b.extend((data.len() as u32).to_le_bytes());
+        b.extend(data);
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn rates_that_are_not_audio_are_refused_not_panicked_on() {
+        let dir = std::env::temp_dir().join(format!("vts-stt-rate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for rate in [0, 999_999_999] {
+            let path = dir.join(format!("r{rate}.wav"));
+            wav_with_rate(&path, rate);
+            let e = Audio::read_wav(&path).unwrap_err();
+            assert!(matches!(e, Error::Audio(_)) && e.to_string().contains("sample rate"), "{rate}: {e}");
+        }
+        wav_with_rate(&dir.join("ok.wav"), 44_100);
+        let ok = Audio::read_wav(dir.join("ok.wav")).unwrap();
+        assert_eq!((ok.sample_rate, ok.to_16k().samples.len()), (44_100, 2));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

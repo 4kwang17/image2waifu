@@ -63,14 +63,14 @@ its CER equals the others').
   `preference(Option<Language>, cpu)`, `default_for`; `hub::resolve(spec)`
   takes a name, a repository id or a directory.
 - `audio::Audio` (`read_wav`, `write_wav`, `to_16k`), `audio::resample`,
-  `audio::Resampler` (streaming).
+  `audio::Resampler` (streaming), `audio::check_rate`.
 - `vad::{Vad, VadConfig, Segmenter, Mode, Segment, SegmentEvent, split}`.
 - `listener::{Listener, ListenerConfig, ListenerHandle, Source, Event,
   Utterance, Discard, NotStarted}`; `Listener::try_start` hands the
   transcriber back when the source cannot open, so the live runtime's ears
   (`docs/design/live.md` 6.3) can try another source without loading the
   model again.
-- `mic::{open, input_devices}` (the default `mic` feature).
+- `mic::{open, input_devices, StreamError}` (the default `mic` feature).
 - `cer::{normalise, distance, cer}`.
 - `DeviceChoice` (`cpu`, the default; `auto`; `cuda:N`; `metal`),
   `device::{default_dtype, parse_dtype, describe}`.
@@ -336,9 +336,12 @@ both the recogniser stays on the CPU.
 ## Audio input
 
 - **Files**: `Audio::read_wav` (`hound`) reads 8 to 32-bit integer and
-  32-bit float PCM, averages channels and refuses non-finite samples;
+  32-bit float PCM, averages channels and refuses non-finite samples, no
+  channels, and sample rates that are not audio (`check_rate`: 1 Hz to
+  384 kHz; a header with a rate of 0 used to panic in the resampler);
   `write_wav` writes 32-bit float (exact samples, so the transformers
-  comparison reads what the port read).
+  comparison reads what the port read). `Source::Samples` is checked the
+  same way.
 - **Resampling**: `audio/resample.rs`, our own band-limited interpolation
   at a rational ratio (the rates over their greatest common divisor, `L`
   phases of a Kaiser-windowed sinc, β 8.6, 24 lobes each side, cutoff at
@@ -347,14 +350,25 @@ both the recogniser stays on the CPU.
   stay aligned. Streaming in any chunk sizes gives the same samples as one
   pass. A 1 kHz tone comes through from 48, 44.1, 24 and 22.05 kHz within
   0.003 of the ideal 16 kHz tone, and a 9.5 kHz tone (which would alias)
-  comes out about 100 dB down.
+  comes out about 100 dB down. A rate that shares no factor with 16 kHz
+  (44 101 Hz: `L` = 16 000) would need 16 000 phases (80 MB and seconds of
+  set-up at 384 kHz); past 1024 the table holds 1024 evenly spaced phases
+  and interpolates linearly between two, with the same pass and stop
+  figures. Every common rate needs fewer (11.025 kHz: 640) and keeps its
+  exact table.
 - **Microphone**: `mic.rs` opens cpal's default input device (or the one
   whose id or name contains a given string) in its default configuration,
-  averages channels and converts every sample format to f32 in the audio
-  callback, which only copies the samples into a channel. cpal 0.18.2 is
-  the version rodio already brought into the workspace (ALSA on Linux,
-  which PipeWire serves; CoreAudio; WASAPI). Checked here for a few seconds
-  on the laptop's default ALSA input (PipeWire behind it) at 48 kHz.
+  averages channels and converts every integer and float sample format
+  (8 to 64-bit, 24-bit packed in 32 included) to f32 in the audio callback,
+  which only copies the samples, with their rate, into a channel (so the
+  first callbacks, which run before `open` returns, are not lost). A
+  stream error that ends capture (the device unplugged, the sound server
+  gone, the stream invalidated) is `StreamError { fatal: true }`: the
+  listener reports it and finishes. Others (an overrun) are reported at
+  most once every 10 s, and capture goes on. cpal 0.18.2 is the version
+  rodio already brought into the workspace (ALSA on Linux, which PipeWire
+  serves; CoreAudio; WASAPI). Checked here for a few seconds on the
+  laptop's default ALSA input (PipeWire behind it) at 48 kHz.
 
 ## Turn detection
 
@@ -373,12 +387,37 @@ The segmenter (continuous mode): 60 ms of starting frames in a row is an
 onset (`SpeechStarted` at the first of them); the utterance keeps 300 ms of
 audio from before it, so the first consonant is not cut; 600 ms of quiet
 ends the turn, and the utterance keeps 200 ms of that quiet; less than
-200 ms of speech is `Discarded { TooShort }` (a cough, a click, a door). An
-utterance reaching 28 s is cut (`cut: true`) and the next one starts at
-once with nothing lost between them, since Whisper hears at most 30 s.
-Push-to-talk mode takes what lies between press and release, with the same
-pre-roll and 200 ms after the release, and discards it when the detector
-heard less than 200 ms of speech in it.
+200 ms of speech (counted in whole frames) is `Discarded { TooShort }` (a
+cough, a click, a door). An utterance reaching 28 s is cut (`cut: true`)
+and the next one starts at once with nothing lost between them, since
+Whisper hears at most 30 s; it is announced with its own `SpeechStarted`,
+so every utterance and discard follows one and a listener knows the
+speaker goes on. Push-to-talk mode takes what lies between press and
+release, with the same pre-roll and 200 ms after the release, and discards
+it when the detector heard less than 200 ms of speech in it. There speech
+is judged against the floor alone once the floor rests on half a second
+of background: the press says someone speaks, and a quiet microphone
+(speech peaking at −50 dBFS, its loudest frame at −60, which whisper-small
+transcribes perfectly) was discarded as too short by the −55 dBFS minimum.
+In continuous mode the minimum stays (below it is mostly the room).
+
+A stream that begins mid-word has no background to learn the floor from:
+its first frames become the floor, and the onset waits for the speaker's
+first pause (0.3 to 0.5 s into the voice clips cut to start inside a
+word), past the 300 ms pre-roll. So before the first onset, within the
+stream's first second, the pre-roll reaches back to the stream's start.
+Not learning the levels of a possible onset at all (a reviewer's
+suggestion) would fix that too, but a microphone that opens on a steady
+noise above −55 dBFS (a fan, a PC) would then start a 28 s "turn" of it
+at once; learned, the noise is the floor from its first frame.
+
+Gated frames start nothing, drop speech in progress, do not move the
+floor, and are dropped from the pre-roll buffer: a user who starts within
+300 ms of the character's last word does not carry her voice (or its
+echo) into the utterance. Samples that are not numbers are taken as
+silence (one NaN used to leave the high-pass filter's state NaN, and the
+detector deaf for good); the listener reports the first chunk that has
+them.
 
 | setting (`VadConfig`) | default |
 |---|---|
@@ -407,15 +446,17 @@ itself. The options:
 1. **Push-to-talk**: the user holds a key. Nothing is heard otherwise, so
    no echo, at the price of a hand. `Mode::PushToTalk`; a press opens the
    microphone even while the character speaks (the app should stop the
-   character's voice: the user is interrupting).
+   character's voice: the user is interrupting), and the utterance it
+   starts finishes, its 200 ms after the release included, whatever the
+   character does then; only the mute stops it.
 2. **Half-duplex** (the default for continuous listening): while the
    character speaks the microphone is ignored. The app calls
    `ListenerHandle::set_speaking(true)` when its audio starts playing and
    `false` when it ends, or `mute_for(clip length)`; 300 ms more are
    ignored after it ends (`echo_tail_ms`: the output's latency and the
    room's reverberation). Gated frames start nothing, drop speech in
-   progress (`Discarded { Muted }`) and do not move the noise floor. The
-   cost: the user cannot interrupt by voice.
+   progress (`Discarded { Muted }`), do not move the noise floor and do not
+   become pre-roll. The cost: the user cannot interrupt by voice.
 3. **Echo cancellation** (later): subtract the known playback signal from
    the microphone (an adaptive filter such as WebRTC's AEC3, or the
    platform's: PipeWire's echo-cancel module, the browser's
@@ -439,7 +480,13 @@ mic (cpal) or file        resample to 16 kHz,       Whisper, then the checks
 
 `Listener::start(transcriber, source, config)` moves the transcriber into
 its thread; `stop()` (or `wait()` for a file) finishes what was said,
-joins the threads and gives the transcriber back. `Source::Microphone`,
+joins the threads and gives the transcriber back. Stopping runs
+downstream: the source thread ends (the microphone stream, and the senders
+in its callbacks, go with it), the turns thread finishes the utterance in
+progress once its channel closes, the transcriber answers what it was
+given, and `Finished` is the last event; `Started` is sent before any
+thread runs, so it is the first. A microphone that is lost mid-stream
+ends the listener the same way, after an `Error`. `Source::Microphone`,
 `Source::File { path, realtime }` and `Source::Samples { audio, realtime }`
 (a file or samples at the pace of real time, as a microphone delivers
 them, or as fast as possible). Events: `Started`, `SpeechStarted { at }`
@@ -452,6 +499,10 @@ speech on the wall clock (the live runtime counts its latencies from it,
 `docs/design/live.md` 6.3). `ListenerHandle` (cloneable, any thread):
 `set_muted`, `set_speaking`, `mute_for`, `set_pressed`, `set_mode`,
 `level_db` (a meter), `position_secs`, `gated`, `stop`.
+
+The channels between the threads are unbounded: when transcription runs
+slower than real time (a large model on the CPU, RTF 1.1 to 1.6) turns
+queue up and none is shed ("Not built yet").
 
 `ListenerConfig::judge` decides what a transcript is; a turn becomes
 `Discarded` when:
@@ -500,9 +551,11 @@ runtime's ears (`docs/design/live.md` 8).
 
 ## Tests
 
-`cargo test -p vts-stt` runs the unit tests (front end, filters,
-resampler, WAV, VAD and segmenter on synthetic scenes, decoding helpers,
-weights reader, hub lookup, the listener's gate) and the committed
+`cargo test -p vts-stt` runs the unit tests (front end, filters, resampler,
+WAV and its rates, VAD and segmenter on synthetic scenes, decoding helpers
+and checks, configuration checks, weights reader, hub lookup, the
+listener's gate and turns: a push-to-talk tail while the character speaks,
+samples that are not numbers, the shutdown order) and the committed
 front-end fixture. `cargo test --release -p vts-stt --test model` needs the
 checkpoints in the Hugging Face cache and the clips in
 `workspace/out/integrate`, and says what it skips without them:
@@ -524,7 +577,17 @@ the project's Python environment, `python -I`).
   near ties between the top tokens are exposed to f16 rounding.
 - Silero VAD on candle (its weights are an ONNX or TorchScript graph with an
   LSTM, not a safetensors checkpoint), and an end-of-turn judgement from
-  the text (a sentence that ends in て or 고 is probably not finished).
+  the text (a sentence that ends in て or 고 is probably not finished). The
+  energy detector takes any sound that starts (a fan, a TV, a notification
+  from the PC's own speakers) as a `SpeechStarted`; a steady one runs into
+  the 28 s cut, and its levels then become the floor. Measured: a fan at
+  −38 dBFS from 5 s made one 27.7 s turn, dropped as unsure, and the
+  speech after it was heard. A monologue that runs 28 s without a 600 ms
+  pause raises the floor the same way, which can end its continuation
+  early.
+- `min_level_db` (−55 dBFS) for continuous listening on a quiet microphone:
+  the ears' settings do not expose it yet, and there is no input gain or
+  AGC.
 - Echo cancellation, for barge-in while the character speaks.
 - An initial prompt (`<|startofprev|>` and text) to bias spelling towards
   the character's name: needs the BPE encoder; only decoding is built.
@@ -535,6 +598,12 @@ the project's Python environment, `python -I`).
   are cut by the detector instead).
 - A test set of real recordings (several speakers, real microphones and
   rooms), with consent, to rank the models beyond TTS clips.
+- Bounded queues: shedding turns that went stale while transcription fell
+  behind real time, a time limit on a turn's whole fallback chain, and a
+  capture callback that does not allocate (it copies each buffer into a
+  new `Vec` for the channel).
+- Reopening the microphone after it is lost (the listener finishes and a
+  new one has to be started), and following a changed default input.
 - Languages beyond Korean and Japanese in the default detection (others
   are forced into one of the two), and refusing detection with a
   Japanese-only checkpoint (kotoba-whisper's vocabulary still names every

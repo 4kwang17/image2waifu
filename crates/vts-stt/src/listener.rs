@@ -16,7 +16,9 @@
 //! A [`ListenerHandle`] mutes the microphone, tells the listener
 //! when the character speaks (half-duplex: its own voice from the speakers
 //! is not transcribed, see stt.md "Echo"), presses and releases
-//! push-to-talk, and stops it all.
+//! push-to-talk, and stops it all. Stopping runs downstream: the source
+//! ends, the turns thread finishes what was said, the transcriber answers
+//! it, and [`Event::Finished`] comes last.
 //!
 //! The gate follows AIRI's echo gate (MIT,
 //! `packages/stage-ui/src/stores/voice.ts`: speech is accepted while the
@@ -24,7 +26,7 @@
 //! listener does not have yet).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -71,7 +73,7 @@ pub struct ListenerConfig {
     /// confidence is below [`no_speech_max_confidence`](Self::no_speech_max_confidence)
     /// is taken as having no words. Stricter than transformers' rule (which
     /// needs an average log probability below -1): Whisper writes "MBC 뉴스
-    /// ...입니다" over silence at exactly -1.00 (stt.md, "Hallucinations").
+    /// ...입니다" over silence at exactly -1.00 (stt.md, "Listener").
     pub no_speech_prob: f32,
     pub no_speech_max_confidence: f32,
 }
@@ -196,7 +198,8 @@ pub enum Event {
         end: f64,
         reason: Discard,
     },
-    /// Something failed; listening may go on (a bad utterance) or end.
+    /// Something failed; listening goes on (a bad utterance, an overrun) or
+    /// ends ([`Event::Finished`] follows: the microphone was unplugged).
     Error(String),
     /// The source ended or the listener was stopped; nothing follows.
     Finished,
@@ -215,7 +218,7 @@ struct Shared {
     speaking_ended: Mutex<Option<Instant>>,
     mute_until: Mutex<Option<Instant>>,
     /// Stream samples the turns thread has handled.
-    position: AtomicU32,
+    position: AtomicU64,
 }
 
 fn mode_code(mode: Mode) -> u8 {
@@ -276,7 +279,7 @@ impl ListenerHandle {
 
     /// Seconds of audio handled so far.
     pub fn position_secs(&self) -> f64 {
-        f64::from(self.shared.position.load(Ordering::Relaxed)) / f64::from(SAMPLE_RATE)
+        self.shared.position.load(Ordering::Relaxed) as f64 / f64::from(SAMPLE_RATE)
     }
 
     /// Asks the listener to stop; [`Event::Finished`] follows.
@@ -284,7 +287,9 @@ impl ListenerHandle {
         self.shared.stop.store(true, Ordering::SeqCst);
     }
 
-    /// Whether input is ignored now.
+    /// Whether input is ignored now. (The listener still lets a
+    /// push-to-talk utterance under way finish, the tail after the release
+    /// included, unless muted.)
     pub fn gated(&self) -> bool {
         let s = &self.shared;
         if s.muted.load(Ordering::SeqCst) {
@@ -368,7 +373,7 @@ impl Listener {
             level: AtomicU32::new((-100f32).to_bits()),
             speaking_ended: Mutex::new(None),
             mute_until: Mutex::new(None),
-            position: AtomicU32::new(0),
+            position: AtomicU64::new(0),
         });
         let handle = ListenerHandle { shared, echo_tail: Duration::from_millis(u64::from(config.echo_tail_ms)) };
         let (event_tx, events) = mpsc::channel();
@@ -441,6 +446,8 @@ impl Drop for Listener {
     }
 }
 
+/// Starts the source thread. [`Event::Started`] is sent from here, before
+/// any other thread runs, so it is always the first event.
 fn spawn_source(
     source: Source,
     chunks: Sender<Chunk>,
@@ -463,17 +470,27 @@ fn spawn_source(
             let thread = spawn(
                 "vts-stt-mic",
                 Box::new(move || {
-                    let rate = Arc::new(AtomicU32::new(0));
-                    let rate_in = Arc::clone(&rate);
+                    let lost = Arc::new(AtomicBool::new(false));
+                    let lost_in = Arc::clone(&lost);
                     let sink = chunks.clone();
+                    let mut reported: Option<Instant> = None;
                     let opened = crate::mic::open(
                         device.as_deref(),
-                        move |samples| {
-                            let _ =
-                                sink.send(Chunk { samples: samples.to_vec(), rate: rate_in.load(Ordering::Relaxed) });
+                        move |samples, rate| {
+                            let _ = sink.send(Chunk { samples: samples.to_vec(), rate });
                         },
                         move |e| {
-                            let _ = errors.send(Event::Error(format!("microphone: {e}")));
+                            if e.fatal {
+                                // The device is gone: listening ends (the
+                                // stream is dropped, and `Finished` follows).
+                                lost_in.store(true, Ordering::SeqCst);
+                                let _ = errors.send(Event::Error(format!("microphone: {}", e.message)));
+                            } else if reported.is_none_or(|t| t.elapsed() >= ERROR_INTERVAL) {
+                                // Overruns and the like: capture goes on; one
+                                // report in a while is enough.
+                                reported = Some(Instant::now());
+                                let _ = errors.send(Event::Error(format!("microphone: {}", e.message)));
+                            }
                         },
                     );
                     let mic = match opened {
@@ -483,11 +500,12 @@ fn spawn_source(
                             return;
                         }
                     };
-                    rate.store(mic.sample_rate, Ordering::Relaxed);
                     let _ = ready_tx.send(Ok((mic.name.clone(), mic.sample_rate)));
-                    while !handle.shared.stop.load(Ordering::SeqCst) {
+                    while !handle.shared.stop.load(Ordering::SeqCst) && !lost.load(Ordering::SeqCst) {
                         std::thread::sleep(Duration::from_millis(20));
                     }
+                    // The stream (and its callbacks' senders) goes first, so
+                    // nothing is sent after the turns thread has ended.
                     drop(mic);
                     drop(chunks);
                 }),
@@ -506,25 +524,25 @@ fn spawn_source(
         }
         Source::File { path, realtime } => {
             let audio = Audio::read_wav(&path)?;
-            let name = format!("file: {}", path.display());
-            spawn("vts-stt-file", Box::new(move || feed(audio, realtime, name, chunks, events, handle)))
+            let _ = events
+                .send(Event::Started { source: format!("file: {}", path.display()), sample_rate: audio.sample_rate });
+            spawn("vts-stt-file", Box::new(move || feed(audio, realtime, chunks, handle)))
         }
         Source::Samples { audio, realtime } => {
-            spawn("vts-stt-samples", Box::new(move || feed(audio, realtime, "samples".into(), chunks, events, handle)))
+            crate::audio::check_rate(audio.sample_rate)?;
+            let _ = events.send(Event::Started { source: "samples".into(), sample_rate: audio.sample_rate });
+            spawn("vts-stt-samples", Box::new(move || feed(audio, realtime, chunks, handle)))
         }
     }
 }
 
+/// The least time between two reports of a microphone error that does not
+/// end capture.
+#[cfg(feature = "mic")]
+const ERROR_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Sends `audio` in 20 ms chunks, at the pace of real time if asked.
-fn feed(
-    audio: Audio,
-    realtime: bool,
-    name: String,
-    chunks: Sender<Chunk>,
-    events: Sender<Event>,
-    handle: ListenerHandle,
-) {
-    let _ = events.send(Event::Started { source: name, sample_rate: audio.sample_rate });
+fn feed(audio: Audio, realtime: bool, chunks: Sender<Chunk>, handle: ListenerHandle) {
     let per_chunk = (audio.sample_rate as usize / 50).max(1);
     let began = Instant::now();
     for (i, c) in audio.samples.chunks(per_chunk).enumerate() {
@@ -543,6 +561,94 @@ fn feed(
     }
 }
 
+/// The turns thread's work, apart from its channels: resampling, the gate
+/// and the segmenter.
+struct Turns {
+    seg: Segmenter,
+    resampler: Option<Resampler>,
+    buf: Vec<f32>,
+    /// Whether samples that are not numbers were reported (once).
+    reported_bad: bool,
+}
+
+impl Turns {
+    fn new(config: &ListenerConfig) -> Self {
+        Self {
+            seg: Segmenter::new(config.vad.clone(), config.mode),
+            resampler: None,
+            buf: Vec::new(),
+            reported_bad: false,
+        }
+    }
+
+    /// Whether the segmenter is gated now. A push-to-talk utterance under
+    /// way finishes, the tail after the release included, whatever the
+    /// character does (the press opened the microphone): only the user's
+    /// mute stops it.
+    fn gated(&self, handle: &ListenerHandle) -> bool {
+        if self.seg.mode() == Mode::PushToTalk && self.seg.in_speech() {
+            handle.shared.muted.load(Ordering::SeqCst)
+        } else {
+            handle.gated()
+        }
+    }
+
+    /// One chunk of the source: what the segmenter found, and an error to
+    /// report (the first chunk with samples that are not numbers).
+    fn feed(&mut self, chunk: &Chunk, handle: &ListenerHandle) -> (Vec<SegmentEvent>, Option<String>) {
+        if chunk.rate == 0 {
+            return (Vec::new(), None);
+        }
+        let mut error = None;
+        let bad = chunk.samples.iter().filter(|x| !x.is_finite()).count();
+        let clean: std::borrow::Cow<'_, [f32]> = if bad == 0 {
+            std::borrow::Cow::Borrowed(&chunk.samples)
+        } else {
+            if !self.reported_bad {
+                self.reported_bad = true;
+                error = Some(format!(
+                    "the input has samples that are not numbers ({bad} in a chunk of {}); they are heard as silence",
+                    chunk.samples.len()
+                ));
+            }
+            chunk.samples.iter().map(|&x| if x.is_finite() { x } else { 0.0 }).collect()
+        };
+        let r = self.resampler.get_or_insert_with(|| Resampler::new(chunk.rate, SAMPLE_RATE));
+        if r.from_rate() != chunk.rate {
+            *r = Resampler::new(chunk.rate, SAMPLE_RATE);
+        }
+        self.buf.clear();
+        r.process(&clean, &mut self.buf);
+        let mode = if handle.shared.mode.load(Ordering::SeqCst) == mode_code(Mode::PushToTalk) {
+            Mode::PushToTalk
+        } else {
+            Mode::Continuous
+        };
+        self.seg.set_mode(mode);
+        self.seg.set_pressed(handle.shared.pressed.load(Ordering::SeqCst));
+        let gated = self.gated(handle);
+        let out = self.seg.push(&self.buf, gated);
+        if let Some(frame) = self.seg.last_frame() {
+            handle.shared.level.store(frame.level_db.to_bits(), Ordering::Relaxed);
+        }
+        handle.shared.position.store((self.seg.now() * f64::from(SAMPLE_RATE)) as u64, Ordering::Relaxed);
+        (out, error)
+    }
+
+    /// The source ended: what was said up to here still counts.
+    fn finish(&mut self, handle: &ListenerHandle) -> Vec<SegmentEvent> {
+        let mut out = Vec::new();
+        if let Some(r) = self.resampler.as_mut() {
+            self.buf.clear();
+            r.flush(&mut self.buf);
+            let gated = self.gated(handle);
+            out = self.seg.push(&self.buf, gated);
+        }
+        out.extend(self.seg.finish());
+        out
+    }
+}
+
 fn turns_thread(
     chunks: Receiver<Chunk>,
     jobs: Sender<Job>,
@@ -550,9 +656,7 @@ fn turns_thread(
     handle: ListenerHandle,
     config: ListenerConfig,
 ) {
-    let mut seg = Segmenter::new(config.vad.clone(), config.mode);
-    let mut resampler: Option<Resampler> = None;
-    let mut buf = Vec::new();
+    let mut turns = Turns::new(&config);
     // `now`: the stream time the segmenter has reached, to place a turn's
     // end on the wall clock.
     let emit = |events_out: Vec<SegmentEvent>, now: f64, jobs: &Sender<Job>| {
@@ -577,48 +681,25 @@ fn turns_thread(
             }
         }
     };
+    // Until the source ends: on `stop` it ends within a chunk, and what it
+    // still sends meanwhile is not heard.
     loop {
-        if handle.shared.stop.load(Ordering::SeqCst) {
-            break;
-        }
         let chunk = match chunks.recv_timeout(Duration::from_millis(50)) {
             Ok(c) => c,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        if chunk.rate == 0 {
+        if handle.shared.stop.load(Ordering::SeqCst) {
             continue;
         }
-        let r = resampler.get_or_insert_with(|| Resampler::new(chunk.rate, SAMPLE_RATE));
-        if r.from_rate() != chunk.rate {
-            *r = Resampler::new(chunk.rate, SAMPLE_RATE);
+        let (out, error) = turns.feed(&chunk, &handle);
+        if let Some(error) = error {
+            let _ = events.send(Event::Error(error));
         }
-        buf.clear();
-        r.process(&chunk.samples, &mut buf);
-        let mode = if handle.shared.mode.load(Ordering::SeqCst) == mode_code(Mode::PushToTalk) {
-            Mode::PushToTalk
-        } else {
-            Mode::Continuous
-        };
-        seg.set_mode(mode);
-        seg.set_pressed(handle.shared.pressed.load(Ordering::SeqCst));
-        let out = seg.push(&buf, handle.gated());
-        if let Some(frame) = seg.last_frame() {
-            handle.shared.level.store(frame.level_db.to_bits(), Ordering::Relaxed);
-        }
-        handle.shared.position.store((seg.now() * f64::from(SAMPLE_RATE)) as u32, Ordering::Relaxed);
-        emit(out, seg.now(), &jobs);
+        emit(out, turns.seg.now(), &jobs);
     }
-    // The source ended (or the listener stops): what was said up to here
-    // still counts.
-    if let Some(r) = resampler.as_mut() {
-        buf.clear();
-        r.flush(&mut buf);
-        let out = seg.push(&buf, handle.gated());
-        emit(out, seg.now(), &jobs);
-    }
-    let out = seg.finish();
-    emit(out, seg.now(), &jobs);
+    let out = turns.finish(&handle);
+    emit(out, turns.seg.now(), &jobs);
 }
 
 fn transcribe_thread(
@@ -675,7 +756,7 @@ mod tests {
                 level: AtomicU32::new(0),
                 speaking_ended: Mutex::new(None),
                 mute_until: Mutex::new(None),
-                position: AtomicU32::new(0),
+                position: AtomicU64::new(0),
             }),
             echo_tail: Duration::from_millis(150),
         }
@@ -703,5 +784,133 @@ mod tests {
         assert!(!h.gated());
         h.set_muted(true);
         assert!(h.gated());
+    }
+
+    /// Syllable-like speech over quiet noise (as the VAD tests make it).
+    fn speech(secs: f64, spans: &[(f64, f64)]) -> Vec<f32> {
+        let mut seed = 99u64;
+        (0..(secs * 16_000.0) as usize)
+            .map(|i| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let t = i as f64 / 16_000.0;
+                let mut x = (((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * 0.003;
+                if spans.iter().any(|&(a, b)| t >= a && t < b) {
+                    let syllable = (2.0 * std::f64::consts::PI * 3.0 * t).sin().abs();
+                    let voice: f64 =
+                        (1..6).map(|h| (2.0 * std::f64::consts::PI * 220.0 * h as f64 * t).sin() / h as f64).sum();
+                    x += (voice * syllable * 0.15) as f32;
+                }
+                x
+            })
+            .collect()
+    }
+
+    /// Feeds `audio` in 20 ms chunks at 16 kHz, calling `at` before each
+    /// with its time.
+    fn feed_turns(
+        turns: &mut Turns,
+        h: &ListenerHandle,
+        audio: &[f32],
+        mut at: impl FnMut(f64),
+    ) -> (Vec<SegmentEvent>, Vec<String>) {
+        let (mut events, mut errors) = (Vec::new(), Vec::new());
+        for (i, c) in audio.chunks(320).enumerate() {
+            at(i as f64 * 0.02);
+            let (out, error) = turns.feed(&Chunk { samples: c.to_vec(), rate: 16_000 }, h);
+            events.extend(out);
+            errors.extend(error);
+        }
+        events.extend(turns.finish(h));
+        (events, errors)
+    }
+
+    #[test]
+    fn a_push_to_talk_utterance_keeps_its_tail_while_the_character_speaks() {
+        // The key is held from 1.0 to 3.0 s over speech while the
+        // character's voice plays (or within its echo tail): the release
+        // tail must not gate the utterance away.
+        let audio = speech(5.0, &[(1.2, 2.9)]);
+        let h = handle();
+        h.set_mode(Mode::PushToTalk);
+        h.set_speaking(true);
+        let config = ListenerConfig { mode: Mode::PushToTalk, ..ListenerConfig::default() };
+        let mut turns = Turns::new(&config);
+        let (events, _) = feed_turns(&mut turns, &h, &audio, |t| h.set_pressed((1.0..3.0).contains(&t)));
+        let utterances: Vec<_> = events.iter().filter(|e| matches!(e, SegmentEvent::Utterance(_))).collect();
+        assert_eq!(utterances.len(), 1, "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, SegmentEvent::Discarded { .. })), "{events:?}");
+        // While the character speaks nothing else starts, and the user's
+        // mute still wins over a held key.
+        let mut turns = Turns::new(&config);
+        let (events, _) = feed_turns(&mut turns, &h, &audio, |t| {
+            h.set_pressed((1.0..3.0).contains(&t));
+            h.set_muted(t >= 2.0);
+        });
+        assert!(events.iter().any(|e| matches!(e, SegmentEvent::Discarded { reason: DiscardReason::Muted, .. })));
+        assert!(!events.iter().any(|e| matches!(e, SegmentEvent::Utterance(_))), "{events:?}");
+    }
+
+    #[test]
+    fn samples_that_are_not_numbers_are_reported_once_and_heard_as_silence() {
+        let mut audio = speech(6.0, &[(3.0, 4.5)]);
+        audio[8000] = f32::NAN;
+        audio[20_000] = f32::NEG_INFINITY;
+        let h = handle();
+        let mut turns = Turns::new(&ListenerConfig::default());
+        let (events, errors) = feed_turns(&mut turns, &h, &audio, |_| {});
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let utterances: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                SegmentEvent::Utterance(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(utterances.len(), 1, "{events:?}");
+        assert!((utterances[0].start - 3.0).abs() < 0.1);
+        assert!(h.level_db().is_finite());
+    }
+
+    #[test]
+    fn the_turns_thread_ends_after_its_source() {
+        // Stopping does not end the turns thread while the source can still
+        // send (an error from the microphone's callback, say), so nothing
+        // follows the transcriber's `Finished`.
+        let h = handle();
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Chunk>();
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (event_tx, events) = mpsc::channel();
+        let thread = {
+            let h = h.clone();
+            std::thread::spawn(move || turns_thread(chunk_rx, job_tx, event_tx, h, ListenerConfig::default()))
+        };
+        chunk_tx.send(Chunk { samples: vec![0.0; 320], rate: 16_000 }).unwrap();
+        h.stop();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!thread.is_finished(), "the turns thread ended before its source");
+        chunk_tx.send(Chunk { samples: speech(1.0, &[(0.0, 1.0)]), rate: 16_000 }).unwrap();
+        drop(chunk_tx);
+        thread.join().unwrap();
+        // What came after the stop was not heard.
+        assert!(job_rx.try_recv().is_err());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn started_comes_first_and_bad_sample_rates_are_refused() {
+        let h = handle();
+        let (chunk_tx, _chunk_rx) = mpsc::channel::<Chunk>();
+        let (event_tx, events) = mpsc::channel();
+        let source = Source::Samples { audio: Audio::new(vec![0.0; 1600], 16_000), realtime: false };
+        let thread = spawn_source(source, chunk_tx.clone(), event_tx.clone(), h.clone()).unwrap();
+        // Sent before the source thread could send anything.
+        assert!(matches!(events.try_recv(), Ok(Event::Started { sample_rate: 16_000, .. })));
+        thread.join().unwrap();
+        for rate in [0, 10_000_000] {
+            let source = Source::Samples { audio: Audio::new(vec![0.0; 1600], rate), realtime: true };
+            let error = spawn_source(source, chunk_tx.clone(), event_tx.clone(), h.clone()).unwrap_err();
+            assert!(matches!(error, Error::Audio(_)), "{rate}: {error}");
+        }
+        assert!(events.try_recv().is_err());
     }
 }

@@ -8,7 +8,10 @@
 //! `ZERO_CROSSINGS` lobes of `τ`, weighted by a sinc whose cutoff is just
 //! under the lower Nyquist frequency (anti-aliasing when going down). `τ`'s
 //! fractional part takes one of `L` values, so the weights are a table of
-//! `L` phases, each normalised to unit gain at DC.
+//! `L` phases, each normalised to unit gain at DC. Past [`MAX_PHASES`] (an
+//! odd rate such as 44 101 Hz has `L` = 16 000) the table holds that many
+//! evenly spaced phases and the weights between two of them are
+//! interpolated linearly, which keeps the table small at no audible cost.
 
 /// Lobes of the sinc on each side.
 const ZERO_CROSSINGS: f64 = 24.0;
@@ -16,6 +19,9 @@ const ZERO_CROSSINGS: f64 = 24.0;
 const ROLLOFF: f64 = 0.92;
 /// Kaiser window shape (about 85 dB of stopband).
 const KAISER_BETA: f64 = 8.6;
+/// The most phases tabulated; every common rate needs fewer (44.1 kHz to
+/// 16 kHz: 160; 11.025 kHz: 640).
+pub const MAX_PHASES: usize = 1024;
 
 /// A streaming resampler from one fixed rate to another.
 #[derive(Debug, Clone)]
@@ -27,7 +33,10 @@ pub struct Resampler {
     /// Input samples on each side of `τ` a phase reads.
     half: usize,
     taps: usize,
-    /// `[up][taps]`.
+    /// Tabulated phases: `up`, exact, or [`MAX_PHASES`], interpolated.
+    phases: usize,
+    /// `[phases (+ 1 when interpolated)][taps]`: row `k` is for a fractional
+    /// part of `k / phases`.
     table: Vec<f32>,
     /// Pending input; `buf[0]` is input sample `buf_start` (negative indices
     /// are the silence before the first sample).
@@ -40,6 +49,10 @@ pub struct Resampler {
 }
 
 impl Resampler {
+    /// # Panics
+    ///
+    /// If a rate is 0 (check rates from files and devices with
+    /// [`super::check_rate`]).
     pub fn new(from: u32, to: u32) -> Self {
         assert!(from > 0 && to > 0, "sample rates must be positive");
         let g = gcd(u64::from(from), u64::from(to));
@@ -48,10 +61,12 @@ impl Resampler {
         let reach = ZERO_CROSSINGS / cutoff;
         let half = reach.ceil() as usize;
         let taps = 2 * half + 1;
-        let mut table = vec![0f32; up as usize * taps];
+        let phases = (up as usize).min(MAX_PHASES);
+        let rows = if phases as u64 == up { phases } else { phases + 1 };
+        let mut table = vec![0f32; if up == down { 0 } else { rows * taps }];
         if up != down {
-            for p in 0..up as usize {
-                let frac = p as f64 / up as f64;
+            for p in 0..rows {
+                let frac = p as f64 / phases as f64;
                 let row = &mut table[p * taps..(p + 1) * taps];
                 let mut weights = vec![0f64; taps];
                 for (k, w) in weights.iter_mut().enumerate() {
@@ -76,6 +91,7 @@ impl Resampler {
             down,
             half,
             taps,
+            phases,
             table,
             buf: vec![0.0; half],
             buf_start: -(half as i64),
@@ -131,8 +147,17 @@ impl Resampler {
             }
             let start = (first - self.buf_start) as usize;
             let window = &self.buf[start..start + self.taps];
-            let row = &self.table[p * self.taps..(p + 1) * self.taps];
-            out.push(window.iter().zip(row).map(|(x, w)| x * w).sum());
+            let row = |k: usize| &self.table[k * self.taps..(k + 1) * self.taps];
+            let dot = |r: &[f32]| window.iter().zip(r).map(|(x, w)| x * w).sum::<f32>();
+            if self.phases as u64 == self.up {
+                out.push(dot(row(p)));
+            } else {
+                // Between tabulated phases `k` and `k + 1`.
+                let at = p as f64 * self.phases as f64 / self.up as f64;
+                let k = at.floor() as usize;
+                let w = (at - k as f64) as f32;
+                out.push(dot(row(k)) * (1.0 - w) + dot(row(k + 1)) * w);
+            }
             self.next += 1;
         }
         // Keep what the next output reads.
@@ -215,6 +240,27 @@ mod tests {
             eprintln!("{from} Hz: a 9.5 kHz tone at {db:.1} dB");
             assert!(db < -90.0, "{from}: {db} dB");
         }
+    }
+
+    #[test]
+    fn odd_rates_use_a_bounded_table_and_still_pass_and_stop() {
+        // 44 101 Hz and 383 999 Hz share no factor with 16 kHz: L = 16 000.
+        for from in [44_101, 383_999] {
+            let r = Resampler::new(from, 16_000);
+            // 1025 rows, not 16 000 (16 000 × 1255 weights at 383 999 Hz).
+            assert_eq!(r.table.len(), 1025 * r.taps, "{from}");
+            let pass = resample(&tone(1000.0, from, 1.0), from, 16_000);
+            assert_eq!(pass.len(), 16_000, "{from}");
+            let mid = &pass[2000..14_000];
+            let want = tone(1000.0, 16_000, 1.0);
+            let err = mid.iter().zip(&want[2000..14_000]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(err < 0.003, "{from}: {err}");
+            let stop = resample(&tone(9500.0, from, 1.0), from, 16_000);
+            let db = 20.0 * (rms(&stop[2000..14_000]) / 0.353_553).log10();
+            assert!(db < -90.0, "{from}: {db} dB");
+        }
+        // Common rates keep their exact tables.
+        assert_eq!(Resampler::new(11_025, 16_000).phases, 640);
     }
 
     #[test]
