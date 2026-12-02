@@ -23,7 +23,14 @@
 //!   (sampling from the 50 likeliest tokens, as transformers does).
 //! - When the probability of `<|nospeech|>` after `<|startoftranscript|>` is
 //!   above its threshold and the average log probability is below its
-//!   threshold, the audio is taken as having no speech.
+//!   threshold (or there is no log probability threshold, as in OpenAI's
+//!   `transcribe.py`), the audio is taken as having no speech.
+//!
+//! Two departures bound the cost of audio that sends Whisper into a loop
+//! (`docs/design/stt.md`, "Decoding"): an attempt that ends in a loop (a
+//! stretch of tokens repeated over and over) stops there and falls back at
+//! once, as the compression ratio of its continuation would make it; and
+//! [`token_limit`] caps the tokens by the audio's length.
 
 use super::config::GenerationConfig;
 use super::model::{CrossCache, Decoder, SelfCache};
@@ -63,8 +70,10 @@ pub struct DecodeOptions {
     /// retried (and, with a likely `<|nospeech|>`, dropped).
     pub logprob_threshold: Option<f32>,
     pub no_speech_threshold: Option<f32>,
-    /// At most this many tokens (the model's limit, 448 positions, always
-    /// applies).
+    /// At most this many tokens per attempt (the model's limit, 448
+    /// positions or the checkpoint's `max_length`, always applies). `None`:
+    /// [`crate::Transcriber::transcribe`] takes [`token_limit`] of the
+    /// audio's length; [`decode`] alone, the model's limit.
     pub max_new_tokens: Option<usize>,
     /// Seeds the sampling at temperatures above 0.
     pub seed: u64,
@@ -149,6 +158,58 @@ impl Specials {
     }
 }
 
+/// OpenAI's `sample_len`: at most this many tokens for a 30 s window.
+pub const MAX_TOKENS_PER_WINDOW: usize = 224;
+/// The tokens a second of speech may take: four to eight times what the
+/// voice clips take (2.2 to 4.7 a second), for fast talkers and scripts
+/// that cost more tokens per sound.
+pub const TOKENS_PER_SECOND: f32 = 20.0;
+
+/// The most tokens worth decoding for `audio_secs` of audio:
+/// `16 + 20 × seconds`, at most [`MAX_TOKENS_PER_WINDOW`]. A turn of noise
+/// that sends every temperature into a loop then costs a few hundred
+/// tokens, not 6 × 444.
+pub fn token_limit(audio_secs: f32) -> usize {
+    let per_second = (audio_secs.max(0.0) * TOKENS_PER_SECOND).ceil() as usize;
+    (16 + per_second).min(MAX_TOKENS_PER_WINDOW)
+}
+
+/// The longest repeated stretch [`ends_in_loop`] looks for, in tokens.
+const MAX_LOOP_PERIOD: usize = 48;
+/// The fewest tokens a loop spans before decoding gives up on it.
+const MIN_LOOP_TOKENS: usize = 24;
+
+/// Whether `tokens` end in a loop: the same stretch of up to
+/// [`MAX_LOOP_PERIOD`] tokens three times or more in a row, over at least
+/// [`MIN_LOOP_TOKENS`] tokens (the same token 24 times, a 12-token phrase
+/// three times). Greedy decoding that gets there goes on repeating to the
+/// token limit, and the result fails the compression-ratio check; speech
+/// does not repeat itself that exactly.
+pub fn ends_in_loop(tokens: &[u32]) -> bool {
+    (1..=MAX_LOOP_PERIOD).any(|period| {
+        let span = (3 * period).max(MIN_LOOP_TOKENS);
+        tokens.len() >= span && {
+            let tail = &tokens[tokens.len() - span..];
+            (period..span).all(|i| tail[i] == tail[i - period])
+        }
+    })
+}
+
+/// What the checks make of one attempt: whether to try the next
+/// temperature, and whether the audio has no speech (which ends the
+/// fallback). An average log probability that is not a number (all logits
+/// masked, an overflow in half precision) counts as low.
+fn verdict(ratio: f32, avg: f32, looped: bool, no_speech_prob: f32, opts: &DecodeOptions) -> (bool, bool) {
+    let low_logprob = opts.logprob_threshold.is_some_and(|t| avg.is_nan() || avg < t);
+    let needs_fallback =
+        looped || !avg.is_finite() || opts.compression_ratio_threshold.is_some_and(|t| ratio > t) || low_logprob;
+    // transformers needs both thresholds; with no log probability threshold
+    // OpenAI's rule (the no-speech probability alone) applies.
+    let no_speech = opts.no_speech_threshold.is_some_and(|t| no_speech_prob > t)
+        && (opts.logprob_threshold.is_none() || low_logprob);
+    if no_speech { (false, true) } else { (needs_fallback, false) }
+}
+
 /// Decodes one encoded utterance.
 pub fn decode(
     decoder: &Decoder,
@@ -182,7 +243,7 @@ pub fn decode(
             (code, prob, no_speech, rows[0].clone())
         }
     };
-    let room = decoder_room(decoder, cache.len());
+    let room = decoder.max_positions().min(generation.max_length).saturating_sub(cache.len());
     let max_new = opts.max_new_tokens.map_or(room, |m| m.min(room));
     let mut rng = SplitMix64(opts.seed);
     let mut result = None;
@@ -191,14 +252,7 @@ pub fn decode(
             sample_once(decoder, cross, generation, &sp, &cache, &first_logits, temperature, max_new, &mut rng)?;
         let ratio = compression_ratio(&attempt.tokens);
         let avg = attempt.sum_logprob / attempt.tokens.len().max(1) as f32;
-        let mut needs_fallback = opts.compression_ratio_threshold.is_some_and(|t| ratio > t);
-        let low_logprob = opts.logprob_threshold.is_some_and(|t| avg < t);
-        needs_fallback |= low_logprob;
-        let mut no_speech = false;
-        if opts.no_speech_threshold.is_some_and(|t| no_speech_prob > t) && low_logprob {
-            needs_fallback = false;
-            no_speech = true;
-        }
+        let (needs_fallback, no_speech) = verdict(ratio, avg, attempt.looped, no_speech_prob, opts);
         let truncated = attempt.tokens.last() != Some(&sp.eot);
         let mut tokens = attempt.tokens;
         if !truncated {
@@ -223,15 +277,12 @@ pub fn decode(
     Ok(result.expect("at least one temperature"))
 }
 
-/// Positions left in the decoder after `used`.
-fn decoder_room(decoder: &Decoder, used: usize) -> usize {
-    decoder.max_positions().saturating_sub(used)
-}
-
 struct Attempt {
     /// Generated tokens, `<|endoftext|>` included when reached.
     tokens: Vec<u32>,
     sum_logprob: f32,
+    /// Stopped early because the tokens ended in a loop.
+    looped: bool,
 }
 
 #[allow(clippy::too_many_arguments, reason = "the decoding state, passed once per temperature")]
@@ -274,13 +325,16 @@ fn sample_once(
         if token == sp.eot {
             break;
         }
+        if ends_in_loop(&tokens) {
+            return Ok(Attempt { tokens, sum_logprob, looped: true });
+        }
         if step + 1 == max_new {
             break;
         }
         let next: Vec<Vec<f32>> = decoder.forward(&[token], cross, &mut cache, &[0])?.to_vec2()?;
         logits = next.into_iter().next().expect("one row");
     }
-    Ok(Attempt { tokens, sum_logprob })
+    Ok(Attempt { tokens, sum_logprob, looped: false })
 }
 
 fn language_token(generation: &GenerationConfig, code: &str) -> Result<u32, Error> {
@@ -301,6 +355,9 @@ fn detect(logits: &[f32], generation: &GenerationConfig, candidates: &[String]) 
     } else {
         candidates.iter().map(|c| Ok((c.clone(), language_token(generation, c)?))).collect::<Result<_, Error>>()?
     };
+    if options.is_empty() {
+        return Err(Error::Unsupported("this model names no languages to detect among".into()));
+    }
     let scores: Vec<f32> =
         options.iter().map(|(_, id)| logits.get(*id as usize).copied().unwrap_or(f32::MIN)).collect();
     let best = argmax(&scores) as usize;
@@ -321,10 +378,12 @@ fn softmax_at(v: &[f32], i: u32) -> f32 {
     log_softmax_at(v, i).exp()
 }
 
+/// `log softmax(v)[i]`; minus infinity for an index past `v`.
 fn log_softmax_at(v: &[f32], i: u32) -> f32 {
+    let Some(&x) = v.get(i as usize) else { return f32::NEG_INFINITY };
     let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum: f64 = v.iter().map(|&x| f64::from(x - max).exp()).sum();
-    v[i as usize] - max - sum.ln() as f32
+    x - max - sum.ln() as f32
 }
 
 /// Masks every logit below the `k`-th largest (ties kept), as
@@ -396,6 +455,61 @@ mod tests {
         assert!(compression_ratio(&loop_) > 2.0, "{}", compression_ratio(&loop_));
         let varied: Vec<u32> = (0..30).map(|i| 1000 + i * 37).collect();
         assert!(compression_ratio(&varied) < 1.35, "{}", compression_ratio(&varied));
+    }
+
+    #[test]
+    fn loops_are_caught_and_speech_is_not() {
+        // The same token 24 times, a 9-token phrase three times.
+        assert!(ends_in_loop(&[7; 24]));
+        assert!(!ends_in_loop(&[7; 23]));
+        let phrase: Vec<u32> = (0..9).map(|i| 1000 + i).collect();
+        let thrice: Vec<u32> = [vec![5, 6], phrase.clone(), phrase.clone(), phrase.clone()].concat();
+        assert!(ends_in_loop(&thrice));
+        assert!(!ends_in_loop(&thrice[..thrice.len() - 1]));
+        // A 30-token sentence once and a word said twice are not loops.
+        let sentence: Vec<u32> = (0..30).map(|i| 2000 + i * 7).collect();
+        assert!(!ends_in_loop(&sentence));
+        assert!(!ends_in_loop(&[sentence.clone(), vec![300, 301, 300, 301]].concat()));
+        // A long loop is found from its third pass.
+        let long: Vec<u32> = (0..40).map(|i| 3000 + i).collect();
+        assert!(ends_in_loop(&[long.clone(), long.clone(), long.clone()].concat()));
+        assert!(!ends_in_loop(&[long.clone(), long.clone()].concat()));
+    }
+
+    #[test]
+    fn the_token_limit_follows_the_audio() {
+        assert_eq!(token_limit(0.0), 16);
+        assert_eq!(token_limit(3.0), 76);
+        assert_eq!(token_limit(28.0), MAX_TOKENS_PER_WINDOW);
+        // Every voice clip's tokens fit with room to spare (the densest,
+        // Japanese: 34 tokens in 7.2 s).
+        assert!(token_limit(7.2) >= 34 * 4);
+    }
+
+    #[test]
+    fn the_checks_follow_transformers_and_refuse_what_is_not_a_number() {
+        let opts = DecodeOptions::default();
+        // Fine speech; a repetition; a low log probability; no speech.
+        assert_eq!(verdict(0.8, -0.2, false, 0.01, &opts), (false, false));
+        assert_eq!(verdict(2.0, -0.2, false, 0.01, &opts), (true, false));
+        assert_eq!(verdict(0.8, -0.2, true, 0.01, &opts), (true, false));
+        assert_eq!(verdict(0.8, -1.5, false, 0.01, &opts), (true, false));
+        assert_eq!(verdict(0.8, -1.5, false, 0.9, &opts), (false, true));
+        assert_eq!(verdict(0.8, -0.5, false, 0.9, &opts), (false, false));
+        // A log probability that is not a number never passes.
+        assert_eq!(verdict(0.8, f32::NAN, false, 0.01, &opts), (true, false));
+        assert_eq!(verdict(0.8, f32::NAN, false, 0.9, &opts), (false, true));
+        let unchecked = DecodeOptions::greedy("ko");
+        assert_eq!(verdict(0.8, f32::NAN, false, 0.9, &unchecked), (true, false));
+        // A no-speech threshold alone is OpenAI's rule.
+        let alone = DecodeOptions { logprob_threshold: None, ..DecodeOptions::default() };
+        assert_eq!(verdict(0.8, -0.2, false, 0.9, &alone), (false, true));
+        assert_eq!(verdict(0.8, -0.2, false, 0.5, &alone), (false, false));
+    }
+
+    #[test]
+    fn softmax_of_a_missing_token_is_zero() {
+        assert_eq!(softmax_at(&[0.0, 1.0], 5), 0.0);
     }
 
     #[test]

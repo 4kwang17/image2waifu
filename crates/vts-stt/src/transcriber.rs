@@ -84,6 +84,8 @@ pub struct Transcript {
     /// The language code it was decoded in (`ko`, `ja`, ...).
     pub language: String,
     pub language_probability: f32,
+    /// The decoded tokens, kept even when the checks found no speech (and
+    /// `text` is empty; transformers returns none then).
     pub tokens: Vec<u32>,
     pub avg_logprob: f32,
     pub no_speech_prob: f32,
@@ -99,9 +101,10 @@ pub struct Transcript {
 
 impl Transcript {
     /// `exp(avg_logprob)`, the geometric mean of the token probabilities, in
-    /// `[0, 1]`; 0 when there was no speech.
+    /// `[0, 1]`; 0 when there was no speech or the log probability is not a
+    /// number.
     pub fn confidence(&self) -> f32 {
-        if self.no_speech { 0.0 } else { self.avg_logprob.exp().clamp(0.0, 1.0) }
+        if self.no_speech || self.avg_logprob.is_nan() { 0.0 } else { self.avg_logprob.exp().clamp(0.0, 1.0) }
     }
 
     /// Seconds of computing per second of audio.
@@ -212,7 +215,8 @@ impl Transcriber {
 
     /// Transcribes one utterance: `samples` are 16 kHz mono, at most 30 s
     /// (longer audio is cut into utterances first, see
-    /// [`crate::vad::split`]).
+    /// [`crate::vad::split`]). Without a `max_new_tokens`, an attempt
+    /// stops at [`decode::token_limit`] of the audio's length.
     pub fn transcribe(&self, samples: &[f32], opts: &TranscribeOptions) -> Result<Transcript, Error> {
         if samples.len() > CHUNK_SAMPLES {
             return Err(Error::Audio(format!(
@@ -232,7 +236,15 @@ impl Transcriber {
         self.device.synchronize()?;
         let encode_secs = t0.elapsed().as_secs_f32();
         let t1 = Instant::now();
-        let d = decode::decode(&self.model.decoder, &cross, &self.generation, &self.tokenizer, &opts.decode)?;
+        let audio_secs = samples.len() as f32 / SAMPLE_RATE as f32;
+        let limited;
+        let decode_opts = if opts.decode.max_new_tokens.is_some() {
+            &opts.decode
+        } else {
+            limited = DecodeOptions { max_new_tokens: Some(decode::token_limit(audio_secs)), ..opts.decode.clone() };
+            &limited
+        };
+        let d = decode::decode(&self.model.decoder, &cross, &self.generation, &self.tokenizer, decode_opts)?;
         let decode_secs = t1.elapsed().as_secs_f32();
         Ok(Transcript {
             text: d.text,
@@ -245,7 +257,7 @@ impl Transcriber {
             temperature: d.temperature,
             no_speech: d.no_speech,
             truncated: d.truncated,
-            audio_secs: samples.len() as f32 / SAMPLE_RATE as f32,
+            audio_secs,
             encode_secs,
             decode_secs,
         })
@@ -255,6 +267,28 @@ impl Transcriber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confidence_is_a_probability_even_when_decoding_went_wrong() {
+        let t = Transcript {
+            text: "x".into(),
+            language: "ko".into(),
+            language_probability: 1.0,
+            tokens: vec![1],
+            avg_logprob: f32::NAN,
+            no_speech_prob: 0.0,
+            compression_ratio: 1.0,
+            temperature: 0.0,
+            no_speech: false,
+            truncated: false,
+            audio_secs: 1.0,
+            encode_secs: 0.0,
+            decode_secs: 0.0,
+        };
+        assert_eq!(t.confidence(), 0.0);
+        assert_eq!(Transcript { avg_logprob: 0.0, ..t.clone() }.confidence(), 1.0);
+        assert!((Transcript { avg_logprob: -1.0, ..t }.confidence() - (-1f32).exp()).abs() < 1e-6);
+    }
 
     #[test]
     fn fitted_windows_cover_the_audio_and_stay_even() {

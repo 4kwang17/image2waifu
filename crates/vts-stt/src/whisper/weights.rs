@@ -187,11 +187,6 @@ impl<'a> Weights<'a> {
     pub fn get<S: Into<Shape>>(&self, name: &str, shape: S) -> Result<Tensor, Error> {
         self.file.get(&self.full(name), shape, self.dtype, self.device)
     }
-
-    /// A tensor in f32 whatever the working dtype (layer norms).
-    pub fn get_f32<S: Into<Shape>>(&self, name: &str, shape: S) -> Result<Tensor, Error> {
-        self.file.get(&self.full(name), shape, DType::F32, self.device)
-    }
 }
 
 #[cfg(test)]

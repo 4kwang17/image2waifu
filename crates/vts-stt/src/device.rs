@@ -124,8 +124,9 @@ pub fn describe(device: &Device) -> String {
 /// The precision a model runs in on `device` when the caller does not
 /// choose: f32 on the CPU; f16 on a GPU, the precision Whisper's own
 /// checkpoints are published in (large-v3-turbo is stored in f16), at half
-/// the memory. Not yet checked against f32 on a GPU here (stt.md, "Devices
-/// and precision"): pass `f32` to compare.
+/// the memory. On the RTX 5070 Laptop f16 gave the CPU's CERs and turbo's
+/// f32 tokens on every clip (stt.md, "Devices and precision"); kotoba
+/// (stored in bf16) was not measured there.
 pub fn default_dtype(device: &Device) -> DType {
     if device.is_cpu() { DType::F32 } else { DType::F16 }
 }

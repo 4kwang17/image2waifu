@@ -57,8 +57,8 @@ its CER equals the others').
 - `TranscribeOptions { decode: DecodeOptions, window: EncoderWindow }`;
   `TranscribeOptions::language("ja")` fixes the language, the default
   detects Korean or Japanese (`LanguageChoice::Detect(["ko", "ja"])`).
-  `DecodeOptions` holds the temperatures and thresholds ("Decoding");
-  `DecodeOptions::greedy("ko")` turns the checks off.
+  `DecodeOptions` holds the temperatures, thresholds and token limit
+  ("Decoding"); `DecodeOptions::greedy("ko")` turns the checks off.
 - `ModelId` (`Small`, `LargeV3Turbo`, `KotobaV2`): `repo_id`, `locate`,
   `preference(Option<Language>, cpu)`, `default_for`; `hub::resolve(spec)`
   takes a name, a repository id or a directory.
@@ -98,11 +98,16 @@ Checkpoints are found as `huggingface_hub` and the `hf-hub` crate store them
 (`hub.rs`): `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
 `$XDG_CACHE_HOME/huggingface/hub`, else `~/.cache/huggingface/hub`;
 `models--org--name/refs/main` names the snapshot, else the newest snapshot
-that has `config.json`, `tokenizer.json` and `model.safetensors`. An
-explicit directory with those files (and `generation_config.json`) works
-too. Nothing is downloaded: a missing model is an error that names the
-`hf download` command. Any Whisper checkpoint in the transformers layout
-loads (distil-whisper too); the three above are the ones measured.
+that has `config.json`, `generation_config.json`, `tokenizer.json` and
+`model.safetensors` (`hub::REQUIRED_FILES`). An explicit directory with
+those files works too. Nothing is downloaded: a missing model is an error
+that names the `hf download` command. Any Whisper checkpoint in the
+transformers layout with a single `model.safetensors` loads (distil-whisper
+too; sharded weights do not); the three above are the ones measured. The
+configurations are checked before use: no size may be 0, and every special
+token (start, end, `<|notimestamps|>` and the `<|nospeech|>` before it,
+tasks, languages) must be in the vocabulary, so a malformed checkpoint is
+an error, not a panic. A suppress list written as `null` is empty.
 
 Weights are read tensor by tensor with plain file reads
 (`whisper/weights.rs`; memory-mapping would need `unsafe`, which the
@@ -136,9 +141,11 @@ The values span about −1.5 to 1.5.
 
 `whisper/model.rs` ports transformers' `WhisperEncoder` and
 `WhisperDecoder`: two convolutions (GELU, the second with stride 2) and
-learned positions, pre-norm transformer layers (attention without a key
-bias, erf GELU, LayerNorm ε 1e-5), and the output projection tied to the
-token embedding. The decoder keeps its own keys and values per layer, and
+positions (the encoder's fixed sinusoids, the decoder's learned, both read
+from the checkpoint), pre-norm transformer layers (attention without a key
+bias, erf GELU, LayerNorm ε 1e-5, its weights in the working precision:
+candle normalises f16 and bf16 in f32), and the output projection tied to
+the token embedding. The decoder keeps its own keys and values per layer, and
 each layer's cross-attention keys and values are computed once per
 utterance, so a step costs one position; a temperature retry starts from
 the cached prompt. Softmax runs in f32 in every precision.
@@ -180,10 +187,45 @@ OpenAI's `decoding.py` and `transcribe.py`):
   masked, top-k distribution at temperature 1.
 - When the probability of `<|nospeech|>` after `<|startoftranscript|>` is
   above 0.6 and the average log probability below −1, the audio has no
-  speech: empty text, `no_speech: true`, no further retries.
-- At most 448 positions; text is decoded from GPT-2's byte-level vocabulary
+  speech: empty text, `no_speech: true`, no further retries. (transformers
+  needs both thresholds; with `logprob_threshold: None` OpenAI's rule
+  applies, the no-speech probability alone.) `Transcript::tokens` keeps the
+  decoded tokens even then. An average log probability that is not a number
+  (every logit masked, an overflow in half precision) counts as below any
+  threshold, and `confidence()` is 0 for it, so such a result is never
+  passed on as a confident utterance.
+- At most 448 positions, or the checkpoint's `max_length` if smaller (448
+  in all three); text is decoded from GPT-2's byte-level vocabulary
   (`tokenizer.json`), special tokens and timestamps skipped, with
-  transformers' `clean_up_tokenization_spaces`, and trimmed.
+  `clean_up_tokenization_spaces` as `tokenizer_config.json` sets it (true
+  in all three; transformers 4.57 defaults it to false when absent, as
+  this port does), and trimmed.
+
+Two limits keep a turn of noise from costing more than the turn
+(`DecodeOptions::max_new_tokens`, `decode::ends_in_loop`). Without them a
+28 s clip of one syllable repeated, which sends every temperature into a
+loop up to 444 tokens, took 33.4 s to decode with small on the CPU (RTF
+1.26; the reviewers measured 43.5 s under more load), longer than the turn,
+for a result the checks then drop as unsure; noise from a fan or a TV makes
+such turns.
+
+- **Loops**: an attempt whose tokens end in the same stretch of up to 48
+  tokens repeated three times in a row, over at least 24 tokens, stops
+  there and falls back at once. Greedy decoding that gets there goes on to
+  the token limit and fails the compression-ratio check anyway; speech does
+  not repeat itself that exactly. The same clip now decodes in 1.2 s.
+- **Tokens by length**: `Transcriber::transcribe` caps each attempt at
+  `16 + 20 × seconds` tokens and at most 224 (OpenAI's `sample_len` for a
+  30 s window), unless `max_new_tokens` is set; the voice clips take 2.2
+  to 4.7 tokens a second.
+
+Over the 38 distinct clips the reviewers compared (the voice clips and
+adversarial ones: silence, noise, 8 to 44.1 kHz, 24-bit, clipped, speech
+at 29.5 s), the token sequences are what they were but one, and 36 are
+transformers' (whose limit is 444 tokens), as before: the two others are
+the failed f16 clip, sampled at temperature 1 with other random numbers
+(the one that changed: its earlier attempts stop sooner now), and
+white noise, where both find no speech.
 
 No timestamps, no beam search, no conditioning on previous text (each turn
 stands alone).
@@ -476,7 +518,10 @@ the project's Python environment, `python -I`).
 ## Not built yet
 
 - kotoba-whisper-v2.0 on the GPU (only small and turbo were measured
-  there), and GPU numbers on other cards.
+  there; it is stored in bf16 and runs in f16 there by default), and GPU
+  numbers on other cards. The output projection runs in the working
+  precision before the logits become f32 (as transformers does in f16), so
+  near ties between the top tokens are exposed to f16 rounding.
 - Silero VAD on candle (its weights are an ONNX or TorchScript graph with an
   LSTM, not a safetensors checkpoint), and an end-of-turn judgement from
   the text (a sentence that ends in て or 고 is probably not finished).
@@ -490,6 +535,10 @@ the project's Python environment, `python -I`).
   are cut by the detector instead).
 - A test set of real recordings (several speakers, real microphones and
   rooms), with consent, to rank the models beyond TTS clips.
+- Languages beyond Korean and Japanese in the default detection (others
+  are forced into one of the two), and refusing detection with a
+  Japanese-only checkpoint (kotoba-whisper's vocabulary still names every
+  language).
 - The browser: Whisper on wasm would be slow on the CPU; the web player
   would use the browser's own recognition or a server.
 - Downloading checkpoints (hf-hub, behind a feature).

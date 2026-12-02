@@ -15,7 +15,7 @@ use std::str::FromStr;
 use crate::{Error, Language};
 
 /// The files a checkpoint directory must have.
-pub const REQUIRED_FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
+pub const REQUIRED_FILES: [&str; 4] = ["config.json", "generation_config.json", "tokenizer.json", "model.safetensors"];
 
 /// The Whisper checkpoints this crate knows by name. Any other Whisper
 /// checkpoint in the transformers layout loads from its directory.
@@ -61,12 +61,12 @@ impl ModelId {
 
     /// The checkpoints for speech in `language` (`None`: Korean or Japanese,
     /// detected, which needs a multilingual model), best first, as
-    /// `docs/design/stt.md` ("Choosing a model") measures them. On the CPU
-    /// whisper-small: the large encoders take 9 to 15 s per utterance there,
-    /// too slow to answer in, and on these clips small's Japanese is as good
-    /// as kotoba's and turbo's. On a GPU large-v3-turbo for Korean (CER
-    /// 0.005 against small's 0.063) and kotoba-whisper-v2.0 for Japanese
-    /// (trained on Japanese, two decoder layers).
+    /// `docs/design/stt.md` measures them (its "Defaults"). On the CPU
+    /// whisper-small: the large encoders take 8.5 to 13 s per utterance
+    /// there, too slow to answer in, and on these clips small's Japanese is
+    /// as good as kotoba's and turbo's. On a GPU large-v3-turbo for Korean
+    /// (CER 0.005 against small's 0.063) and kotoba-whisper-v2.0 for
+    /// Japanese (trained on Japanese, two decoder layers).
     pub fn preference(language: Option<Language>, cpu: bool) -> &'static [ModelId] {
         match (language, cpu) {
             (_, true) => &[ModelId::Small, ModelId::LargeV3Turbo],
