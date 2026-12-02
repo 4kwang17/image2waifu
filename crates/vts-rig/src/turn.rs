@@ -31,9 +31,9 @@ use crate::geom::{Grid, bracket, smoothstep};
 use crate::measure::{Head, Measure};
 use crate::motions::axis;
 use crate::profile::{
-    BROW_GRID, BROW_LIFT, EYE_GRID, EYE_LIFT, EYEWEAR_GRID, EYEWEAR_LIFT, FACE_GRID, HAIR_BACK_DEPTH, HAIR_BACK_GRID,
-    HAIR_FRONT_GRID, HAIR_SHELL, HEAD_STOPS, MAX_HEAD_CELLS, MOUTH_GRID, MOUTH_LIFT, NOD_PITCH_DEG, NOSE_GRID,
-    NOSE_LIFT_TIP, NOSE_LIFT_TOP, NOSE_RAMP, SURFACE_EDGE, SURFACE_SPHERE, TURN_YAW_DEG,
+    BROW_GRID, BROW_LIFT, EYE_GRID, EYE_LIFT, EYEWEAR_GRID, EYEWEAR_LIFT, EYEWEAR_RIM, FACE_GRID, HAIR_BACK_DEPTH,
+    HAIR_BACK_GRID, HAIR_FRONT_GRID, HAIR_SHELL, HEAD_STOPS, MAX_HEAD_CELLS, MOUTH_GRID, MOUTH_LIFT, NOD_PITCH_DEG,
+    NOSE_GRID, NOSE_LIFT_TIP, NOSE_LIFT_TOP, NOSE_RAMP, SURFACE_EDGE, SURFACE_SPHERE, TURN_YAW_DEG,
 };
 
 /// Which surface a turn warp's points lie on.
@@ -154,7 +154,15 @@ impl Turn {
             Family::Eye(_) => EYE_LIFT,
             Family::Brow(_) => BROW_LIFT,
             Family::Mouth => MOUTH_LIFT,
-            Family::Eyewear => EYEWEAR_LIFT,
+            // The bridge's, but toward the rim never more than a share of
+            // the bangs' lead over the face there: the end pieces and
+            // temples, under the bangs, never lead them, and past the
+            // surface's edge move as the face does.
+            Family::Eyewear => {
+                let h = self.head;
+                let (u, v) = ((p[0] - h.c[0]) / h.r[0], (p[1] - h.c[1]) / h.r[1]);
+                EYEWEAR_LIFT.min(EYEWEAR_RIM * HAIR_SHELL * surface_depth((u * u + v * v).sqrt()))
+            }
             // Rising over the nose's box, or at least `NOSE_RAMP` of the
             // head's depth up from its tip: across a small nose (a dot, a
             // dash) the whole rise fell within one lattice cell, which a turn
@@ -403,13 +411,14 @@ mod tests {
 
     #[test]
     fn glasses_ride_the_surface_at_the_nose_bridges_depth() {
-        // Above the nose's rise (its top at y 420 less the ramp) glasses
-        // move exactly as the nose's bridge would there, at every key and
-        // between keys; they lead the eyes and the brows (in front of them)
-        // and trail the nose's tip.
+        // Above the nose's rise (its top at y 420 less the ramp), and out to
+        // where the surface's depth falls to 0.8 (r 0.6), glasses move
+        // exactly as the nose's bridge would there, at every key and between
+        // keys; they lead the eyes and the brows (in front of them) and trail
+        // the nose's tip.
         let t = turn();
         for (a, b) in KEYS.into_iter().chain([(0.5, 0.0), (-0.25, 0.75)]) {
-            for p in [[500.0, 380.0], [440.0, 370.0], [575.0, 395.0], [380.0, 360.0]] {
+            for p in [[500.0, 380.0], [440.0, 370.0], [560.0, 395.0], [455.0, 340.0]] {
                 let (g, n) = (t.offset(Family::Eyewear, p, a, b), t.offset(Family::Nose, p, a, b));
                 assert!((g[0] - n[0]).abs() < 1e-4 && (g[1] - n[1]).abs() < 1e-4, "({a}, {b}) {p:?}: {g:?} {n:?}");
             }
@@ -432,6 +441,34 @@ mod tests {
         assert!(
             (dy(Family::Eyewear) - dy(Family::Eye(Side::Left)) + depth(EYEWEAR_LIFT - EYE_LIFT) * pitch).abs() < 1e-3
         );
+    }
+
+    #[test]
+    fn glasses_never_lead_the_bangs_and_move_as_the_face_past_its_edge() {
+        // A constant lift put the glasses' end pieces and temples, which the
+        // bangs are drawn over, in front of the bangs' shell past r 0.85
+        // (leading them on a turn), and past the surface's edge floated them
+        // ahead of the ears by the bridge's depth.
+        let t = turn();
+        for (a, b) in KEYS.into_iter().chain([(0.5, 0.0), (-0.25, 0.75)]) {
+            for r in [0.0f32, 0.3, 0.6, 0.75, 0.85, 0.95, 1.05, 1.2, 1.29, 1.4, 2.0] {
+                for angle in [0.0f32, 0.7, 1.6, 2.5, 3.0, 4.0, 5.5] {
+                    let p = [500.0 + r * 110.0 * angle.cos(), 400.0 + r * 150.0 * angle.sin()];
+                    let [g, f, h] =
+                        [Family::Eyewear, Family::Face, Family::HairFront].map(|fam| t.offset(fam, p, a, b));
+                    for k in 0..2 {
+                        let (lead, bangs) = (g[k] - f[k], h[k] - f[k]);
+                        // In front of the face, and at most two thirds of the
+                        // way to the bangs.
+                        assert!(lead * bangs >= -1e-6, "({a}, {b}) r {r} at {p:?}: {lead} against {bangs}");
+                        assert!(lead.abs() <= EYEWEAR_RIM * bangs.abs() + 1e-3, "({a}, {b}) r {r}: {lead} {bangs}");
+                        if r >= SURFACE_EDGE {
+                            assert!(lead.abs() < 1e-4, "({a}, {b}) r {r}: {lead}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

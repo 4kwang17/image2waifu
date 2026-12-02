@@ -7,7 +7,8 @@ use vts_layers::{Role, Side};
 use crate::geom::Bounds;
 use crate::measure::{Layers, Measure, si};
 use crate::profile::{
-    CROP_ALPHA, EYE_LEVEL, IRIS_MAX_WIDTH, ISLAND_LUMA, ISLAND_SHARE, MOUTH_MAX_WIDTH, NOSE_MAX, OPAQUE_ALPHA,
+    CROP_ALPHA, EYE_LEVEL, EYEWEAR_COVERED, EYEWEAR_ROW, IRIS_MAX_WIDTH, ISLAND_LUMA, ISLAND_SHARE, MOUTH_MAX_WIDTH,
+    NOSE_MAX, OPAQUE_ALPHA,
 };
 use crate::raster::{islands, luma};
 
@@ -70,10 +71,46 @@ pub(crate) fn warnings(layers: &Layers<'_>, m: &Measure) -> Vec<String> {
             out.push(format!("{}: sits below its eye", Role::Brow(side)));
         }
     }
+    if let Some(glasses) = layers.get(Role::Eyewear) {
+        // Pushed up onto the forehead or the hair, glasses would not ride
+        // at the nose's bridge as the rig has them; the face's box does not
+        // tell, since it reaches up to the hairline under the bangs.
+        let off = glasses.lbox.cy() - m.eye_y;
+        if off.abs() > EYEWEAR_ROW * m.hh {
+            out.push(format!(
+                "eyewear: its centre lies {:.2} hh {} the eye row (glasses sit within {EYEWEAR_ROW} hh of it); \
+                 off the eyes, pushed up onto the forehead or the hair, they will not ride at the nose's bridge \
+                 as the rig has them",
+                off.abs() / m.hh,
+                if off < 0.0 { "above" } else { "below" }
+            ));
+        }
+        if let Some(bangs) = layers.get(Role::HairFront) {
+            let (mut opaque, mut covered) = (0u32, 0u32);
+            let b = glasses.lbox;
+            for y in (b.y0 as u32)..(b.y1 as u32).min(glasses.img.height()) {
+                for x in (b.x0 as u32)..(b.x1 as u32).min(glasses.img.width()) {
+                    if glasses.img.get_pixel(x, y)[3] >= OPAQUE_ALPHA {
+                        opaque += 1;
+                        covered += u32::from(bangs.img.get_pixel(x, y)[3] >= OPAQUE_ALPHA);
+                    }
+                }
+            }
+            let share = covered as f32 / opaque.max(1) as f32;
+            if share > EYEWEAR_COVERED {
+                out.push(format!(
+                    "eyewear: {:.0} % of its opaque pixels lie under hair_front, which the rig draws over the \
+                     glasses: if the picture shows them over the bangs (pushed up onto the hair), the model \
+                     will hide them",
+                    100.0 * share
+                ));
+            }
+        }
+    }
     let face = layers.get(Role::Face).map(|l| l.crop);
     for (role, layer) in layers.iter() {
-        // Glasses too: centred off the face (pushed up onto the hair, say)
-        // they would not ride at the nose's bridge as the rig has them.
+        // Glasses too: centred off the face they would not ride at the
+        // nose's bridge as the rig has them.
         let centred =
             matches!(role, Role::Eye(_) | Role::Iris(_) | Role::Mouth | Role::Nose | Role::Brow(_) | Role::Eyewear);
         if let Some(face) = face

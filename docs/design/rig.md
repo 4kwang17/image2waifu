@@ -900,7 +900,7 @@ shoulders do not shrink toward the head).
 | `eye_*_turn` | the surface `+ 0.03` |
 | `brow_*_turn` | `+ 0.06` (the brow ridge) |
 | `mouth_turn` | `+ 0.05` |
-| `eyewear_turn` | `+ 0.08`, the nose's bridge (its lift at its top): glasses rest there, in front of the eyes and the brows and behind the nose's tip, and lead the eyes by `0.05·R_z·sin 25°` on a full turn (3 px on the sample) and `0.05·R_z·sin 15°` on a nod. Own. A rigid plane at the bridge's depth was weighed: it narrows a lens to `cos 25°` of its width while this surface widens the near eye to 1.07, and by the sample's measurements the near eye's outer corner would reach the rim at a full turn; on the surface the glasses stay registered with the eyes |
+| `eyewear_turn` | `+ 0.08`, the nose's bridge (its lift at its top): glasses rest there, in front of the eyes and the brows and behind the nose's tip, and lead the eyes by `0.05·R_z·sin 25°` on a full turn (3 px on the sample) and `0.05·R_z·sin 15°` on a nod. Own. A rigid plane at the bridge's depth was weighed: it narrows a lens to `cos 25°` of its width while this surface widens the near eye to 1.07, and by the sample's measurements the near eye's outer corner would reach the rim at a full turn; on the surface the glasses stay registered with the eyes. Toward the rim the lift is at most two thirds of the bangs' lead over the face there (`0.1·z(p)` against the bangs' `0.15·z(p)`), which takes over where the surface's depth falls under 0.8 (`r` 0.6): the end pieces and temples, which the bangs are drawn over, settle onto the surface behind them, and past its edge move as the face does; the lead over the eyes falls to 1.5 px at the sample's outer eye corners (`r` 0.84) *(revised after review: a constant lift led the bangs past `r` 0.85, against the order they are drawn in, and floated the temples 5 px ahead of the ears on the sample's full turn)* |
 | `nose_turn` | `+ 0.08` at the top of the nose box, rising (smoothstep) to `+ 0.25` at its bottom: the tip leads the bridge; the rise spans at least `0.15·R_z` up from the bottom, so a small nose (a dot, a dash) moves as its tip *(revised after review: across a 4 px dash the whole rise fell in one lattice cell, which a turn sheared and a nod squeezed flat, and on a head wider than 1.7 hh flipped)* |
 | `hair_front_turn` | `1.15·z(p)`: over the forehead the bangs ride in front of it and lead it; beside the cheeks, where the surface has turned away, a lock moves as the cheek's edge does *(revised: on a 10 % larger ellipse the locks led the cheeks' edges and slid over the near cheek)* |
 | `hair_back_turn` | every point moves as the point `0.15·R_z` behind the centre does: the other way from the face, the same everywhere |
@@ -927,7 +927,12 @@ of the rotation), and the frame pin below inverts it exactly (it inverted the
 analytic field before, about 0.6 px off on bangs). The grids are fine
 where the surface curves (the face `hh/10`, about 25 × 25 cells; the bangs
 `hh/8`) and on small features and the glasses (`hh/16`; the glasses' grid is
-the eyes', so their lattices share control points), coarse on the even back hair. A
+the eyes', so their lattices share control points), coarse on the even back hair.
+These are the cells on a canvas small enough; no grid is finer than twice
+the canvas's larger side over 160 cells (6), so on the sample's 1100 × 1189
+canvas every one of them is 14.9 px (the features' and the glasses'
+`hh/13`, the face's and the bangs' coarser to the same), and they still
+share their grid lines. A
 test checks that no key of any family, alone or blended halfway with its
 neighbours, leaves a lattice cell under 0.2 of its area out to 600 px from
 the centre, and the fold check (3.9) finds no fold in any part of either
@@ -1187,7 +1192,8 @@ likewise for the brow parameters.
   one sway).
 - **arms**: no motion of their own in v1; they ride `body_warp`.
 - **glasses** (`eyewear`): no motion of their own. They ride
-  `eyewear_turn` (3.5) and the head's roll, so blinks, the eye smile, the
+  `eyewear_turn` (3.5, at the nose's bridge, settling onto the surface
+  toward its rim) and the head's roll, so blinks, the eye smile, the
   gaze and the brows leave them where they are; they clip to nothing and
   mask nothing, so the eye whites still clip the irises alone; drawn over
   the eyes, lashes and brows and under the side locks and the bangs. Every
@@ -1393,8 +1399,14 @@ sides.
   `0.16·hh` at alpha 128, so the warning stays for that set); eyes whose
   centres differ by over `0.15·hh`; a mouth wider than half the face; an
   iris wider than 1.1× its eye white; a brow below its eye; an eye, iris,
-  brow, nose, mouth or the glasses centred outside the face's crop (glasses
-  pushed up onto the hair would not ride at the nose's bridge); a chin closer than 20 % of the face's
+  brow, nose, mouth or the glasses centred outside the face's crop; glasses
+  centred more than `0.35·hh` from the eye row (pushed up onto the forehead
+  or the hair, they would not ride at the nose's bridge; the face's crop
+  reaches the hairline under the bangs, 1.2 hh above the sample's eye row,
+  so it never caught them; the sample's sit 0.18 hh below) or with more
+  than half of their opaque pixels under the bangs (drawn over them, the
+  bangs would hide glasses the picture shows over the bangs; the sample's:
+  31 %, where strands cross the frames and over the ear); a chin closer than 20 % of the face's
   height to the eye row; and, in `hair_front`, `hair_back`, `body` and
   `face`, a separate opaque island of at least 1 % of the layer whose mean
   luma differs from the main island's by 100 or more (the sample's grey
@@ -1450,22 +1462,43 @@ sides.
   round ones with a faint tint, so every rule above covers them): their
   field is the nose's bridge's above its rise and leads the eyes by the
   depth between them times the yaw's or the pitch's sine, at every key and
-  between keys; the engine moves them by exactly that field; blinks, the eye
+  between keys, and toward the rim they never lead the bangs and past the
+  surface's edge move as the face does; the engine moves them by exactly
+  that field; blinks, the eye
   smile, the gaze, the brows and the mouth leave them where they are; they
   are drawn over the brows and under the hair, clip to nothing and are no
   mask (the irises still clip to their whites alone); every other part,
-  warp and parameter is rigged exactly as without them; and the fold check
-  finds a fold planted in them. On the sample (`real_sets.rs`) the same,
-  through the model alone: where the glasses' lattice and the left eye's
-  share a control point (they lie on one grid), every key moves the
-  glasses' by the bridge's depth over the eye's, turned by the key's pitch
-  and yaw; silver has none. `vts-layers` tests that glasses the picture
-  shows stay (frames, tint, bridge) and glasses it lacks go whole, that a
-  lash under a hallucinated frame does not keep it, that a thin frame the
-  picture draws soft and light stays, that a lens tint the picture shows
-  stays and a haze it lacks goes whole (also over layers a little off the
-  picture), that the bangs and nothing beneath keep lens pixels from being
-  judged, and that dropped glasses guard no feature from its cleanup; on
+  warp and parameter is rigged exactly as without them; the fold check
+  finds a fold planted in them, and one only the bangs and a lock swinging
+  opposite ways on a nod make; glasses pushed up onto the bangs warn of the
+  eye row and of the bangs over them, and glasses slid onto the cheeks of
+  the eye row. On the sample (`real_sets.rs`) the same, through the model
+  alone: where the glasses' lattice and the left eye's share a control
+  point (they lie on one grid), every key moves the glasses' by the depth
+  between the glasses' lift there (the bridge's out to `r` 0.6, settling
+  beyond) and the eye's, turned by the key's pitch and yaw; silver has
+  none. `vts-layers` tests that glasses the picture shows stay (frames,
+  tint, bridge) and glasses it lacks go whole, that a lash under a
+  hallucinated frame does not keep it, that a thin frame the picture draws
+  soft and light stays (and 1 and 2 px frames drawn at 35–47 %), that a
+  rim lying on a lash line keeps its whole thickness, that light frames
+  painted on a face that wears none go, that a frame the picture shows
+  darker than any opacity of it is not shown, that tinted glasses 2–3 px
+  off the picture are aligned by the eye behind the lens and the alignment
+  reads colour steps, not colours, that a lens tint the picture shows stays
+  and a haze it lacks goes whole (also over layers a little off the
+  picture), with its ring by the frames and its part under the bangs, the
+  frames' own edge staying, that a tint painted at alpha 170 is matted to
+  what the picture shows (with 1 px frames too) without outlining the eyes,
+  that a tint painted up to twice too opaque is matted, not cleared, that a
+  faint tint survives an eye the picture draws a little differently, that
+  a kept lens keeps its glare where the picture cannot tell, that the bangs
+  and nothing beneath leave lens pixels unjudged but going or staying with
+  their lens, that dropped glasses guard no feature from its cleanup nor
+  does a haze the lens matte clears, that glasses under a hand in the
+  picture stay there, that glasses over the bangs are reported so, that
+  glasses left with nothing are not listed as merged, and that glasses are
+  judged over the back hair as recoloured; on
   real data (`tests/real_sets.rs`) that the mapped sample wears its glasses
   and silver none, and, with `VTS_SEETHROUGH_OUTPUTS` naming See-through's
   output folders, that mapping keeps the sample's frames whole, gives silver
@@ -1863,15 +1896,27 @@ Glasses (3.1, 3.5, 3.6): they lie under all the hair, so a piece the
 picture shows over the bangs is covered at rest (the sample's right end
 piece, where See-through's bangs also paint the lock over the ear the
 picture shows); an occlusion part, or the glasses split in two layers by
-the picture's order, would draw it above. Top rims a picture draws inside
-the lash lines stay in the lash layer and fold with it on a blink (the
-sample's); telling them from the lash, as a thin line continuing the lower
-rims' curve, would move them into the glasses. A frame pixel over a part
-of its own colour (a dark frame on a dark lash or dark hair) cannot be
-judged and is kept as See-through drew it. Glasses ride the face's surface
-as a decal at the bridge's depth: a lens does not refract the eye behind
+the picture's order, would draw it above. They are drawn over the nose
+though its tip lies in front of them (its lift rises to 0.25 against
+their 0.08): a nose drawn near the far lens's inner rim slides about
+`0.17·R_z·sin 25°` toward it on a full turn (10 px on the sample) and is
+covered by the rim (the sample's dot nose stays clear at `AngleX` 0, 15
+and 30); a draw-order keyform on the turn would put the nose over them.
+Top rims a picture draws inside the lash lines stay in the lash layer and
+fold with it on a blink (the sample's), and on a turn or a nod the glasses
+lead them by the bridge's depth over the eyes' (3 px on a full turn, 2 px
+on a full nod), shearing the rims' corners apart; telling them from the
+lash, as a thin line continuing the lower rims' curve, would move them
+into the glasses. A frame pixel over a part of its own colour (a dark
+frame on a dark lash or dark hair, a white one within RGB distance 50 of
+the palest skin) cannot be judged and is kept as See-through drew it, and
+so are glasses lying wholly under the bangs: if See-through hallucinated
+them there, they can peek out when the bangs sway or turn apart from
+them. Glasses ride the face's surface as a decal at the bridge's depth,
+settling onto it toward its rim: a lens does not refract the eye behind
 it, and glasses held in a hand or pushed up onto the hair would need a
-part of their own (the rig warns when their centre lies off the face).
+part of their own (the rig warns when their centre lies off the eye row
+or the bangs cover most of them).
 
 Frame cuts beyond hair and the body (3.5, 3.7): a hold for parts cut by the
 canvas top (tall hair, an ahoge or a hat; looking down moves the plate

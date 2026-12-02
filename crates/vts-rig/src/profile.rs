@@ -138,6 +138,15 @@ pub const NOSE_RAMP: f32 = 0.15;
 /// at the bridge's lift, the nose's at its top: in front of the eyes and
 /// the brows, behind the nose's tip.
 pub const EYEWEAR_LIFT: f32 = NOSE_LIFT_TOP;
+/// Own: toward the rim, where the face's surface has turned away, the
+/// glasses' lift is at most this share of the bangs' lead over the face
+/// there (`HAIR_SHELL` of the surface's depth), whichever is less: the end
+/// pieces and temples settle onto the face's surface, behind the bangs drawn
+/// over them, and past the surface's edge move as the face does. The lift
+/// is the bridge's out to where the surface's depth is 0.8 (`r` 0.6). A
+/// constant lift led the bangs past `r` 0.85, against the order they are
+/// drawn in, and floated the temples ahead of the ears.
+pub const EYEWEAR_RIM: f32 = 2.0 / 3.0;
 /// Own: the bangs lie on a shell this much deeper than the face's surface
 /// (the same ellipse), so they ride in front of the forehead and lead it,
 /// while locks beside the cheeks, where the surface has turned away, move
@@ -698,3 +707,15 @@ pub const EYE_LEVEL: f32 = 0.15;
 pub const MOUTH_MAX_WIDTH: f32 = 0.5;
 /// Own: an iris wider than this share of its eye white is suspicious.
 pub const IRIS_MAX_WIDTH: f32 = 1.1;
+/// Own: glasses sit at the eyes, their landmark box's centre within this
+/// far of the eye row, hh (the sample's lower rims and bridge: 0.18 below).
+/// Farther, pushed up onto the forehead or the hair, they would not ride at
+/// the nose's bridge as the rig has them. The face's box does not tell: a
+/// decomposition paints the face up to the hairline under the bangs (the
+/// sample's reaches 1.2 hh above the eye row).
+pub const EYEWEAR_ROW: f32 = 0.35;
+/// Own: more than this share of the glasses' opaque pixels under the bangs'
+/// (which the rig draws over the glasses) is suspicious: the picture may
+/// show them over the bangs, and the model would hide them (the sample:
+/// 31 %, where strands cross the frames and over the ear).
+pub const EYEWEAR_COVERED: f32 = 0.5;

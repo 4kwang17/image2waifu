@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use vts_engine::{Frame, ParamStore, Puppet, Rig};
 use vts_layers::{LayerSet, Role};
 use vts_model::{Deformer, Model, WarpDeformer, param};
-use vts_rig::profile::{EYE_LIFT, EYEWEAR_LIFT, NOD_PITCH_DEG, NOSE_LIFT_TOP, TURN_YAW_DEG};
+use vts_rig::profile::{
+    EYE_LIFT, EYEWEAR_LIFT, EYEWEAR_RIM, HAIR_SHELL, NOD_PITCH_DEG, NOSE_LIFT_TOP, SURFACE_EDGE, SURFACE_SPHERE,
+    TURN_YAW_DEG,
+};
 use vts_rig::{Options, Rigged};
 
 fn layers(name: &str) -> Option<LayerSet> {
@@ -155,10 +158,27 @@ fn warp<'m>(model: &'m Model, id: &str) -> &'m WarpDeformer {
     }
 }
 
+/// The head's surface depth over its normalized radius (rig.md 3.5): a
+/// sphere out to `SURFACE_SPHERE`, then a cubic easing to 0 at
+/// `SURFACE_EDGE`.
+fn surface_depth(r: f32) -> f32 {
+    let (rs, re) = (SURFACE_SPHERE, SURFACE_EDGE);
+    if r <= rs {
+        return (1.0 - r * r).max(0.0).sqrt();
+    }
+    if r >= re {
+        return 0.0;
+    }
+    let (g0, l) = ((1.0 - rs * rs).sqrt(), re - rs);
+    let t = (r - rs) / l;
+    (2.0 * t.powi(3) - 3.0 * t * t + 1.0) * g0 + (t.powi(3) - 2.0 * t * t + t) * l * (-rs / g0)
+}
+
 /// The glasses of a real set (rig.md 3.5, 3.6): on their own turn warp at
-/// the nose's bridge, without motions or masks of their own, unmoved by the
-/// eyes' motions, and changing nothing else in the rig.
-fn check_glasses(set: &LayerSet, model: &Model, head_depth: f32) {
+/// the nose's bridge (settling toward the face's rim), without motions or
+/// masks of their own, unmoved by the eyes' motions, and changing nothing
+/// else in the rig.
+fn check_glasses(set: &LayerSet, model: &Model, m: &std::collections::BTreeMap<String, f32>) {
     let glasses = model.part("eyewear").expect("the glasses are rigged");
     assert_eq!(glasses.parent.as_deref(), Some("eyewear_turn"));
     assert!(glasses.morphs.is_empty() && glasses.clip.is_empty());
@@ -170,21 +190,26 @@ fn check_glasses(set: &LayerSet, model: &Model, head_depth: f32) {
 
     // The glasses' lattice and the left eye's lie on one grid; where they
     // share a control point, each key moves the glasses' further by the
-    // depth between the nose's bridge and the eye, turned by the key's
-    // pitch and yaw (offsets are rounded to 1/100 px).
+    // depth between the nose's bridge and the eye (toward the rim, between
+    // the glasses' settled lift and the eye's), turned by the key's pitch
+    // and yaw (offsets are rounded to 1/100 px).
     assert_eq!(EYEWEAR_LIFT, NOSE_LIFT_TOP, "the glasses rest on the nose's bridge");
     let (g, e) = (warp(model, "eyewear_turn"), warp(model, "eye_L_turn"));
     let points = |w: &WarpDeformer| -> Vec<[f32; 2]> {
         (0..=w.rows).flat_map(|r| (0..=w.cols).map(move |c| (c, r))).map(|(c, r)| w.rest_point(c, r)).collect()
     };
     let (gp, ep) = (points(g), points(e));
-    let depth = (EYEWEAR_LIFT - EYE_LIFT) * head_depth;
-    let mut shared = 0;
+    let (centre, radii) = ([m["axis_x"], m["head_cy"]], [m["head_rx"], m["head_ry"]]);
+    let (mut shared, mut bridge) = (0, 0);
     for (i, p) in gp.iter().enumerate() {
         let Some(j) = ep.iter().position(|q| (q[0] - p[0]).abs() < 0.01 && (q[1] - p[1]).abs() < 0.01) else {
             continue;
         };
         shared += 1;
+        let r = ((p[0] - centre[0]) / radii[0]).hypot((p[1] - centre[1]) / radii[1]);
+        let lift = EYEWEAR_LIFT.min(EYEWEAR_RIM * HAIR_SHELL * surface_depth(r));
+        bridge += usize::from(lift == EYEWEAR_LIFT);
+        let depth = (lift - EYE_LIFT) * m["head_depth"];
         for (k, (gk, ek)) in g.morphs[0].keys.iter().zip(&e.morphs[0].keys).enumerate() {
             let (a, b) = ((k % 3) as f32 - 1.0, (k / 3) as f32 - 1.0);
             let (yaw, pitch) = ((a * TURN_YAW_DEG).to_radians(), (b * NOD_PITCH_DEG).to_radians());
@@ -198,7 +223,7 @@ fn check_glasses(set: &LayerSet, model: &Model, head_depth: f32) {
             );
         }
     }
-    assert!(shared > 20, "{shared} shared control points");
+    assert!(shared > 20 && bridge > 10, "{shared} shared control points, {bridge} at the bridge's lift");
 
     // The eyes' own motions leave the glasses where they are.
     let rig = Rig::new(model.clone()).unwrap();
@@ -240,7 +265,7 @@ fn check(name: &str, expected: &[&str], glasses: bool) {
     let Some(set) = layers(name) else { return };
     let Rigged { model, report } = vts_rig::rig(&set, &Options::default()).expect("the set rigs");
     if glasses {
-        check_glasses(&set, &model, report.measurements["head_depth"]);
+        check_glasses(&set, &model, &report.measurements);
     } else {
         assert!(model.part("eyewear").is_none() && model.deformer("eyewear_turn").is_none());
         assert!(report.dropped.iter().any(|d| d == "eyewear: absent"), "{:?}", report.dropped);

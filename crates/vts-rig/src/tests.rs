@@ -1479,6 +1479,36 @@ fn warns_about_each_odd_layer() {
         &with(Role::Brow(Side::Right), layer(|i| rect(i, 135, 158, 175, 164, [70, 50, 40, 100]))),
         "brow_R: no pixel reaches",
     );
+    // Glasses pushed up onto the bangs: their centre lies inside the face's
+    // box (painted up to the hairline), which never warned, but far above
+    // the eye row, and the bangs drawn over them hide them all.
+    let glasses_at = |cy: f32| {
+        layer(|i| {
+            for cx in [155.0f32, 245.0] {
+                ellipse(i, cx, cy, 26.0, 26.0, [40, 30, 35, 255]);
+                ellipse(i, cx, cy, 23.0, 23.0, [200, 225, 255, 50]);
+            }
+            rect(i, 179, cy as u32 - 4, 222, cy as u32 - 1, [40, 30, 35, 255]);
+        })
+    };
+    let pushed_up = with(Role::Eyewear, glasses_at(100.0));
+    warned(&pushed_up, "eyewear: its centre lies 0.69 hh above the eye row");
+    let Rigged { report, .. } = rigged(&pushed_up);
+    assert!(
+        report.warnings.iter().any(|w| w.starts_with("eyewear: 100 % of its opaque pixels lie under hair_front")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        !report.warnings.iter().any(|w| w.starts_with("eyewear: its centre lies outside")),
+        "{:?}",
+        report.warnings
+    );
+    // Slid down onto the cheeks, out from under the bangs.
+    let slid = with(Role::Eyewear, glasses_at(255.0));
+    warned(&slid, "eyewear: its centre lies 0.50 hh below the eye row");
+    let Rigged { report, .. } = rigged(&slid);
+    assert!(!report.warnings.iter().any(|w| w.contains("under hair_front")), "{:?}", report.warnings);
     // The chin closer than 20 % of the face's height to the eye row.
     let mut set = full_set();
     set.insert(Role::Face, layer(|i| ellipse(i, 200.0, 120.0, 100.0, 120.0, SKIN))).unwrap();
