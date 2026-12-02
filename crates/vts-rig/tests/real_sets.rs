@@ -301,32 +301,31 @@ fn check(name: &str, expected: &[&str], glasses: bool) {
     assert!(folds.found.is_empty(), "folds at the corner poses: {:#?}", folds.found);
     // The sways as physics drives them: each spring on its own (the bangs
     // and a lock out of phase), each lock's two links independently, on the
-    // head's turn and roll at their min, rest and max (rig.md 3.9). With
-    // every sway at one end together, silver's lock swinging against its
-    // bangs flipped a strand to -0.51 unseen.
-    let swayed = [
-        param::HAIR_FRONT,
-        param::HAIR_SIDE,
-        param::HAIR_BACK,
-        "ParamHairSideL",
-        "ParamHairSideL2",
-        "ParamHairSideR",
-        "ParamHairSideR2",
-        param::ANGLE_X,
-        param::ANGLE_Z,
+    // head's turn, nod and roll at their min, rest and max (rig.md 3.9),
+    // part by part: the bangs with their locks' links (all on hair_front),
+    // the side locks, the back hair. With every sway at one end together,
+    // silver's lock swinging against its bangs flipped a strand to -0.51
+    // unseen.
+    let axes = [param::ANGLE_X, param::ANGLE_Y, param::ANGLE_Z];
+    let by_part: [&[&str]; 3] = [
+        &[param::HAIR_FRONT, "ParamHairSideL", "ParamHairSideL2", "ParamHairSideR", "ParamHairSideR2"],
+        &[param::HAIR_SIDE],
+        &[param::HAIR_BACK],
     ];
-    let swayed: Vec<usize> = swayed.iter().filter_map(|id| defaults.index(id)).collect();
     let mut sway_folds = Folds::new(&rig);
-    for code in 0..3usize.pow(swayed.len() as u32) {
-        params.copy_from(&defaults);
-        let mut rest = code;
-        for &i in &swayed {
-            let info = defaults.info(i);
-            params.set(i, [info.min, info.default, info.max][rest % 3]);
-            rest /= 3;
+    for sways in by_part {
+        let swayed: Vec<usize> = sways.iter().chain(&axes).filter_map(|id| defaults.index(id)).collect();
+        for code in 0..3usize.pow(swayed.len() as u32) {
+            params.copy_from(&defaults);
+            let mut rest = code;
+            for &i in &swayed {
+                let info = defaults.info(i);
+                params.set(i, [info.min, info.default, info.max][rest % 3]);
+                rest /= 3;
+            }
+            rig.evaluate_into(&params, &mut frame);
+            sway_folds.check(&rig, &params, &frame, &format!("{} sway pattern {code}", sways[0]));
         }
-        rig.evaluate_into(&params, &mut frame);
-        sway_folds.check(&rig, &params, &frame, &format!("sway pattern {code}"));
     }
     assert!(sway_folds.found.is_empty(), "folds at the sway patterns: {:#?}", sway_folds.found);
     // Every head and body angle at its extreme together, with the breath and

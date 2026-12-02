@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use vts_engine::{ParamStore, Rig};
 use vts_layers::Side;
-use vts_model::param;
+use vts_model::{Deformer, Model, param};
 
 use crate::geom::doubled_area;
 use crate::motions::eye_open_param;
@@ -71,25 +71,15 @@ const FEATURE_CORNERS: [&str; 8] = [
     param::EYE_BALL_X,
     param::EYE_BALL_Y,
 ];
-/// The hair's sways as physics drives them: each spring on its own, so any
-/// two can swing opposite ways (the bangs at 1.4 Hz against a lock at
-/// 1 Hz), and a split lock's two links as one group whose lower link lags
-/// the upper and can whip past it, so each link takes its min, rest and max
-/// independently.
-const SWAY_GROUPS: [&[&str]; 5] = [
-    &[param::HAIR_FRONT],
-    &[param::HAIR_SIDE],
-    &[param::HAIR_BACK],
-    &[crate::profile::HAIR_SIDE_L, crate::profile::HAIR_SIDE_L2],
-    &[crate::profile::HAIR_SIDE_R, crate::profile::HAIR_SIDE_R2],
-];
 /// Random poses over the whole parameter box, from a fixed seed (so a
 /// re-rig reports the same).
 const RANDOM_POSES: usize = 512;
 const RANDOM_SEED: u64 = 0x5eed_f01d;
-/// What every sign pattern of the sway groups is crossed with: the head's
-/// turn and roll at their min, rest and max (the springs' main inputs).
-const SWAY_PATTERN_AXES: [&str; 2] = [param::ANGLE_X, param::ANGLE_Z];
+/// What every pattern of the sways is crossed with: the head's turn, nod
+/// and roll at their min, rest and max (the springs' main inputs; the nod,
+/// left out before, foreshortens the bangs a lock swinging against them
+/// shears).
+const SWAY_PATTERN_AXES: [&str; 3] = [param::ANGLE_X, param::ANGLE_Y, param::ANGLE_Z];
 /// What the hair's sways stack on, on hair cut by the frame above all.
 const SWAY_CORNERS: [&str; 7] = [
     param::ANGLE_X,
@@ -108,9 +98,17 @@ const SWAY_CORNERS: [&str; 7] = [
 /// brows and the gaze; the corners of the head and body angles and the
 /// breath with every hair sway at its min, then its max; every pattern of
 /// the sway groups (each link at its min, rest or max), crossed with the
-/// head's turn and roll at their min, rest and max; and `RANDOM_POSES`
+/// head's turn, nod and roll at their min, rest and max; and `RANDOM_POSES`
 /// seeded random poses over the whole box.
-pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
+///
+/// The sways' patterns follow physics: each spring on its own, so any two
+/// can swing opposite ways (the bangs at 1.4 Hz against a lock at 1 Hz),
+/// and a split lock's two links each at its min, rest or max (the lower
+/// link lags the upper and can whip past it). They are crossed only among
+/// the sways that move a part together ([`sway_groups`]): the check is per
+/// part, so crossing the back hair's sway with the bangs' added poses, not
+/// coverage.
+pub(crate) fn poses(model: &Model, params: &ParamStore) -> Vec<Pose> {
     let infos = params.infos();
     let ends = |i: usize| [infos[i].min, infos[i].max];
     let declared = |ids: &[&str]| -> Vec<usize> { ids.iter().filter_map(|id| params.index(id)).collect() };
@@ -154,25 +152,27 @@ pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
         }
         out.extend(expand(stacked, &sways));
     }
-    // The sway groups' patterns: each declared link at its min, rest or max,
-    // independently, on the head's turn and roll at theirs.
-    let mut patterns: Vec<Pose> = vec![Vec::new()];
-    for i in SWAY_GROUPS.iter().flat_map(|group| declared(group)).chain(declared(&SWAY_PATTERN_AXES)) {
-        let info = &infos[i];
-        patterns = patterns
-            .into_iter()
-            .flat_map(|pose| {
-                [info.min, info.default, info.max].map(|v| {
-                    let mut next = pose.clone();
-                    if v != info.default {
-                        next.push((i, v));
-                    }
-                    next
+    // The sways' patterns, part by part: each sway moving it at its min,
+    // rest or max, independently, on the head's turn, nod and roll at theirs.
+    for group in sway_groups(model, params) {
+        let mut patterns: Vec<Pose> = vec![Vec::new()];
+        for i in group.into_iter().chain(declared(&SWAY_PATTERN_AXES)) {
+            let info = &infos[i];
+            patterns = patterns
+                .into_iter()
+                .flat_map(|pose| {
+                    [info.min, info.default, info.max].map(|v| {
+                        let mut next = pose.clone();
+                        if v != info.default {
+                            next.push((i, v));
+                        }
+                        next
+                    })
                 })
-            })
-            .collect();
+                .collect();
+        }
+        out.extend(patterns);
     }
-    out.extend(patterns);
     // Seeded random poses over the whole box: physics and the idle drive
     // every parameter continuously and independently, so any gap in the
     // corners above would ship as a fold.
@@ -188,14 +188,61 @@ pub(crate) fn poses(params: &ParamStore) -> Vec<Pose> {
                 .collect(),
         );
     }
-    // Deduplicate by content, keeping the first.
+    // Deduplicate by content, keeping the first (a parameter at its rest
+    // value is no part of the pose: an eye open at its max, 1, is at rest).
     let mut seen = BTreeSet::new();
     out.retain(|pose| {
-        let mut key: Vec<(usize, u32)> = pose.iter().map(|&(i, v)| (i, v.to_bits())).collect();
+        let mut key: Vec<(usize, u32)> =
+            pose.iter().filter(|&&(i, v)| v != infos[i].default).map(|&(i, v)| (i, v.to_bits())).collect();
         key.sort_unstable();
         seen.insert(key)
     });
     out
+}
+
+/// The model's hair sways (`ParamHair*`), grouped by the parts they move:
+/// two sways move a part together when both key a morph of it or of a
+/// deformer above it (the bangs' sway and their split locks' links all
+/// shape `hair_front`), and a group is every sway linked so. A sway that
+/// moves nothing is a group of its own.
+fn sway_groups(model: &Model, params: &ParamStore) -> Vec<Vec<usize>> {
+    let infos = params.infos();
+    let sways: Vec<usize> = (0..infos.len()).filter(|&i| infos[i].id.starts_with("ParamHair")).collect();
+    let deformers: BTreeMap<&str, &Deformer> = model.deformers.iter().map(|d| (d.id(), d)).collect();
+    let keyed = |d: &Deformer| -> Vec<String> {
+        match d {
+            Deformer::Warp(w) => w.morphs.iter().flat_map(|m| m.axes.iter().map(|a| a.param.clone())).collect(),
+            Deformer::Rotation(r) => r.morphs.iter().flat_map(|m| m.axes.iter().map(|a| a.param.clone())).collect(),
+        }
+    };
+    // Each sway's group, merged part by part (a sway's index into `sways`).
+    let mut group: Vec<usize> = (0..sways.len()).collect();
+    fn root(group: &mut [usize], mut k: usize) -> usize {
+        while group[k] != k {
+            group[k] = group[group[k]];
+            k = group[k];
+        }
+        k
+    }
+    for part in &model.parts {
+        let mut ids: Vec<String> = part.morphs.iter().flat_map(|m| m.axes.iter().map(|a| a.param.clone())).collect();
+        let mut above = part.parent.as_deref();
+        while let Some(d) = above.and_then(|id| deformers.get(id)) {
+            ids.extend(keyed(d));
+            above = d.parent();
+        }
+        let moving: Vec<usize> = (0..sways.len()).filter(|&k| ids.contains(&infos[sways[k]].id)).collect();
+        for pair in moving.windows(2) {
+            let (a, b) = (root(&mut group, pair[0]), root(&mut group, pair[1]));
+            group[a] = b;
+        }
+    }
+    let mut out: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (k, &i) in sways.iter().enumerate() {
+        let r = root(&mut group, k);
+        out.entry(r).or_default().push(i);
+    }
+    out.into_values().collect()
 }
 
 fn pose_name(params: &ParamStore, pose: &Pose) -> String {
@@ -216,18 +263,16 @@ struct Worst {
 
 /// Runs the check. `closes[i]` says when part `i` closes by design.
 pub(crate) fn fold_check(rig: &Rig, closes: &[Closes]) -> FoldCheck {
-    let poses = poses(&rig.params());
+    let poses = poses(rig.model(), &rig.params());
     let defaults = rig.params();
     let rest = rig.evaluate(&defaults);
     let parts = rig.part_count();
-    let triangles = |frame: &vts_engine::Frame, i: usize| -> Vec<f32> {
-        let pos = frame.part(i).positions;
-        let (tris, _) = rig.mesh(i).indices.as_chunks::<3>();
-        tris.iter()
-            .map(|t| doubled_area(pos[usize::from(t[0])], pos[usize::from(t[1])], pos[usize::from(t[2])]))
-            .collect()
+    let area = |pos: &[[f32; 2]], t: &[u16; 3]| {
+        doubled_area(pos[usize::from(t[0])], pos[usize::from(t[1])], pos[usize::from(t[2])])
     };
-    let rest_areas: Vec<Vec<f32>> = (0..parts).map(|i| triangles(&rest, i)).collect();
+    let rest_areas: Vec<Vec<f32>> = (0..parts)
+        .map(|i| rig.mesh(i).indices.as_chunks::<3>().0.iter().map(|t| area(rest.part(i).positions, t)).collect())
+        .collect();
     let eye_index = |s: Side| defaults.index(eye_open_param(s));
     let mut flagged: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); parts];
     let mut worst: BTreeMap<usize, Worst> = BTreeMap::new();
@@ -248,7 +293,9 @@ pub(crate) fn fold_check(rig: &Rig, closes: &[Closes]) -> FoldCheck {
             if expected {
                 continue;
             }
-            for (t, area) in triangles(&frame, i).into_iter().enumerate() {
+            let pos = frame.part(i).positions;
+            for (t, tri) in rig.mesh(i).indices.as_chunks::<3>().0.iter().enumerate() {
+                let area = area(pos, tri);
                 let r = rest_areas[i][t];
                 if r.abs() < FOLD_MIN_AREA {
                     continue;

@@ -1620,6 +1620,43 @@ fn the_fold_check_swings_the_sways_against_each_other() {
 }
 
 #[test]
+fn the_fold_check_swings_the_sways_against_each_other_on_a_nod() {
+    // The sways' patterns were crossed with the head's turn and roll only:
+    // a fold the bangs and a lock swinging opposite ways make only on a nod
+    // went unseen. Three squeezes of the face, at HairFront -1, HairSideL +1
+    // and AngleY 30: one leaves 0.65 of the area, two 0.3, all three flip it.
+    let full = full_set();
+    let mut set = LayerSet::new(W, H);
+    for (role, img) in full.iter().filter(|(r, _)| !matches!(r, Role::HairSide(_))) {
+        set.insert(role, img.clone()).unwrap();
+    }
+    set.insert(
+        Role::HairFront,
+        layer(|i| {
+            rect(i, 110, 60, 290, 150, [70, 50, 40, 255]);
+            rect(i, 250, 60, 275, 270, [70, 50, 40, 255]);
+        }),
+    )
+    .unwrap();
+    let Rigged { mut model, .. } = rigged(&set);
+    let face = model.parts.iter_mut().find(|p| p.id == "face").unwrap();
+    let squeeze: Vec<[f32; 2]> = face.mesh.positions.iter().map(|p| [-0.35 * (p[0] - 200.0), 0.0]).collect();
+    for (id, stops, at) in [
+        (param::HAIR_FRONT, [-1.0, 0.0], 0),
+        (crate::profile::HAIR_SIDE_L, [0.0, 1.0], 1),
+        (param::ANGLE_Y, [0.0, 30.0], 1),
+    ] {
+        let mut keys = vec![vts_model::MorphKey::default(); 2];
+        keys[at] = vts_model::MorphKey { offsets: squeeze.clone(), opacity: None };
+        face.morphs.push(Morph { axes: vec![motions::axis(id, &stops)], keys });
+    }
+    let closes = closes_of(&model);
+    let rig = Rig::new(model).unwrap();
+    let found = checks::fold_check(&rig, &closes);
+    assert!(found.folds.iter().any(|f| f.starts_with("face: ") && f.contains("flips")), "{:?}", found.folds);
+}
+
+#[test]
 fn the_fold_check_samples_between_the_corners() {
     // Physics and the idle move every parameter through its whole range,
     // so the check also takes seeded random poses: a squeeze that flips the

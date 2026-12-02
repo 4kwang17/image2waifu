@@ -1351,16 +1351,22 @@ sides.
   locks' links included) at its min, then its max (what the sway stacks on,
   on hair cut by the frame above all), every corner of the head's turn and
   nod with the brows' rise and tilt and the gaze, and every pattern of the
-  sways as physics drives them, crossed with the head's turn and roll at
-  their min, rest and max: each spring on its own and each split lock's two
-  links independently, each at its min, rest or max (the bangs at 1.4 Hz
-  drift out of phase with a lock at 1 Hz, and a lock's lower link lags its
-  upper and whips past it), and 512 random poses over the whole box from a
+  sways as physics drives them, crossed with the head's turn, nod and roll
+  at their min, rest and max: each spring on its own and each split lock's
+  two links independently, each at its min, rest or max (the bangs at
+  1.4 Hz drift out of phase with a lock at 1 Hz, and a lock's lower link
+  lags its upper and whips past it), crossed only among the sways that move
+  a part together (both key a morph of it or of a deformer above it: the
+  bangs' sway and their split locks' links, all on `hair_front`; the check
+  is per part, so crossing the back hair's sway with the bangs' added
+  poses, not coverage), and 512 random poses over the whole box from a
   fixed seed (physics and the idle drive every parameter continuously and
-  independently, so a fold between the corners would ship). 10 183 poses
-  for either real set (2871 before the sway patterns, which a lock
-  swinging against silver's bangs, a strand flipped to −0.51, showed were
-  missing, and the random poses), and
+  independently, so a fold between the corners would ship); a parameter at
+  its rest value is no part of a pose when they are deduplicated. 10 229
+  poses for either real set (10 183 before the nod joined the sways'
+  patterns, which were crossed across parts then; 2871 before the sway
+  patterns, which a lock swinging against silver's bangs, a strand flipped
+  to −0.51, showed were missing, and the random poses), and
   report triangles whose signed area flips or falls below 10 % of rest (a
   NaN ratio, which finite frames cannot give, would count as the worst),
   one line per part (how many triangles, the worst one, its ratio and
@@ -1421,8 +1427,8 @@ sides.
   a planted fold is found); the real sets when present (`sample-layers`,
   `silver-layers`): rig them, validate, evaluate every corner of the head,
   body, eye and mouth parameters crossed with every other parameter at its
-  min, default and max (1536 poses), and every sway pattern above (3⁸
-  poses on either set), assert finite output, no folds at any
+  min, default and max (1536 poses), and every sway pattern above, part by
+  part, on the head's turn, nod and roll, assert finite output, no folds at any
   of those poses (the fold check's triangle test, not just its own poses),
   hair and the body cut by the frame within 1 px of the bottom and 4 px of a side there,
   and within 0.5 px of the bottom and 1 px of a side between the rolls'
