@@ -85,7 +85,11 @@ becomes an expression cue there.
 - **Language**: the reply is spoken in the session's language (the card's
   default, or the settings'). A turn that says its language (speech
   recognition does) switches the session to it when `follow_language` is
-  on (the default); the history carries over.
+  on (the default); the history carries over. Each sentence goes to the
+  voice in the language its letters are in (`script_language`: more
+  Hangul is Korean, more kana Japanese, neither the session's): a small
+  LLM asked for Japanese still writes Korean sentences now and then, and
+  the voice would garble them in Japanese.
 - **No voice** (none in the project, or it failed to load): the reply
   shows as text and ends with the LLM stream; what waited for the voice
   becomes text at once.

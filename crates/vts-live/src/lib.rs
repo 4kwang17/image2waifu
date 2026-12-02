@@ -46,7 +46,7 @@ pub use crate::character::Character;
 pub use crate::clock::{Clock, ManualClock, SystemClock};
 pub use crate::conductor::{
     Conductor, ConductorOptions, Effect, Event, Latencies, Phase, Snapshot, SpeechJob, Turn, TurnId, TurnRecord,
-    VoiceState, voice_language,
+    VoiceState, script_language, voice_language,
 };
 pub use crate::cues::{Cue, Cues, PuppetDriver, SharedCues};
 pub use crate::device::DeviceOutput;

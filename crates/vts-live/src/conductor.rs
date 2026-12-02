@@ -656,7 +656,7 @@ impl Conductor {
                         reply.latencies.first_sentence = reply.since(now);
                     }
                     if self.voice.speaks() {
-                        let language = voice_language(reply.language);
+                        let language = voice_language(script_language(&text).unwrap_or(reply.language));
                         effects.push(Effect::Speak(SpeechJob { turn: reply.turn, seq, text, language }));
                     } else {
                         self.speech_done(seq);
@@ -940,6 +940,30 @@ fn joiner(language: Language) -> &'static str {
     match language {
         Language::Japanese => "",
         Language::Korean => " ",
+    }
+}
+
+/// The language a sentence's letters are in: Hangul is Korean, kana is
+/// Japanese, whichever there is more of; `None` with neither (kanji
+/// alone, digits, Latin). A small LLM asked for Japanese can still write
+/// a Korean sentence (and the other way round): the voice then speaks it
+/// in the language it is written in, not in the session's, which would
+/// garble it.
+pub fn script_language(text: &str) -> Option<Language> {
+    let (mut hangul, mut kana) = (0usize, 0usize);
+    for c in text.chars() {
+        match c {
+            '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' => hangul += 1,
+            '\u{3041}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9D}' => {
+                kana += 1
+            }
+            _ => {}
+        }
+    }
+    match hangul.cmp(&kana) {
+        std::cmp::Ordering::Greater => Some(Language::Korean),
+        std::cmp::Ordering::Less => Some(Language::Japanese),
+        std::cmp::Ordering::Equal => None,
     }
 }
 

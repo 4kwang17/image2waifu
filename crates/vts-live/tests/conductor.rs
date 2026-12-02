@@ -333,6 +333,15 @@ fn the_reply_follows_the_language_the_user_spoke() {
     let job = effects.iter().find_map(|e| if let Effect::Speak(job) = e { Some(job.clone()) } else { None }).unwrap();
     assert_eq!(job.language, vts_voice::Language::Japanese);
     assert_eq!(rig.conductor.session().history().len(), 1, "the history carried over");
+    // A sentence written in Korean all the same (small LLMs do) is spoken
+    // as Korean; kanji alone keeps the session's language.
+    let effects = rig.send(Event::LlmDelta { turn, text: "오늘도 꽃을 심었어. 今日。".into() });
+    let jobs: Vec<_> =
+        effects.iter().filter_map(|e| if let Effect::Speak(job) = e { Some(job.clone()) } else { None }).collect();
+    assert_eq!(jobs[0].language, vts_voice::Language::Korean, "{jobs:?}");
+    assert_eq!(vts_live::script_language("今日"), None);
+    assert_eq!(vts_live::script_language("そんな 소중한 순간들을"), Some(vts_persona::Language::Korean));
+    assert_eq!(vts_live::script_language("今日も穏やかな朝"), Some(vts_persona::Language::Japanese));
 }
 
 #[test]
