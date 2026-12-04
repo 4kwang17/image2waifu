@@ -1,6 +1,6 @@
 # image2waifu
 
-[English](./README.md) | 한국어
+[English](./README.md) | 한국어 | [日本語](./README.ja.md)
 
 **2D 애니 캐릭터 그림 한 장**을 **한국어·일본어로 말하는 AI 버튜버**로 만들어 주는
 오픈소스 파이프라인입니다. 완성된 버튜버는 웹 브라우저와 Windows·Ubuntu·macOS

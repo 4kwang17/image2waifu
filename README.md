@@ -1,6 +1,6 @@
 # image2waifu
 
-English | [한국어](./README.ko.md)
+English | [한국어](./README.ko.md) | [日本語](./README.ja.md)
 
 An open-source pipeline that turns **one 2D anime character picture** into a
 **Korean / Japanese AI VTuber** that runs in the browser and as a desktop
