@@ -773,6 +773,22 @@ fn voice_sheet(app: &App, id: &str, project: &ProjectDir, ready: &Readiness) -> 
         class = if again { "" } else { "primary" },
         button = if again { "Design another voice" } else { "Design the voice" },
     );
+    // A voice of the user's own: a recording in place of a designed one.
+    let (least, most) = crate::stages::OWN_VOICE_SECONDS;
+    let own = format!(
+        "<details class=\"own-voice\"><summary>Use a recording as the voice</summary>\n\
+         <form method=\"post\" action=\"/c/{id}/voice/own\" enctype=\"multipart/form-data\" class=\"stack\" data-own-voice>\
+         <p class=\"field\"><label for=\"own-clip\">Recording <small>{least:.0} to {most:.0} seconds of one person speaking, without music</small></label>\
+         <input id=\"own-clip\" name=\"clip\" type=\"file\" accept=\"audio/*,video/mp4,video/webm\" required></p>\
+         <p class=\"field\"><label for=\"own-text\">What it says <small>word for word; left empty, the app listens to it</small></label>\
+         <textarea id=\"own-text\" name=\"text\" rows=\"2\"></textarea></p>\
+         <p class=\"field\"><label for=\"own-language\">Language spoken in it</label><select id=\"own-language\" name=\"language\">{languages}</select></p>\
+         <button>Use this voice</button> <span class=\"hint\" data-own-note aria-live=\"polite\"></span></form>\n\
+         <p class=\"hint\">{name} then speaks in the recording's voice{replaces}. The recording stays on this computer. Use a voice you may use: your own, or one you have leave for.</p></details>\n",
+        languages = language_options(language),
+        name = esc(name),
+        replaces = if again { ", which replaces this one" } else { "" },
+    );
     if again {
         out.push_str(&format!("<details><summary>Design another voice</summary>\n{form}<p class=\"hint\">A new voice replaces this one.</p></details>\n"));
     } else {
@@ -781,6 +797,7 @@ fn voice_sheet(app: &App, id: &str, project: &ProjectDir, ready: &Readiness) -> 
             "<p class=\"hint\">Designing takes about a minute on a graphics card and several on a processor.</p>\n",
         );
     }
+    out.push_str(&own);
     out
 }
 
@@ -792,7 +809,7 @@ pub fn stage(app: &App, id: &str, project: &ProjectDir, stage: Stage, stamped: O
         Stage::Layers => (layers_sheet(app, id, project, &ready), &[]),
         Stage::Rig => (rig_sheet(app, id, project), &["rig.js"]),
         Stage::Persona => (persona_sheet(app, id, project, &ready), &[]),
-        Stage::Voice => (voice_sheet(app, id, project, &ready), &[]),
+        Stage::Voice => (voice_sheet(app, id, project, &ready), &["voice.js"]),
     };
     bench(app, id, project, Some(stage), stamped, stage.label(), &sheet, scripts)
 }

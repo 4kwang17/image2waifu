@@ -103,6 +103,7 @@ fn asset(name: &str) -> Response {
         "rig.js" => ("text/javascript; charset=utf-8", include_str!("../assets/rig.js")),
         "talk.js" => ("text/javascript; charset=utf-8", include_str!("../assets/talk.js")),
         "mic.js" => ("text/javascript; charset=utf-8", include_str!("../assets/mic.js")),
+        "voice.js" => ("text/javascript; charset=utf-8", include_str!("../assets/voice.js")),
         "setup.js" => ("text/javascript; charset=utf-8", include_str!("../assets/setup.js")),
         _ => return not_found(),
     };
@@ -493,6 +494,7 @@ fn character(app: &Arc<App>, request: &Request, id: &str, root: &Path, rest: &[&
         }
         ["voice", "design"] if post => design(app, request, id, root),
         ["voice", "say"] if post => say(app, request, id, root),
+        ["voice", "own"] if post => own_voice(app, request, id, root),
         [stage] if get => match stage.parse::<Stage>() {
             Ok(stage) => Response::html(pages::stage(app, id, &project, stage, stamped)),
             Err(_) => not_found(),
@@ -533,6 +535,45 @@ fn replace_picture(app: &App, request: &Request, id: &str, root: &Path) -> Respo
         app.jobs.report(id, "Replace the picture", false, format!("{error:#}"));
     }
     back
+}
+
+/// Takes an uploaded recording as the character's voice.
+fn own_voice(app: &Arc<App>, request: &Request, id: &str, root: &Path) -> Response {
+    const LABEL: &str = "Use a recording as the voice";
+    let back = Response::see(&format!("/c/{id}/voice"));
+    let parts = request.multipart().unwrap_or_default();
+    let field = |name: &str| part(&parts, name).map(|p| p.text()).unwrap_or_default();
+    let Some(clip) = part(&parts, "clip").filter(|p| !p.bytes.is_empty()) else {
+        app.jobs.report(id, LABEL, false, "Choose a recording first.");
+        return back;
+    };
+    let samples = match stages::clip_samples(&clip.bytes, field("pcm_rate").parse().ok()) {
+        Ok(samples) => samples,
+        Err(error) => {
+            app.jobs.report(id, LABEL, false, format!("{error:#}"));
+            return back;
+        }
+    };
+    let settings = app.settings();
+    let voice = stages::OwnVoice {
+        samples,
+        text: field("text"),
+        language: Language::parse(&field("language")),
+        base: settings.voice_base(),
+        device: settings.voice_device(),
+    };
+    let (root, character) = (root.to_owned(), id.to_owned());
+    start(app, id, Stage::Voice, LABEL, move |app, progress| {
+        // A conversation speaks with the voice this replaces.
+        app.talks.end_all();
+        let hear = |samples: &[f32], language: Language| {
+            let samples = crate::talk::resample(samples, vts_voice::SAMPLE_RATE, vts_stt::SAMPLE_RATE);
+            app.talks.hear(&samples, language, &app.settings().stt_model)
+        };
+        let message = stages::own_voice(&root, &voice, &app.voice, &hear, progress)?;
+        app.clear_takes(&character);
+        Ok(message)
+    })
 }
 
 fn approve(app: &Arc<App>, id: &str, root: &Path, stage: Stage) -> Response {

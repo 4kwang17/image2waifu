@@ -56,9 +56,9 @@ whose input changed since is marked stale and can be kept or redone.
 Approving the layers starts the rig by itself.
 
 Pages are HTML written by the server (`pages.rs`, `card_form.rs`), with
-five small scripts: `app.js` (follow a running job), `rig.js` (try the
+six small scripts: `app.js` (follow a running job), `rig.js` (try the
 rig), `talk.js` and `mic.js` (the conversation), `setup.js` (complete the
-model's name). While a model the app runs is starting, `app.js` follows
+model's name), `voice.js` (read a recording for the voice). While a model the app runs is starting, `app.js` follows
 it. Everything works with
 scripts off except following a job without reloading, trying the rig and
 talking.
@@ -166,6 +166,14 @@ inputs it was made from, as the wizard does (app.md 2.3).
 - **Voice**: designs the voice from the card's voice description and plays
   the sample; "Say this line" tries it on any text (the last four takes
   are kept in memory); "Design another voice" takes feedback and a seed.
+  "Use a recording as the voice" takes the user's own clip in place of a
+  designed one: 2 to 20 seconds of one person speaking. `voice.js` decodes
+  the file in the browser (whatever audio it plays), mixes it to one
+  channel at 24 kHz and posts the samples, so the app reads no audio
+  formats; with scripts off a WAV file is read. What the clip says is the
+  text the user wrote, or what Whisper hears in it. The clip becomes the
+  voice's reference (`voice.wav`) and is prepared for the Base model as a
+  designed sample is.
 
 ## 5. Setup (`detect.rs`)
 

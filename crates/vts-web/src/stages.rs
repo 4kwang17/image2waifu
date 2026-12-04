@@ -522,6 +522,106 @@ pub fn design_voice(
     Ok("The voice is ready: listen to it, then approve it or design another".to_owned())
 }
 
+/// A recording to use as the character's voice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnVoice {
+    /// The recording, mono at the voice model's 24 kHz.
+    pub samples: Vec<f32>,
+    /// What it says; empty: the app listens to it.
+    pub text: String,
+    /// The language spoken in it; `None`: the card's usual one.
+    pub language: Option<vts_persona::Language>,
+    pub base: Checkpoint,
+    pub device: DeviceChoice,
+}
+
+/// The shortest and longest recording that makes a voice, in seconds:
+/// enough to hear the voice, and no more than the model reads with every
+/// line it speaks.
+pub const OWN_VOICE_SECONDS: (f64, f64) = (2.0, 20.0);
+
+/// An uploaded recording as mono samples at 24 kHz: 16-bit samples at
+/// `pcm_rate` as the page sends them (it decodes whatever the browser
+/// plays), or else a WAV file.
+pub fn clip_samples(bytes: &[u8], pcm_rate: Option<u32>) -> anyhow::Result<Vec<f32>> {
+    let (samples, rate) = match pcm_rate {
+        Some(rate) => {
+            let samples: Vec<f32> =
+                bytes.as_chunks::<2>().0.iter().map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0).collect();
+            (samples, rate)
+        }
+        None => {
+            let wav = Wav::from_bytes(bytes).ok().context(
+                "that file is not a WAV recording (with the page's script on, any audio the browser plays is read)",
+            )?;
+            (wav.to_mono(), wav.sample_rate)
+        }
+    };
+    anyhow::ensure!((8_000..=192_000).contains(&rate), "the recording's sample rate {rate} is not one the app reads");
+    let seconds = samples.len() as f64 / f64::from(rate);
+    let (least, most) = OWN_VOICE_SECONDS;
+    anyhow::ensure!(
+        seconds >= least,
+        "the recording is {seconds:.1} s long: use at least {least:.0} seconds of speech"
+    );
+    anyhow::ensure!(seconds <= most, "the recording is {seconds:.0} s long: use at most {most:.0} seconds");
+    anyhow::ensure!(samples.iter().all(|s| s.is_finite()), "the recording holds samples that are not numbers");
+    anyhow::ensure!(samples.iter().any(|s| s.abs() > 0.01), "the recording is silent");
+    Ok(crate::talk::resample(&samples, rate, vts_voice::SAMPLE_RATE))
+}
+
+/// Makes a recording the character's voice: the clip becomes the voice's
+/// reference with what it says (heard by `hear` when not given), and the
+/// Base model's embedding and the clip's frames make it ready to speak
+/// anything.
+pub fn own_voice(
+    root: &Path,
+    request: &OwnVoice,
+    cache: &VoiceCache,
+    hear: &dyn Fn(&[f32], vts_persona::Language) -> anyhow::Result<String>,
+    progress: &Progress,
+) -> anyhow::Result<String> {
+    let (project, inputs) = inputs_for(root, Stage::Voice)?;
+    let input = project.voice_input()?;
+    drop(project);
+    let card = Card::load_unchecked(&input.card)?;
+    let language = request.language.unwrap_or(card.default_language);
+    let name = Some(card.name.romanized.trim()).filter(|n| !n.is_empty()).unwrap_or("voice").to_owned();
+    let audio = vts_voice::Audio::new(request.samples.clone(), vts_voice::SAMPLE_RATE);
+    let text = match request.text.trim() {
+        "" => {
+            progress.line("listening to what the recording says");
+            let heard = hear(&audio.samples, language).context("the recording could not be listened to")?;
+            anyhow::ensure!(
+                !heard.trim().is_empty(),
+                "no speech was heard in the recording: write what it says, or use another"
+            );
+            heard.trim().to_owned()
+        }
+        text => text.to_owned(),
+    };
+    anyhow::ensure!(!progress.cancelled(), "stopped");
+    let mut profile = VoiceProfile::new(name);
+    profile.reference = Some(vts_voice::ReferenceClip {
+        audio: VOICE_CLIP.to_owned(),
+        text: text.clone(),
+        language: voice_language(language),
+        seed: None,
+        frames: Vec::new(),
+    });
+    speaker(cache, request.base, request.device, progress)?;
+    progress.line("making the voice reusable");
+    lock(cache).as_ref().context("no Base model")?.1.prepare(&mut profile, &audio)?;
+    anyhow::ensure!(!progress.cancelled(), "stopped");
+    let clip = Wav::mono(audio.sample_rate, audio.samples.clone()).to_bytes(SampleFormat::Pcm16);
+    let output = VoiceOutput { profile: (profile.to_json() + "\n").into_bytes(), clip: Some(clip) };
+    let note = format!("from a recording ({:.1} s) that says: {text}", audio.duration_secs());
+    commit(root, Staged::voice(&output), inputs, &note)?;
+    Ok(format!(
+        "The recording is the voice now. The app took it to say: \"{text}\". Have it say a line, then approve it"
+    ))
+}
+
 /// A line said in the character's voice, to hear how it speaks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Take {
@@ -574,6 +674,26 @@ pub fn say(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_is_read_as_samples_at_the_voice_models_rate() {
+        let tone = |seconds: f64, rate: u32| -> Vec<f32> {
+            (0..(seconds * f64::from(rate)) as usize).map(|i| (i as f32 * 0.05).sin() * 0.5).collect()
+        };
+        let pcm = |samples: &[f32]| -> Vec<u8> {
+            samples.iter().flat_map(|s| ((s * 32767.0) as i16).to_le_bytes()).collect()
+        };
+        let read = clip_samples(&pcm(&tone(3.0, 24_000)), Some(24_000)).unwrap();
+        assert_eq!(read.len(), 72_000);
+        let wav = Wav::mono(48_000, tone(4.0, 48_000)).to_bytes(SampleFormat::Pcm16);
+        assert_eq!(clip_samples(&wav, None).unwrap().len(), 96_000, "a WAV file, brought to 24 kHz");
+        let why = |result: anyhow::Result<Vec<f32>>| result.unwrap_err().to_string();
+        assert!(why(clip_samples(b"ID3 not a wav", None)).contains("not a WAV recording"));
+        assert!(why(clip_samples(&pcm(&tone(1.0, 24_000)), Some(24_000))).contains("at least 2 seconds"));
+        assert!(why(clip_samples(&pcm(&tone(21.0, 24_000)), Some(24_000))).contains("at most 20 seconds"));
+        assert!(why(clip_samples(&pcm(&vec![0.0; 72_000]), Some(24_000))).contains("silent"));
+        assert!(why(clip_samples(&pcm(&tone(3.0, 24_000)), Some(100))).contains("sample rate"));
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("vts-web-stages-{name}-{}", std::process::id()));

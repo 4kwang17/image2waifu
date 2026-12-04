@@ -196,7 +196,7 @@ pub fn decode_recording(body: &[u8], rate: u32) -> anyhow::Result<Vec<f32>> {
 /// `samples` at `from` Hz as `to` Hz, by linear interpolation (after a
 /// short average when going down, against aliasing). Speech for Whisper,
 /// not music.
-fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+pub(crate) fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || samples.is_empty() {
         return samples.to_vec();
     }
