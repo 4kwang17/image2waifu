@@ -9,6 +9,10 @@
 //! - `render`: vts-render into an offscreen texture, shown through an
 //!   `egui_wgpu` paint callback.
 //! - `companion`: the transparent, always-on-top companion window.
+//! - `poses`: the rig's check poses, cycled by the wizard's rig step and
+//!   by the embedded player.
+//! - `embed` (web): the player embedded in another page, which drives it
+//!   with messages.
 //! - `wizard` (native): picture → layers → rig → persona → voice, each
 //!   step checked by the user, over a `vts-project` folder.
 //! - `talk` (native): talking to a character project in companion mode
@@ -18,9 +22,13 @@
 
 mod app;
 mod companion;
+// Pure, so its tests run natively; only the web build uses it.
+#[cfg(any(target_arch = "wasm32", test))]
+mod embed;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 mod panels;
+mod poses;
 mod render;
 #[cfg(not(target_arch = "wasm32"))]
 mod screenshot;

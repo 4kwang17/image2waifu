@@ -1,6 +1,7 @@
 //! The eframe app: loading models, the per-frame loop (update with
 //! `stable_dt`, render, repaint policy), the switch between the editor and
-//! companion mode, and (natively) the creation wizard.
+//! companion mode, (natively) the creation wizard, and (on the web) embed
+//! mode, which shows only the puppet for the page that embeds the player.
 
 use anyhow::Context as _;
 use eframe::egui;
@@ -9,6 +10,8 @@ use vts_model::Model;
 use vts_render::View;
 
 use crate::companion::{self, Action, Companion};
+#[cfg(target_arch = "wasm32")]
+use crate::embed;
 use crate::panels;
 use crate::render;
 #[cfg(not(target_arch = "wasm32"))]
@@ -37,6 +40,9 @@ pub struct Startup {
     /// A model to fetch at start (`?model=<url>`).
     #[cfg(target_arch = "wasm32")]
     pub model_url: Option<String>,
+    /// Embed mode (`?embed=1`).
+    #[cfg(target_arch = "wasm32")]
+    pub embed: Option<crate::web::EmbedOptions>,
 }
 
 pub struct StudioApp {
@@ -72,6 +78,10 @@ pub struct StudioApp {
     /// the side panel.
     #[cfg(target_arch = "wasm32")]
     loading: Option<String>,
+    /// Embed mode: only the puppet, driven by the page that embeds the
+    /// player.
+    #[cfg(target_arch = "wasm32")]
+    embedded: Option<crate::web::Embedded>,
 }
 
 impl StudioApp {
@@ -128,6 +138,8 @@ impl StudioApp {
             loads: crate::web::Loads::default(),
             #[cfg(target_arch = "wasm32")]
             loading: None,
+            #[cfg(target_arch = "wasm32")]
+            embedded: startup.embed.map(|options| crate::web::Embedded::new(options, &cc.egui_ctx)),
         };
         if let Some(loaded) = &app.studio.loaded {
             upload(render_state, loaded)?;
@@ -135,11 +147,18 @@ impl StudioApp {
         }
         #[cfg(target_arch = "wasm32")]
         if let Some(url) = startup.model_url {
-            app.loading = Some(url.clone());
-            let load = app.loads.start();
-            crate::web::fetch(url, load, app.incoming.0.clone(), cc.egui_ctx.clone());
+            app.fetch(&cc.egui_ctx, url);
         }
         Ok(app)
+    }
+
+    /// Fetches the model at `url` (`?model=`, or the embedding page's
+    /// `model` message) as the latest load.
+    #[cfg(target_arch = "wasm32")]
+    fn fetch(&mut self, ctx: &egui::Context, url: String) {
+        self.loading = Some(url.clone());
+        let load = self.loads.start();
+        crate::web::fetch(url, load, self.incoming.0.clone(), ctx.clone());
     }
 
     /// Loads `model` (or reports why it could not be read) as the running
@@ -155,10 +174,24 @@ impl StudioApp {
             Ok(()) => {
                 self.error = None;
                 self.loaded_changed(ctx);
+                #[cfg(target_arch = "wasm32")]
+                if let (Some(embedded), Some(loaded)) = (&mut self.embedded, &self.studio.loaded) {
+                    embedded.driver.loaded();
+                    let name = &loaded.puppet.rig().model().name;
+                    crate::web::post_to_parent(&embed::ready(
+                        name,
+                        loaded.expressions.iter().map(|(id, _)| id.as_str()),
+                    ));
+                }
             }
             Err(error) => {
                 log::warn!("cannot open {source}: {error:#}");
-                self.error = Some(format!("Cannot open {source}: {error:#}"));
+                let message = format!("Cannot open {source}: {error:#}");
+                #[cfg(target_arch = "wasm32")]
+                if self.embedded.is_some() {
+                    crate::web::post_to_parent(&embed::error(&message));
+                }
+                self.error = Some(message);
             }
         }
         self.studio.touch(ctx.input(|i| i.time));
@@ -213,7 +246,8 @@ impl StudioApp {
         #[cfg(target_arch = "wasm32")]
         {
             use crate::web::Incoming;
-            if let Some(file) = dropped.last().cloned() {
+            // An embedded player opens only what its page asks for.
+            if let Some(file) = dropped.last().cloned().filter(|_| self.embedded.is_none()) {
                 self.loading = Some(file.path().display().to_string());
                 let load = self.loads.start();
                 crate::web::read_dropped(file, load, self.incoming.0.clone(), ctx.clone());
@@ -239,9 +273,49 @@ impl StudioApp {
                 }
             }
             if let Some(error) = render::take_gpu_error() {
-                self.error = Some(format!("The GPU reported an error: {error}"));
+                let message = format!("The GPU reported an error: {error}");
+                if self.embedded.is_some() {
+                    crate::web::post_to_parent(&embed::error(&message));
+                }
+                self.error = Some(message);
             }
         }
+    }
+
+    /// Carries out the messages the embedding page sent since the last
+    /// frame, in order.
+    #[cfg(target_arch = "wasm32")]
+    fn embed_messages(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(embedded) = &mut self.embedded else {
+            return;
+        };
+        let mut replies = Vec::new();
+        while let Some(message) = embedded.next() {
+            self.studio.touch(now);
+            replies.extend(embedded.driver.handle(message, &mut self.studio, now));
+        }
+        for reply in replies {
+            match reply {
+                embed::Reply::Load(url) => self.fetch(ctx, url),
+                embed::Reply::Error(message) => {
+                    log::warn!("{message}");
+                    crate::web::post_to_parent(&embed::error(&message));
+                }
+            }
+        }
+    }
+
+    /// Embed mode: the puppet alone over the whole page, on the clear
+    /// colour, fitted to the canvas, moved by the embedding page.
+    #[cfg(target_arch = "wasm32")]
+    fn embedded(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            if let Some(embedded) = &mut self.embedded {
+                let (now, dt) = ui.input(|i| (i.time, i.stable_dt));
+                embedded.driver.drive(&mut self.studio, now, dt);
+            }
+            puppet_view(&mut self.studio, ui, egui::Sense::hover());
+        });
     }
 
     fn editor(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -428,6 +502,12 @@ impl eframe::App for StudioApp {
         if !wizard_takes_files {
             self.receive_files(&ctx, frame);
         }
+        #[cfg(target_arch = "wasm32")]
+        self.embed_messages(&ctx, now);
+        #[cfg(target_arch = "wasm32")]
+        let embedded = self.embedded.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let embedded = false;
         #[cfg(not(target_arch = "wasm32"))]
         if !wizard_takes_files && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
             self.open_dialog(&ctx, frame);
@@ -448,7 +528,10 @@ impl eframe::App for StudioApp {
         #[cfg(target_arch = "wasm32")]
         let in_wizard = false;
         if !in_wizard {
-            if self.companion.active {
+            if embedded {
+                #[cfg(target_arch = "wasm32")]
+                self.embedded(ui);
+            } else if self.companion.active {
                 self.companion(ui);
             } else {
                 self.editor(ui, frame);
@@ -460,7 +543,7 @@ impl eframe::App for StudioApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_talk();
 
-        if hovering {
+        if hovering && !embedded {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::unique("vts-studio drop overlay"),
@@ -475,7 +558,11 @@ impl eframe::App for StudioApp {
                 egui::Color32::WHITE,
             );
         }
-        if self.studio.wants_repaint(now) {
+        #[cfg(target_arch = "wasm32")]
+        let embed_animates = self.embedded.as_ref().is_some_and(|e| e.driver.animating());
+        #[cfg(not(target_arch = "wasm32"))]
+        let embed_animates = false;
+        if self.studio.wants_repaint(now) || embed_animates {
             ctx.request_repaint();
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -488,8 +575,12 @@ impl eframe::App for StudioApp {
     }
 
     /// Opaque behind the editor; fully transparent in companion mode, so
-    /// only the puppet shows.
+    /// only the puppet shows; the page's `bg=` colour in embed mode.
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(embedded) = &self.embedded {
+            return embedded.bg.unwrap_or(visuals.panel_fill).to_normalized_gamma_f32();
+        }
         if self.companion.active { [0.0; 4] } else { visuals.panel_fill.to_normalized_gamma_f32() }
     }
 

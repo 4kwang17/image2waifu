@@ -22,9 +22,16 @@ anyhow = "1.0.105"
 # Wayland and X11, and system font fallback for Korean and Japanese text.
 eframe.workspace = true
 log = "0.4.35"
+# The embedded player's messages arrive as JSON text (web); the wizard
+# reads and writes its files with it (native).
+serde_json = "1.0.154"
 vts-engine.workspace = true
 vts-model.workspace = true
 vts-render.workspace = true
+# The rig's own parameter ids (`profile::MOUTH_WIDTH`, which the embedded
+# player's mouth drives); natively also the wizard's rig step. It builds
+# for wasm32 and adds no external crate there.
+vts-rig.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
@@ -37,21 +44,19 @@ rfd = "0.18.0"
 # ALSA on Linux, CoreAudio, WASAPI); no decoders, the clips are samples.
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
 vts-layers.workspace = true
 # The conversation in companion mode (native only).
 vts-live.workspace = true
 vts-persona.workspace = true
 vts-project.workspace = true
-vts-rig.workspace = true
 vts-voice.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Browsers give randomness through `crypto.getRandomValues`; eframe already
 # depends on wasm-bindgen there, so the feature costs nothing extra.
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
-# The versions eframe already uses; the features add the file picker and
-# `?model=<url>` fetches.
+# The versions eframe already uses; the features add the file picker,
+# `?model=<url>` fetches and the embedded player's messages.
 js-sys = "0.3.107"
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
@@ -61,6 +66,8 @@ web-sys = { version = "0.3.107", features = [
   "Blob",
   "Document",
   "Element",
+  "Event",
+  "EventTarget",
   "File",
   "FileList",
   "Headers",
@@ -68,6 +75,7 @@ web-sys = { version = "0.3.107", features = [
   "HtmlElement",
   "HtmlInputElement",
   "Location",
+  "MessageEvent",
   "Node",
   "RequestInit",
   "Response",

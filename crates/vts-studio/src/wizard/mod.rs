@@ -38,6 +38,7 @@ use anyhow::Context as _;
 use eframe::egui;
 use vts_project::{DirError, Fingerprint, Fingerprints, ProjectDir, RigSettings, Stage, Staged, output};
 
+use crate::poses::Preview;
 use crate::state::Studio;
 use config::{Config, LlmSettings};
 use jobs::Job;
@@ -197,7 +198,7 @@ struct Open {
     /// The project model the studio runs, as (its fingerprint, the studio's
     /// generation): the rig and finish steps show it.
     shown_model: Option<(Fingerprint, u64)>,
-    preview: rig::Preview,
+    preview: Preview,
     /// The persona's voice description, read once per result.
     voice_text: Option<(Fingerprint, String)>,
     persona: PersonaView,
@@ -367,7 +368,7 @@ impl Wizard {
             layers: None,
             rig: None,
             shown_model: None,
-            preview: rig::Preview::default(),
+            preview: Preview::default(),
             voice_text: None,
             persona: PersonaView::default(),
             voice: VoiceView { data: None, takes: Vec::new(), cache: VoiceCache::default(), checkpoints, gpu: None },

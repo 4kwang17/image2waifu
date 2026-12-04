@@ -5,12 +5,14 @@
 //! last one started is opened, so a slow fetch cannot replace a model the
 //! user opened since; a model larger than [`MAX_MODEL_BYTES`] is refused
 //! before it is read into the player's memory, and a fetch gives up after
-//! [`FETCH_TIMEOUT_MS`]. The packaging is section 4 of
+//! [`FETCH_TIMEOUT_MS`]. With `?embed=1` the page shows only the puppet,
+//! for another page of the same origin to embed in an `<iframe>` and drive
+//! with messages (`embed`). The packaging is section 4 of
 //! `docs/design/app.md`.
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 
 use eframe::egui;
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetupCreateNew};
@@ -20,6 +22,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use crate::app::{Startup, StudioApp};
 use crate::companion::Companion;
+use crate::embed::{self, Embed, Message};
 use crate::state::Studio;
 
 /// The id of the `<canvas>` element the app runs on.
@@ -78,7 +81,17 @@ pub fn start() {
             set_status(&message);
             return;
         };
-        let startup = Startup { studio: Studio::new(None), companion: Companion::new(false), model_url: model_url() };
+        let embed = embed_options();
+        let mut studio = Studio::new(None);
+        if let Some(options) = &embed {
+            // The gaze follows the pointer over the puppet, as the side
+            // panel's "follow mouse" does; the page has no other way to ask.
+            studio.follow_mouse = true;
+            if let Some([r, g, b]) = options.bg {
+                set_background(&format!("#{r:02x}{g:02x}{b:02x}"));
+            }
+        }
+        let startup = Startup { studio, companion: Companion::new(false), model_url: query("model"), embed };
         let options = eframe::WebOptions { wgpu_options: wgpu_options(), ..Default::default() };
         let started = runner.start(canvas, options, Box::new(|cc| Ok(Box::new(StudioApp::new(cc, startup)?)))).await;
         match started {
@@ -109,11 +122,145 @@ fn wgpu_options() -> WgpuConfiguration {
     WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() }
 }
 
-/// The `model` query parameter: `index.html?model=models/mika.vts.json`.
-fn model_url() -> Option<String> {
+/// A query parameter of the page, unless empty: `model` in
+/// `index.html?model=models/mika.vts.json`.
+fn query(name: &str) -> Option<String> {
     let search = web_sys::window()?.location().search().ok()?;
-    let url = web_sys::UrlSearchParams::new_with_str(&search).ok()?.get("model")?;
-    (!url.trim().is_empty()).then_some(url)
+    let value = web_sys::UrlSearchParams::new_with_str(&search).ok()?.get(name)?;
+    (!value.trim().is_empty()).then_some(value)
+}
+
+/// How the page that embeds the player asked for it (`?embed=1`).
+pub struct EmbedOptions {
+    /// The background, `bg=RRGGBB`; the panel colour without it.
+    pub bg: Option<[u8; 3]>,
+}
+
+/// Embed mode's options, when the page's query has `embed=1`.
+fn embed_options() -> Option<EmbedOptions> {
+    if query("embed").as_deref() != Some("1") {
+        return None;
+    }
+    let bg = query("bg").and_then(|text| {
+        let colour = embed::parse_colour(&text);
+        if colour.is_none() {
+            log::warn!("ignoring bg={text}: it is not six hex digits (RRGGBB)");
+        }
+        colour
+    });
+    Some(EmbedOptions { bg })
+}
+
+/// Embed mode in the app: the page's hold on the puppet and its messages.
+pub struct Embedded {
+    pub driver: Embed,
+    /// The clear colour, `bg=`; `None` keeps the panel colour.
+    pub bg: Option<egui::Color32>,
+    messages: Receiver<Message>,
+    /// Removes the page's message listener when the app goes.
+    _listener: Option<Listener>,
+}
+
+impl Embedded {
+    /// Starts listening for the embedding page's messages, which wake
+    /// `ctx` up.
+    pub fn new(options: EmbedOptions, ctx: &egui::Context) -> Self {
+        let (sender, messages) = std::sync::mpsc::channel();
+        Self {
+            driver: Embed::default(),
+            bg: options.bg.map(|[r, g, b]| egui::Color32::from_rgb(r, g, b)),
+            messages,
+            _listener: listen(sender, ctx.clone()),
+        }
+    }
+
+    /// The next message the page sent, in order.
+    pub fn next(&self) -> Option<Message> {
+        self.messages.try_recv().ok()
+    }
+}
+
+/// The `message` listener on the player's window; removed when dropped,
+/// since a dropped closure still listening would throw on the next
+/// message.
+struct Listener {
+    window: web_sys::Window,
+    closure: Closure<dyn FnMut(web_sys::MessageEvent)>,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self.window.remove_event_listener_with_callback("message", self.closure.as_ref().unchecked_ref());
+    }
+}
+
+/// Listens for messages from the page that embeds the player and sends
+/// ours on to the app. Only a message from the parent window
+/// (`event.source === window.parent`) of this page's origin is read, as
+/// JSON text (`JSON.stringify`); others are ignored without a word, and
+/// malformed ones are logged at debug level.
+fn listen(sender: Sender<Message>, ctx: egui::Context) -> Option<Listener> {
+    let window = web_sys::window()?;
+    let closure = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let same_origin = window.location().origin().is_ok_and(|origin| event.origin() == origin);
+        let parent = window.parent().ok().flatten();
+        let from_parent = match (event.source(), parent) {
+            (Some(source), Some(parent)) => js_sys::Object::is(&source, &parent),
+            _ => false,
+        };
+        if !(same_origin && from_parent) {
+            return;
+        }
+        // `undefined` and functions stringify to `undefined`; cycles and
+        // BigInts throw.
+        let text = js_sys::JSON::stringify(&event.data()).ok().and_then(|text| text.as_string());
+        match text.as_deref().map(embed::parse) {
+            Some(Ok(message)) => {
+                // The app outlives its listener; a closed channel only
+                // means the page is going away.
+                let _ = sender.send(message);
+                ctx.request_repaint();
+            }
+            Some(Err(error)) => log::debug!("ignoring a message: {error}"),
+            None => log::debug!("ignoring a message that is not JSON"),
+        }
+    });
+    match window.add_event_listener_with_callback("message", closure.as_ref().unchecked_ref()) {
+        Ok(()) => Some(Listener { window, closure }),
+        Err(error) => {
+            log::warn!("cannot listen for the embedding page's messages: {}", js_error(error));
+            None
+        }
+    }
+}
+
+/// Posts `message` to the page that embeds the player, if it is of this
+/// page's origin (`postMessage` drops it otherwise); nothing when the
+/// player is not in a frame.
+pub fn post_to_parent(message: &serde_json::Value) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Some(parent) = window.parent().ok().flatten().filter(|parent| !js_sys::Object::is(parent, &window)) else {
+        return;
+    };
+    let Ok(origin) = window.location().origin() else {
+        return;
+    };
+    let posted = js_sys::JSON::parse(&message.to_string()).and_then(|value| parent.post_message(&value, &origin));
+    if let Err(error) = posted {
+        log::warn!("cannot post {message} to the embedding page: {}", js_error(error));
+    }
+}
+
+/// Sets the page's background (behind the canvas, before the first frame).
+fn set_background(css: &str) {
+    if let Some(body) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.body()) {
+        let _ = body.set_attribute("style", &format!("background: {css}"));
+    }
 }
 
 /// Fetches `url` (relative to the page) as load `load` and sends its bytes
