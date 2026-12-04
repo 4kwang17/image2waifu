@@ -13,8 +13,10 @@ companion on Windows, Ubuntu and macOS.
 > rigged model plays in the desktop viewer, as a desktop companion and in
 > the browser. On the desktop you can talk to the character, typed or
 > spoken (Whisper ported to Rust, push-to-talk or always listening): she
-> answers aloud as the reply streams, with lip-sync and expressions. Talking
-> in the browser is not built yet; nothing here is ready for users yet.
+> answers aloud as the reply streams, with lip-sync and expressions. The
+> web app (`vts serve`) does all of it in the browser, talking included,
+> and is the easiest way in. It is still built from source: nothing here
+> is packaged for users yet.
 
 ## Pipeline
 
@@ -78,15 +80,38 @@ whose ideas we study and port, not runtime dependencies:
 | `vts-stt` | Whisper on candle (Korean, Japanese): log-mel front end, encoder, decoder; voice activity detection, the microphone, a listener that finds turns |
 | `vts-live` | the conversation: the LLM's reply spoken sentence by sentence as it streams, barge-in, lip-sync and expressions on the playback clock, speech recognition as the input |
 | `vts-studio` | the creation wizard, the viewer and the desktop companion that talks (eframe); the player in the browser (WebGPU, WebGL2) |
-| `vts` (`crates/vts-cli`) | command-line tool: `layers`, `rig`, `render`, `persona`, `voice`, `listen`, `talk`, `project` |
+| `vts-web` | the web app: a server on your own machine whose pages create a character step by step and talk to it; finds what the machine still needs |
+| `vts` (`crates/vts-cli`) | command-line tool: `serve` (the web app), `layers`, `rig`, `render`, `persona`, `voice`, `listen`, `talk`, `project` |
 
 Design documents: [rig](./docs/design/rig.md) (format, engine, auto-rigger,
 renderer, viewer), [app](./docs/design/app.md) (projects, the wizard, the
 web player, talking in the companion), [persona](./docs/design/persona.md),
 [voice](./docs/design/voice.md), [stt](./docs/design/stt.md) (speech
-recognition) and [live](./docs/design/live.md) (the conversation).
+recognition), [live](./docs/design/live.md) (the conversation) and
+[web](./docs/design/web.md) (the web app).
 
 ## Try it
+
+The easy way is the web app: one command, then everything happens in your
+browser.
+
+```sh
+cargo build --release -p vts-cli                    # on an NVIDIA GPU add: --features vts-cli/cuda
+(cd crates/vts-studio && trunk build --release --offline)    # once: the player the pages show
+vts serve                                           # opens http://127.0.0.1:3939/
+```
+
+Give it a name and a picture, and it walks you through picture → layers →
+rig → persona → voice. Each result is shown for you to approve or redo,
+and then you talk to the character, typed or with the microphone. The
+**Setup** page says what your machine still needs for each step (the layer
+splitter, a language model, the voice models) and how to get it; a local
+Ollama, LM Studio or llama.cpp server is found by itself. Everything runs
+on your machine, and the server answers only to it. Details in
+[web.md](./docs/design/web.md); the tools trunk needs are in
+[app.md 4](./docs/design/app.md).
+
+The desktop apps and the command line do the same, with more control:
 
 ```sh
 cargo build --release -p vts-cli -p vts-studio      # vts-studio needs Rust 1.95 (eframe 0.37)

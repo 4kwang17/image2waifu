@@ -12,8 +12,9 @@
 > 이식한 Qwen3-TTS)를 거칩니다. 리깅한 모델은 데스크톱 뷰어, 데스크톱 동반자,
 > 브라우저에서 움직입니다. 데스크톱에서는 캐릭터와 대화할 수 있습니다. 글로 쓰거나
 > 말로 하면(Rust로 이식한 Whisper, 누르고 말하기 또는 항상 듣기) 답이 스트리밍되는
-> 대로 소리 내어 대답하고, 입 모양과 표정이 따라 움직입니다. 브라우저에서 대화하기는
-> 아직 만들지 않았고, 아직 일반 사용자가 쓸 단계는 아닙니다.
+> 대로 소리 내어 대답하고, 입 모양과 표정이 따라 움직입니다. 웹 앱(`vts serve`)은
+> 대화까지 이 모든 과정을 브라우저에서 할 수 있어서 가장 쉽게 시작하는 방법입니다.
+> 다만 아직 소스에서 직접 빌드해야 하고, 일반 사용자용으로 포장된 것은 없습니다.
 
 ## 파이프라인
 
@@ -75,14 +76,35 @@
 | `vts-stt` | candle 위의 Whisper(한국어, 일본어): 로그 멜 전처리, 인코더, 디코더; 음성 구간 검출, 마이크, 발화를 찾는 리스너 |
 | `vts-live` | 대화: 스트리밍되는 LLM 답을 문장마다 바로 말하기, 끼어들기, 재생 시계에 맞춘 립싱크와 표정, 음성 인식 입력 |
 | `vts-studio` | 캐릭터 만들기 마법사, 뷰어, 말하는 데스크톱 동반자(eframe); 브라우저용 플레이어(WebGPU, WebGL2) |
-| `vts` (`crates/vts-cli`) | 명령줄 도구: `layers`, `rig`, `render`, `persona`, `voice`, `listen`, `talk`, `project` |
+| `vts-web` | 웹 앱: 내 컴퓨터에서 도는 서버. 페이지를 따라 캐릭터를 단계별로 만들고 대화하며, 컴퓨터에 아직 없는 것을 찾아 알려 줌 |
+| `vts` (`crates/vts-cli`) | 명령줄 도구: `serve`(웹 앱), `layers`, `rig`, `render`, `persona`, `voice`, `listen`, `talk`, `project` |
 
 설계 문서: [rig](./docs/design/rig.md)(형식, 엔진, 자동 리거, 렌더러, 뷰어),
 [app](./docs/design/app.md)(프로젝트, 마법사, 웹 플레이어, 동반자와 대화),
 [persona](./docs/design/persona.md), [voice](./docs/design/voice.md),
-[stt](./docs/design/stt.md)(음성 인식), [live](./docs/design/live.md)(대화).
+[stt](./docs/design/stt.md)(음성 인식), [live](./docs/design/live.md)(대화),
+[web](./docs/design/web.md)(웹 앱).
 
 ## 써 보기
+
+가장 쉬운 방법은 웹 앱입니다. 명령 하나를 실행하면 나머지는 브라우저에서 합니다.
+
+```sh
+cargo build --release -p vts-cli                    # NVIDIA GPU가 있으면 --features vts-cli/cuda 추가
+(cd crates/vts-studio && trunk build --release --offline)    # 한 번만: 페이지에 나오는 플레이어
+vts serve                                           # http://127.0.0.1:3939/ 가 열립니다
+```
+
+이름과 그림을 넣으면 그림 → 레이어 → 리깅 → 성격 → 목소리 순서로 안내합니다.
+단계마다 결과를 보여 주고, 승인하거나 다시 만들 수 있습니다. 다 되면 글이나
+마이크로 캐릭터와 대화합니다. **Setup** 페이지는 단계마다 내 컴퓨터에 아직 없는
+것(레이어 분리 도구, 언어 모델, 목소리 모델)과 받는 방법을 알려 주고, 내 컴퓨터에
+떠 있는 Ollama, LM Studio, llama.cpp 서버는 알아서 찾습니다. 모든 것이 내
+컴퓨터에서 돌고, 서버는 내 컴퓨터의 요청에만 답합니다. 화면 글은 아직 영어입니다.
+자세한 내용은 [web.md](./docs/design/web.md), trunk에 필요한 도구는
+[app.md 4](./docs/design/app.md)를 보세요.
+
+데스크톱 앱과 명령줄로도 같은 일을 더 세밀하게 할 수 있습니다.
 
 ```sh
 cargo build --release -p vts-cli -p vts-studio      # vts-studio는 Rust 1.95 필요 (eframe 0.37)

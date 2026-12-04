@@ -6,7 +6,9 @@ to the viewer and the desktop companion (`docs/design/rig.md` section 5), and
 runs as the player in the browser (section 4). Every step of the wizard
 runs: the persona step drafts and edits the card with vts-persona, the voice
 step designs and plays the voice with vts-voice. `vts project` drives the
-same stages from the command line (2.6).
+same stages from the command line (2.6). The same projects are made and
+talked to in the browser by `vts-web` (`docs/design/web.md`), which embeds
+the player (4.4).
 
 ## 1. Overview
 
@@ -535,6 +537,38 @@ Chrome 158, driven over the DevTools protocol from a scratch script:
   --use-angle=vulkan` on the NVIDIA RTX 5070: `BrowserWebGpu`, an
   `Rgba8Unorm` framebuffer, the model drawn as on WebGL2.
 
+### 4.4 Embed mode
+
+`index.html?embed=1` shows only the puppet, fitted to the page, with the
+gaze following the pointer: no panels, no file picker, no drops. It is for
+a page of the same origin that puts the player in an `<iframe>` and drives
+it, as the web app's rig and talk pages do (web.md 7). `bg=RRGGBB` sets the
+colour behind the puppet and `model=<url>` the model, as without embed.
+
+The page talks to the player with `postMessage`; the player reads a
+message only from its parent window and its own origin, and ignores
+anything else. Messages are plain objects with a string field `vts`:
+
+| In | Does |
+|---|---|
+| `{vts: "mouth", open, form?, width?}` | holds the mouth: `open` 0..1, `form` and `width` −1..1 (default 0), clamped. `open: null`, or 0.5 s without a mouth message, lets it close and hands it back to the expressions |
+| `{vts: "expression", id}` | plays an expression; `id: null` stops it |
+| `{vts: "check", on}` | cycles the rig's check poses, or goes back to idle motion |
+| `{vts: "idle", on}` | idle motion on or off |
+| `{vts: "model", url}` | loads another model |
+
+| Out | When |
+|---|---|
+| `{vts: "ready", name, expressions: [ids]}` | after each model has loaded |
+| `{vts: "error", message}` | a model that did not load, an expression the model lacks, a GPU error |
+
+The shown mouth follows the page's values with a 20 ms ease, as
+`vts_live::PuppetDriver` does, and its form is laid over the expression's
+so a smile keeps smiling while it talks. The message parser, the mouth
+hold and the check cycle are in `embed.rs` and `poses.rs` (the check poses
+are shared with the wizard's rig step); they are pure and tested natively.
+`web.rs` only carries the messages.
+
 ## 5. Talking in companion mode (`vts-studio`, native)
 
 `vts-studio --companion --project DIR` opens a character project to talk
@@ -667,8 +701,8 @@ when one test's device went while another's was made). Renders go to
 
 ## 6. Deferred
 
-- Talking to the character in the editor's viewer and in the browser
-  (companion mode talks, section 5); opening the conversation from the
+- Talking to the character in the editor's viewer (companion mode talks,
+  section 5; the web app talks in the browser, web.md 6); opening the conversation from the
   wizard's Finish step; a push-to-talk key that works while another window
   has the focus (a global hotkey: F2 works only in the companion window);
   choosing the microphone and the Whisper model in the settings (the
@@ -681,9 +715,9 @@ when one test's device went while another's was made). Renders go to
 - Layer editing in the wizard (repaint a layer, move a role), beyond
   re-importing a retouched folder; the rig's per-part adjustments once the
   rigger exposes them in `vts_rig::Options`.
-- The web player loading a project's model from a project folder, and a
-  web build of the wizard (the pure `vts-project` logic already builds for
-  wasm; files would come from the browser's file system access).
+- A wizard that runs wholly in the browser, without the local server of
+  web.md (the pure `vts-project` logic already builds for wasm; the models
+  would have to run there too).
 - Local time in the history (the pure crate shows UTC).
 - Locking a project folder between programs: a save refuses to overwrite
   another program's (2.1), but the wizard and `vts project` can still both
