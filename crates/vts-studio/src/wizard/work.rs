@@ -152,6 +152,8 @@ pub struct RigData {
     pub folds: Vec<String>,
     pub fold_poses: u64,
     pub dropped: Vec<String>,
+    /// What the rigger made itself (a painted blush).
+    pub added: Vec<String>,
     pub measurements: Vec<(String, f64)>,
     pub parts: usize,
     pub pages: Vec<String>,
@@ -165,6 +167,7 @@ impl Default for RigData {
             folds: Vec::new(),
             fold_poses: 0,
             dropped: Vec::new(),
+            added: Vec::new(),
             measurements: Vec::new(),
             parts: 0,
             pages: Vec::new(),
@@ -688,6 +691,7 @@ pub fn report_from_json(text: &str) -> RigData {
         folds: strings(&value, "folds"),
         fold_poses: value["fold_poses"].as_u64().unwrap_or(0),
         dropped: strings(&value, "dropped"),
+        added: strings(&value, "added"),
         measurements,
         parts: value["parts"].as_array().map_or(0, Vec::len),
         pages,
@@ -715,10 +719,14 @@ mod tests {
     fn the_rig_report_is_read_for_the_step() {
         let report = report_from_json(
             r#"{"measurements": {"hh": 190.5}, "parts": [{"id": "face"}, {"id": "mouth"}], "pages": [[2048, 1024]],
-                "warps": [], "dropped": ["arm_L: absent"], "warnings": ["nose: big"], "fold_poses": 600, "folds": []}"#,
+                "warps": [], "dropped": ["arm_L: absent"], "added": ["blush_L, blush_R: painted"],
+                "warnings": ["nose: big"], "fold_poses": 600, "folds": []}"#,
         );
         assert_eq!(report.measurements, [("hh".to_owned(), 190.5)]);
         assert_eq!((report.parts, report.pages.clone(), report.fold_poses), (2, vec!["2048×1024".to_owned()], 600));
         assert_eq!((report.warnings.len(), report.dropped.len(), report.folds.len()), (1, 1, 0));
+        assert_eq!(report.added, ["blush_L, blush_R: painted"]);
+        // A report written before the rigger added anything has no such list.
+        assert!(report_from_json(r#"{"warnings": []}"#).added.is_empty());
     }
 }

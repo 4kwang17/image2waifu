@@ -276,6 +276,19 @@ pub const MOUTH_FORM_LIFT: f32 = 0.3;
 pub const MOUTH_FORM_PIVOT: f32 = 0.3;
 /// At `Cheek` 0 a blush shows at this opacity; at 1 as drawn.
 pub const BLUSH_REST: f32 = 0.4;
+/// A blush the rigger paints for a set without one (hidden at `Cheek` 0, so
+/// the model at rest is the picture): under each eye, its centre
+/// `BLUSH_BELOW` eye widths below the eye's lower edge and `BLUSH_OUT`
+/// toward the ear, `BLUSH_RX` by `BLUSH_RY` eye widths in radius, ...
+pub const BLUSH_BELOW: f32 = 0.3;
+pub const BLUSH_OUT: f32 = 0.08;
+pub const BLUSH_RX: f32 = 0.5;
+pub const BLUSH_RY: f32 = 0.22;
+/// ... the cheek's skin colour moved this far toward `BLUSH_PINK`, at this
+/// opacity in the middle, fading to nothing at the rim.
+pub const BLUSH_PINK: [u8; 3] = [240, 100, 115];
+pub const BLUSH_TINT: f32 = 0.7;
+pub const BLUSH_ALPHA: f32 = 0.6;
 /// A hair tip travels this far at full sway, hh, growing down the layer as
 /// `share^SWAY_CURVE` (back hair, side-lock layers, bangs cut by the frame).
 pub const SWAY: f32 = 0.24;

@@ -25,6 +25,8 @@ pub struct Report {
     pub warps: Vec<WarpSummary>,
     /// Each role or motion left out, with the reason.
     pub dropped: Vec<String>,
+    /// What the rigger made itself for lack of a layer (a painted blush).
+    pub added: Vec<String>,
     /// Layers that look wrong (a nose much larger than a nose, a stray
     /// island of another colour): the model is built, but check these.
     pub warnings: Vec<String>,
@@ -89,6 +91,9 @@ impl fmt::Display for Report {
         for d in &self.dropped {
             writeln!(f, "dropped: {d}")?;
         }
+        for a in &self.added {
+            writeln!(f, "added: {a}")?;
+        }
         for w in &self.warnings {
             writeln!(f, "warning: {w}")?;
         }
@@ -130,6 +135,7 @@ mod tests {
             rows: 6,
         });
         report.dropped.push("hair_side_L: no pixel with alpha >= 8".to_owned());
+        report.added.push("blush_L, blush_R: painted".to_owned());
         report.warnings.push("nose: its box is 47 x 45 px".to_owned());
         report.fold_poses = 600;
         report.folds.push("face triangle 12 at AngleX 30, AngleY -30".to_owned());
@@ -140,6 +146,7 @@ mod tests {
              atlas pages: 2048x1024\n\
              warp face_turn: 6 x 6 cells over x 280..800, y 300..780\n\
              dropped: hair_side_L: no pixel with alpha >= 8\n\
+             added: blush_L, blush_R: painted\n\
              warning: nose: its box is 47 x 45 px\n\
              fold check: 600 poses\n\
              fold: face triangle 12 at AngleX 30, AngleY -30\n"

@@ -1195,7 +1195,14 @@ likewise for the brow parameters.
     | o | 0.75 | −0.1 | −0.5 |
   - Later layer sets with `mouth_open` or lip roles replace this path.
 - **blush**: base opacity 1; `ParamCheek` stops `[0, 1]`: key opacities
-  `0.4`, `1`.
+  `0.4`, `1` for a blush layer the set has. A set without one gets a blush
+  painted (`blush.rs`; the report's `added`), key opacities `0`, `1`, so
+  the model at rest is the picture: under each eye, an ellipse 0.5 by 0.22
+  eye widths in radius along the line through the eyes (a tilted head
+  tilts it), centred 0.3 eye widths below the eye's lower edge and 0.08
+  toward the ear, in the cheek's own skin colour moved 70 % toward
+  `[240, 100, 115]`, alpha 0.6 in the middle fading as `(1 − r²)²` to the
+  rim and scaled by the face's alpha. A cheek off the face gets none.
 - **hair sway**: `ParamHairSide` (side-lock layers), `ParamHairBack`, and
   `ParamHairFront` on bangs cut by the frame, stops `[-1, 1]`:
   `dx = v·0.24·hh·share(y)`,
@@ -1379,8 +1386,8 @@ left empty is dropped, as is one whose look rests on parameters the model
 declares none of (Iki's `needs`): `sad` and `angry` on the brows, `shy` on
 the cheek, `laugh` on the eye smiles, since an LLM choosing by description would otherwise get a plain
 frown for "angry" or a small smile for "blushing". (See-through layer sets
-have no blush layer, so their models offer no `shy`.) `L/R` means both
-sides.
+have no blush layer; until the rigger painted one, their models had no
+`shy` and a smile without its flush.) `L/R` means both sides.
 
 | id | parameters (value, blend) |
 |---|---|

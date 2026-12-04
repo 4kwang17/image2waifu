@@ -251,11 +251,13 @@ pub(crate) fn mouth_width(pos: &[[f32; 2]], mouth: Bounds) -> Morph {
     })
 }
 
-/// Blush: `Cheek` fades it from `BLUSH_REST` to as drawn.
-pub(crate) fn blush() -> Morph {
+/// Blush: `Cheek` fades it to as drawn, from `BLUSH_REST` for a blush the
+/// picture has and from nothing for one the rigger `painted`.
+pub(crate) fn blush(painted: bool) -> Morph {
+    let rest = if painted { 0.0 } else { BLUSH_REST };
     Morph {
         axes: vec![axis(param::CHEEK, &[0.0, 1.0])],
-        keys: vec![MorphKey { offsets: Vec::new(), opacity: Some(BLUSH_REST) }, MorphKey::default()],
+        keys: vec![MorphKey { offsets: Vec::new(), opacity: Some(rest) }, MorphKey::default()],
     }
 }
 

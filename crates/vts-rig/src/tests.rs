@@ -672,6 +672,48 @@ fn a_small_mouth_still_reads_open_and_takes_vowel_widths() {
 }
 
 #[test]
+fn a_set_without_a_blush_gets_one_painted_and_hidden_at_rest() {
+    // Regression: See-through gives no blush layer, so its models had no
+    // ParamCheek, a smile and a laugh without their flush, and no "shy".
+    let mut set = LayerSet::new(W, H);
+    let full = full_set();
+    for (role, img) in full.iter().filter(|(role, _)| !matches!(role, Role::Blush(_))) {
+        set.insert(role, img.clone()).unwrap();
+    }
+    let Rigged { model, report } = rigged(&set);
+    assert_eq!(report.added.len(), 1, "{:?}", report.added);
+    assert!(report.added[0].starts_with("blush_L, blush_R: the layer set has no blush"), "{:?}", report.added);
+    assert!(!report.dropped.iter().any(|d| d.contains("blush") || d.contains("Cheek")), "{:?}", report.dropped);
+    let shy = model.expressions.iter().find(|e| e.id == "shy").expect("shy");
+    assert!(shy.params.iter().any(|p| p.param == param::CHEEK));
+    let smile = model.expressions.iter().find(|e| e.id == "smile").unwrap();
+    assert!(smile.params.iter().any(|p| p.param == param::CHEEK), "a smile flushes again");
+    // Under the eyes (y 180..200), on the face, clear of the mouth (y 270).
+    for (id, eye_cx) in [("blush_L", 245.0), ("blush_R", 155.0)] {
+        let part = model.part(id).unwrap_or_else(|| panic!("no {id}"));
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for p in &part.mesh.positions {
+            for i in 0..2 {
+                lo[i] = lo[i].min(p[i]);
+                hi[i] = hi[i].max(p[i]);
+            }
+        }
+        assert!(lo[1] >= 195.0 && hi[1] <= 240.0, "{id} spans y {}..{}", lo[1], hi[1]);
+        let cx = (lo[0] + hi[0]) / 2.0;
+        assert!((cx - eye_cx).abs() <= 8.0, "{id} is centred at x {cx}, its eye at {eye_cx}");
+    }
+    // Hidden at rest, so the model looks as the picture does; shown by Cheek.
+    let rig = Rig::new(model).unwrap();
+    for id in ["blush_L", "blush_R"] {
+        let blush = rig.part_index(id).unwrap();
+        assert_eq!(rig.evaluate(&rig.params()).opacities()[blush], 0.0);
+        assert_eq!(pose(&rig, &[(param::CHEEK, 1.0)]).opacities()[blush], 1.0);
+    }
+    // A set that has a blush keeps its own.
+    assert!(rigged(&full).report.added.is_empty());
+}
+
+#[test]
 fn blush_fades_with_cheek_and_hair_sways_from_its_root() {
     let Rigged { model, report } = rigged(&full_set());
     let rig = Rig::new(model).unwrap();
@@ -1374,11 +1416,12 @@ fn missing_and_empty_optional_layers_are_dropped_with_a_reason() {
     assert!(model.deformer("body_warp").is_none());
     assert!(model.parameter(param::BODY_ANGLE_X).is_none() && model.parameter(param::HAIR_FRONT).is_none());
     assert!(model.physics.is_empty());
-    // Without brows or a blush, the expressions whose look rests on them go
-    // (an "angry" with no brows to lower would be a plain frown).
+    // Without brows, the expressions whose look rests on them go (an
+    // "angry" with no brows to lower would be a plain frown); "shy" stays,
+    // on the blush the rigger paints for a set without one.
     let ids: Vec<&str> = model.expressions.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(ids, ["smile", "laugh", "surprised", "eyes_closed"]);
-    for id in ["sad", "angry", "shy"] {
+    assert_eq!(ids, ["smile", "laugh", "surprised", "shy", "eyes_closed"]);
+    for id in ["sad", "angry"] {
         assert!(report.dropped.iter().any(|d| d.starts_with(&format!("expression {id}: its look rests on"))));
     }
     assert!(model.expressions.iter().all(|e| e.params.iter().all(|p| model.parameter(&p.param).is_some())));

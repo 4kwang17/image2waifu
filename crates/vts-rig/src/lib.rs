@@ -29,6 +29,7 @@
 //! follows.
 
 mod atlas;
+mod blush;
 mod body;
 mod checks;
 mod deformers;
@@ -128,6 +129,28 @@ pub fn rig(layers: &LayerSet, options: &Options) -> Result<Rigged, RigError> {
         return Err(RigError::InvalidOption(format!("texture_scale {scale} is outside (0, 1]")));
     }
     let mut report = Report::default();
+    // A set without a blush gets one painted, hidden at rest (3.8).
+    let no_blush = Side::BOTH.iter().all(|&side| layers.get(Role::Blush(side)).is_none());
+    let painted = if no_blush { blush::paint(layers) } else { None };
+    let with_blush;
+    let layers = match painted {
+        Some(sides) => {
+            let mut set = layers.clone();
+            let ids: Vec<String> = sides.iter().map(|(side, _)| Role::Blush(*side).to_string()).collect();
+            for (side, img) in sides {
+                set.insert(Role::Blush(side), img).expect("painted at the set's size");
+            }
+            report.added.push(format!(
+                "{}: the layer set has no blush, so the rigger painted one under each eye for ParamCheek (hidden \
+                 at rest; smile, laugh and shy show it)",
+                ids.join(", ")
+            ));
+            with_blush = set;
+            &with_blush
+        }
+        None => layers,
+    };
+    let painted_blush = !report.added.is_empty();
     let mut set = Layers::collect(layers, &mut report.dropped)?;
     if !set.has(Role::Body) {
         for side in Side::BOTH {
@@ -151,7 +174,7 @@ pub fn rig(layers: &LayerSet, options: &Options) -> Result<Rigged, RigError> {
     // Within a pixel of the edge, as hair (`parts.rs`) and the bottom.
     let cut = [body_crops.iter().any(|c| c.x0 <= 1.0), body_crops.iter().any(|c| c.x1 >= m.width - 1.0)];
     let torso = body::Torso::new(&m, &turn, cut);
-    let context = parts::Context { layers: &set, m: &m, turn: &turn, torso: &torso, has_body };
+    let context = parts::Context { layers: &set, m: &m, turn: &turn, torso: &torso, has_body, painted_blush };
     let mut built = parts::build(&context, &mut report.dropped);
     // A clip mask whose layer was skipped would dangle.
     let ids: BTreeSet<String> = built.iter().map(|p| p.id.clone()).collect();

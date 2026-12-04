@@ -185,6 +185,7 @@ impl Open {
                 ui.label(format!("Fold check: nothing folds in {} poses.", report.fold_poses));
             }
             common::notes(ui, "Folds", &report.folds, true, Some(stale));
+            common::notes(ui, "Added by the rigger", &report.added, true, None);
             common::notes(ui, "Left out", &report.dropped, false, None);
             let measured: Vec<String> = report.measurements.iter().map(|(k, v)| format!("{k}: {v:.1} px")).collect();
             common::notes(ui, "Measurements", &measured, false, None);

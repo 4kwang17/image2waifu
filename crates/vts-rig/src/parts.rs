@@ -148,6 +148,8 @@ pub(crate) struct Context<'a> {
     pub turn: &'a Turn,
     pub torso: &'a crate::body::Torso<'a>,
     pub has_body: bool,
+    /// The blush layers are the rigger's own (`blush.rs`): hidden at rest.
+    pub painted_blush: bool,
 }
 
 /// Builds every part, back to front. A layer whose mesh keeps no cell is
@@ -253,7 +255,7 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
             part.morphs.push(motions::mouth_form(pos, m.mouth));
             part.morphs.push(motions::mouth_width(pos, m.mouth));
         }
-        Role::Blush(_) => part.morphs.push(motions::blush()),
+        Role::Blush(_) => part.morphs.push(motions::blush(cx.painted_blush)),
         Role::HairFront if cut => {
             // Bangs cut by the frame sway as one piece (the pin answers one
             // sway).
