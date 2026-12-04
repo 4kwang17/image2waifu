@@ -8,15 +8,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::json;
+use vts_persona::llm::ApiKey;
 use vts_persona::{DraftHints, Language};
 use vts_project::{ProjectDir, Stage, Status};
 
 use crate::app::{App, Unfinished};
 use crate::guard::Guard;
-use crate::http::{Handler, Method, Request, Response, part};
+use crate::http::{Form, Handler, Method, Request, Response, part};
 use crate::stages::{self, Drafted, VoiceRequest};
 use crate::talk::TalkSetup;
-use crate::{card_form, pages};
+use crate::{card_form, detect, pages, settings};
 
 /// The handler a server runs with.
 pub fn handler(app: Arc<App>) -> Handler {
@@ -98,6 +99,7 @@ fn asset(name: &str) -> Response {
         "rig.js" => ("text/javascript; charset=utf-8", include_str!("../assets/rig.js")),
         "talk.js" => ("text/javascript; charset=utf-8", include_str!("../assets/talk.js")),
         "mic.js" => ("text/javascript; charset=utf-8", include_str!("../assets/mic.js")),
+        "setup.js" => ("text/javascript; charset=utf-8", include_str!("../assets/setup.js")),
         _ => return not_found(),
     };
     Response::new(200, kind, body)
@@ -219,23 +221,53 @@ fn setup(app: &App, request: &Request, what: &str) -> Response {
             }
             app.update_settings(|s| s.seethrough_dir = dir)
         }
+        "models" => return models(app, &form),
         "llm" => {
-            let (url, model, key) = (form.text("base_url"), form.text("model"), form.text("api_key_env"));
+            let (url, model) = (form.text("base_url"), form.text("model"));
+            let (key, name) = (form.text("api_key"), form.text("api_key_env"));
             if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
                 return setup_problem(app, "Not saved: the server address starts with http:// or https://.");
             }
-            if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if !settings::is_variable_name(name) {
                 return setup_problem(
                     app,
-                    "Not saved: write the name of the environment variable that holds the key, not the key itself.",
+                    "Not saved: the key's variable is a name such as OPENAI_API_KEY. Paste the key itself into \"API key\".",
                 );
+            }
+            if !key.is_empty() && !settings::is_key(key) {
+                return setup_problem(app, "Not saved: a key has no spaces and is one line.");
+            }
+            let current = app.settings();
+            let forget = !form.text("forget").is_empty();
+            let name = match name {
+                "" if !key.is_empty() && !forget => settings::DEFAULT_KEY_ENV,
+                // The app's own name means nothing without its key.
+                settings::DEFAULT_KEY_ENV if forget => "",
+                name => name,
+            };
+            let old = current.llm.api_key_env.trim();
+            let kept = if forget {
+                current.forget_key(old).and_then(|()| current.forget_key(name))
+            } else if !key.is_empty() {
+                current.save_key(name, key)
+            } else if old != name && !old.is_empty() && !name.is_empty() {
+                // The saved key follows its variable's new name.
+                match current.saved_key(old) {
+                    Some(key) => current.save_key(name, &key).and_then(|()| current.forget_key(old)),
+                    None => Ok(()),
+                }
+            } else {
+                Ok(())
+            };
+            if let Err(error) = kept {
+                return setup_problem(app, &format!("Not saved: {error:#}."));
             }
             app.update_settings(|s| {
                 // Another server: its models are not this one's.
                 let moved = s.llm.base_url != url;
                 s.llm.base_url = url.to_owned();
                 s.llm.model = if moved && model == s.llm.model { String::new() } else { model.to_owned() };
-                s.llm.api_key_env = key.to_owned();
+                s.llm.api_key_env = name.to_owned();
             })
         }
         "voice" => {
@@ -287,6 +319,23 @@ fn setup(app: &App, request: &Request, what: &str) -> Response {
             Response::see(&format!("/setup?saved=Saved#{}", if what == "characters" { "characters" } else { what }))
         }
         Err(error) => setup_problem(app, &format!("Not saved: {error:#}.")),
+    }
+}
+
+/// The models the server at the address being typed offers, for the model
+/// field to complete from. The key is the one being typed; the saved one
+/// goes only to the server it was saved for.
+fn models(app: &App, form: &Form) -> Response {
+    let url = form.text("base_url");
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return json_error(400, "the server address starts with http:// or https://");
+    }
+    let current = app.settings();
+    let typed = Some(form.text("api_key")).filter(|key| settings::is_key(key)).map(ApiKey::new);
+    let key = typed.or_else(|| (current.llm.base_url.trim() == url).then(|| detect::api_key(&current)).flatten());
+    match stages::Llm::models_at(url, key) {
+        Ok(models) => Response::json(&json!({"suggested": detect::suggested_model(&models), "models": models})),
+        Err(error) => json_error(502, &format!("{error:#}")),
     }
 }
 
@@ -838,6 +887,37 @@ mod tests {
     }
 
     #[test]
+    fn a_pasted_key_is_saved_under_its_variable_and_forgotten_when_asked() {
+        let (app, scratch) = app("setup-key");
+        let server = "base_url=http%3A%2F%2F127.0.0.1%3A9%2Fv1&model=m";
+        assert_eq!(post(&app, "/setup/llm", &format!("{server}&api_key=sk-test%2F1")).status, 303);
+        let name = crate::settings::DEFAULT_KEY_ENV;
+        assert_eq!(app.settings().llm.api_key_env, name, "a key with no name gets the usual one");
+        assert_eq!(app.settings().saved_key(name).as_deref(), Some("sk-test/1"));
+        assert_eq!(app.llm().key.as_ref().map(|k| k.expose().to_owned()).as_deref(), Some("sk-test/1"));
+        assert!(!std::fs::read_to_string(scratch.0.join("web.json")).unwrap().contains("sk-test"));
+        let page = get(&app, "/setup").body_text();
+        assert!(
+            page.contains("A key is saved as <code>IMAGE2WAIFU_LLM_KEY</code>") && !page.contains("sk-test"),
+            "{page}"
+        );
+        // Saving again without a key keeps it; a new name takes it along.
+        assert_eq!(post(&app, "/setup/llm", &format!("{server}&api_key_env=MY_KEY")).status, 303);
+        assert_eq!(app.settings().saved_key("MY_KEY").as_deref(), Some("sk-test/1"));
+        assert_eq!(app.settings().saved_key(name), None);
+        assert_eq!(post(&app, "/setup/llm", &format!("{server}&api_key_env=MY_KEY&forget=key")).status, 303);
+        assert_eq!(app.settings().saved_key("MY_KEY"), None);
+        assert!(!scratch.0.join("keys.env").exists());
+        assert_eq!(app.settings().llm.api_key_env, "MY_KEY", "the variable may still hold a key");
+        assert_eq!(post(&app, "/setup/llm", &format!("{server}&api_key=sk-test%2F2")).status, 303);
+        assert_eq!(post(&app, "/setup/llm", &format!("{server}&api_key_env={name}&forget=key")).status, 303);
+        assert_eq!((app.settings().llm.api_key_env.as_str(), app.settings().saved_key(name)), ("", None));
+        // The models of an address being typed: nothing answers there.
+        assert_eq!(post(&app, "/setup/models", "base_url=ftp%3A%2F%2Fx").status, 400);
+        assert_eq!(post(&app, "/setup/models", "base_url=http%3A%2F%2F127.0.0.1%3A9%2Fv1").status, 502);
+    }
+
+    #[test]
     fn settings_are_checked_before_they_are_saved() {
         let (app, scratch) = app("setup");
         let page = get(&app, "/setup").body_text();
@@ -848,6 +928,10 @@ mod tests {
                 .status,
             400,
             "a key is not a variable's name"
+        );
+        assert_eq!(
+            post(&app, "/setup/llm", "base_url=http%3A%2F%2F127.0.0.1%3A9%2Fv1&model=m&api_key=two+words").status,
+            400
         );
         let saved = post(&app, "/setup/llm", "base_url=http%3A%2F%2F127.0.0.1%3A9%2Fv1&model=qwen&api_key_env=MY_KEY");
         assert_eq!(saved.get_header("location"), Some("/setup?saved=Saved#llm"));

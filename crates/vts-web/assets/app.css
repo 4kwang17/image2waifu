@@ -1100,3 +1100,27 @@ audio {
     width: 100%;
   }
 }
+
+/* The models a server offers, under the field that completes from them:
+   each is pressed to take it. */
+.picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.1rem 0.9rem;
+  font-size: 0.86rem;
+  color: var(--pencil);
+}
+
+.picks:empty {
+  display: none;
+}
+
+button.pick {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-weight: 400;
+  color: var(--blue-ink);
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}

@@ -1003,23 +1003,20 @@ pub fn setup(app: &App, saved: Option<&str>, problem: Option<&str>) -> String {
             .map(|s| s.models.clone())
             .unwrap_or_default(),
     };
-    let model_field = if chosen_models.is_empty() {
-        format!(
-            "<input id=\"llm-model\" name=\"model\" value=\"{}\" placeholder=\"qwen2.5vl:7b\">",
-            esc(&settings.llm.model)
-        )
-    } else {
-        let mut options = String::new();
-        if !chosen_models.contains(&settings.llm.model) {
-            options.push_str(&format!("<option value=\"{0}\" selected>{0}</option>", esc(&settings.llm.model)));
-        }
-        for model in &chosen_models {
-            let selected = if *model == settings.llm.model { " selected" } else { "" };
-            let reads = if crate::detect::looks_like_vision(model) { " (reads pictures)" } else { "" };
-            options.push_str(&format!("<option value=\"{0}\"{selected}>{0}{reads}</option>", esc(model)));
-        }
-        format!("<select id=\"llm-model\" name=\"model\">{options}</select>")
-    };
+    // A text field that completes from the server's models: the list is
+    // the chosen server's here, and the page's script asks again when the
+    // address or the key changes.
+    let model_options: String = chosen_models
+        .iter()
+        .map(|model| {
+            let reads = if crate::detect::looks_like_vision(model) { " label=\"reads pictures\"" } else { "" };
+            format!("<option value=\"{}\"{reads}>", esc(model))
+        })
+        .collect();
+    let model_picks: String = chosen_models
+        .iter()
+        .map(|model| format!("<button type=\"button\" class=\"pick\">{}</button>", esc(model)))
+        .collect();
     let found = if ready.servers.is_empty() && llm_ok {
         // The chosen server is elsewhere and answers: nothing to start.
         String::new()
@@ -1030,18 +1027,52 @@ pub fn setup(app: &App, saved: Option<&str>, problem: Option<&str>) -> String {
             ready.servers.iter().map(|s| format!("{} at {}", esc(&s.name), esc(&s.base_url))).collect();
         format!("<p class=\"hint\">Answering on this computer now: {}.</p>", list.join(", "))
     };
+    // Where the key comes from, in the user's words.
+    let key_name = settings.llm.api_key_env.trim();
+    let keys_file = settings.keys_path().map(|p| p.display().to_string()).unwrap_or_default();
+    let key_saved = !key_name.is_empty() && settings.saved_key(key_name).is_some();
+    let key_state = if key_saved {
+        format!(
+            "<p class=\"hint\">A key is saved as <code>{}</code> in {}, which only you can read. \
+             <button class=\"quiet\" name=\"forget\" value=\"key\">Forget the key</button></p>",
+            esc(key_name),
+            esc(&keys_file)
+        )
+    } else if key_name.is_empty() {
+        String::new()
+    } else if crate::detect::api_key(&settings).is_some() {
+        format!("<p class=\"hint\">The key is read from the variable <code>{}</code>, which is set.</p>", esc(key_name))
+    } else {
+        format!(
+            "<p class=\"hint\">The variable <code>{}</code> is not set where the app was started: paste the key above, or set it and start the app again.</p>",
+            esc(key_name)
+        )
+    };
     let llm_form = format!(
-        "<form method=\"post\" action=\"/setup/llm\" class=\"stack\">\
+        "<form method=\"post\" action=\"/setup/llm\" class=\"stack\" data-llm>\
          <p class=\"field\"><label for=\"llm-url\">Server address</label>\
          <input id=\"llm-url\" name=\"base_url\" value=\"{url}\" list=\"llm-servers\" placeholder=\"http://127.0.0.1:11434/v1\">\
          <datalist id=\"llm-servers\">{servers}</datalist></p>\
-         <p class=\"field\"><label for=\"llm-model\">Model <small>one that reads pictures</small></label>{model_field}</p>\
-         <p class=\"field\"><label for=\"llm-key\">Key's environment variable <small>only for online servers</small></label>\
-         <input id=\"llm-key\" name=\"api_key_env\" value=\"{key}\" placeholder=\"OPENAI_API_KEY\" autocomplete=\"off\"></p>\
-         <button>Save</button></form>\n{found}\n\
-         <p class=\"hint\">The model drafts the persona from the picture and writes the replies when you talk. A key is never saved: the app reads it from the variable you name.</p>\n",
+         <p class=\"field\"><label for=\"llm-model\">Model <small>one that reads pictures</small></label>\
+         <input id=\"llm-model\" name=\"model\" value=\"{model}\" list=\"llm-models\" placeholder=\"qwen2.5vl:7b\" autocomplete=\"off\">\
+         <datalist id=\"llm-models\">{model_options}</datalist>\
+         <span class=\"picks\" data-models aria-live=\"polite\">{model_picks}</span></p>\
+         <p class=\"field\"><label for=\"llm-key\">API key <small>only for online servers</small></label>\
+         <input id=\"llm-key\" name=\"api_key\" type=\"password\" autocomplete=\"off\" placeholder=\"{key_hint}\"></p>\
+         <p class=\"field\"><label for=\"llm-key-env\">Key's variable <small>the name the key is saved under, or of a variable that already holds it</small></label>\
+         <input id=\"llm-key-env\" name=\"api_key_env\" value=\"{key}\" placeholder=\"{default_name}\" autocomplete=\"off\"></p>\
+         <button>Save</button>\n{key_state}</form>\n{found}\n\
+         <p class=\"hint\">The model drafts the persona from the picture and writes the replies when you talk. A key you paste is saved on this computer only{keys_place}, and is sent only to the server above.</p>\n",
         url = esc(&settings.llm.base_url),
+        model = esc(&settings.llm.model),
         key = esc(&settings.llm.api_key_env),
+        key_hint = if key_saved { "saved; paste another to replace it" } else { "" },
+        default_name = crate::settings::DEFAULT_KEY_ENV,
+        keys_place = if keys_file.is_empty() || key_saved {
+            String::new()
+        } else {
+            format!(" (in {}, which only you can read)", esc(&keys_file))
+        },
     );
     body.push_str(&setup_row("llm", "Language model", Some(llm_ok), &llm_state, &llm_form));
 
@@ -1138,7 +1169,7 @@ pub fn setup(app: &App, saved: Option<&str>, problem: Option<&str>) -> String {
         &characters_form,
     ));
     body.push_str("</main>");
-    page("Setup", Place::Setup, &body, &[])
+    page("Setup", Place::Setup, &body, &["setup.js"])
 }
 
 /// A page for something that went wrong, with a way back.

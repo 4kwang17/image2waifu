@@ -54,8 +54,9 @@ whose input changed since is marked stale and can be kept or redone.
 Approving the layers starts the rig by itself.
 
 Pages are HTML written by the server (`pages.rs`, `card_form.rs`), with
-four small scripts: `app.js` (follow a running job), `rig.js` (try the
-rig), `talk.js` and `mic.js` (the conversation). Everything works with
+five small scripts: `app.js` (follow a running job), `rig.js` (try the
+rig), `talk.js` and `mic.js` (the conversation), `setup.js` (complete the
+model's name). Everything works with
 scripts off except following a job without reloading, trying the rig and
 talking.
 
@@ -109,10 +110,16 @@ layer by its role name); a request never carries a path.
 `~/.config/image2waifu/web.json` (or `VTS_WEB_CONFIG`), written with mode
 0600: the characters folder, characters opened from elsewhere, the
 See-through folder, the language model server (address, model, the *name*
-of the environment variable that holds a key: a key is never stored), the
-voice model and device, the speech recognition model. A first run takes
-the language model server from the desktop wizard's `wizard.json` if one
-was chosen there.
+of the environment variable that holds a key), the voice model and device,
+the speech recognition model. A first run takes the language model server
+from the desktop wizard's `wizard.json` if one was chosen there.
+
+A key is never written to `web.json`. A key pasted in Setup is saved in
+`keys.env` beside it (mode 0600) as a `NAME=key` line, under the variable's
+name given or `IMAGE2WAIFU_LLM_KEY`; the page never shows it again, and
+"Forget the key" removes it. The key for the chosen server is the saved
+one under that name, else what the environment variable of that name
+holds.
 
 ### 3.3 Jobs (`jobs.rs`, `process.rs`)
 
@@ -168,6 +175,13 @@ server is chosen and one answers, it is taken, with a model whose name
 says it reads pictures; the home page says so once. The persona and talk
 pages look again on each load while the model is not ready, so starting
 the server and reloading is enough.
+
+The model field completes from the server's models (a `<datalist>`, and
+the names listed under the field to press). `setup.js` asks
+`POST /setup/models` again when the address or the key being typed
+changes, and fills in a model that reads pictures when the field is empty.
+The typed key goes to the typed address; the saved key only to the server
+it was saved for.
 
 ## 6. Talking (`talk.rs`, `talk.js`)
 

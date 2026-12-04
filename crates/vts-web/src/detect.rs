@@ -108,11 +108,14 @@ pub fn readiness(settings: &Settings) -> Readiness {
     }
 }
 
-/// The key for the chosen server: what the variable the settings name
-/// holds, if anything.
+/// The key for the chosen server: the one pasted in Setup under the
+/// variable the settings name, else what that variable holds.
 pub fn api_key(settings: &Settings) -> Option<ApiKey> {
     let name = settings.llm.api_key_env.trim();
-    if name.is_empty() { None } else { ApiKey::from_env(name) }
+    if name.is_empty() {
+        return None;
+    }
+    settings.saved_key(name).map(ApiKey::new).or_else(|| ApiKey::from_env(name))
 }
 
 /// Whether a model's name says it reads pictures, as the persona draft
