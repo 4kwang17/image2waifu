@@ -545,6 +545,40 @@ paint the picture never showed; `mapping.json` lists what it did (`dropped`,
   real band the bangs hide but for 18 % lost its visible end, and one seen
   at 30 % kept its hidden 70 % drawn over the bangs; earwear under the hair,
   a hairpin 2–3 px off and a sheer ribbon were judged as unseen too.)*
+- **Headwear the decomposition cut short** *(added after the first run on
+  a third character, the kemonomimi sample: See-through drew her bow up to
+  a straight vertical cut, its outer 30 % in no layer at all, its own
+  reconstruction included)* grows back from the picture before the check
+  above (`grow_accessory`). An island of which the picture shows at least
+  64 opaque pixels and at least half of them grows into the picture pixels
+  8-connected to it that no layer covers (every tag's alpha under 128) and
+  that lie within RGB distance 24 of a colour the picture shows of the
+  island, taking the picture's colour. A flat background (one colour, 16
+  levels a channel, on at least 30 % of the uncovered picture) is never
+  grown into, and a gain larger than the island itself is a leak and is
+  not taken. The island's own soft edge within 2 px of the gain takes the
+  picture's colour, opaque (left translucent it drew a pale line down the
+  bow), and the gain gets a soft edge of its own: a pixel beside it, as
+  much of its colour as the picture shows there over what lies one pixel
+  further out. The bow gained 733 source px (it had 2446). The sample's
+  hallucinated grey strip, 16 % shown, does not grow (it would have, by the
+  87 px of the picture that happen to match it). A part the picture shows
+  beyond a strand of hair crossing the accessory is not reached (the bow's
+  lowest tip).
+- **Headwear behind the head** *(added with the above)* leaves the bangs'
+  role for the back hair's (`split_behind`, `lay_behind`). An island the
+  check above cut where the picture hides it, when at least 60 % of the
+  opaque pixels it lost are under the back hair, the face, the ears, the
+  bangs or the body, and at most 2 % of those it kept are under the parts
+  drawn over the back hair, lies behind them in the picture: merged on top
+  of the bangs with a hole where a tuft or an ear covers it, the hole
+  opened beside that part on every head turn (the bow tore along the tuft
+  of hair in front of it). It keeps all the paint See-through gave it and
+  goes into `hair_back`: over the back hair where the picture shows it,
+  under it where the picture shows hair, so the layer at rest is the
+  picture and the bow turns with the hair as one piece. An island cut over
+  the background (paint the picture never had) or shown over the face
+  stays as it was.
 - **Glasses** (See-through's `eyewear` tag, the `eyewear` role) are an
   accessory checked the same way, the bangs guarding them and so does a
   hand, a held object or a scarf the picture shows in front of them (the
@@ -667,6 +701,22 @@ paint the picture never showed; `mapping.json` lists what it did (`dropped`,
   a soft nose whose alpha re-derived under 128 everywhere was reverted to
   the opaque disc; the guard read the layers raw from disk, the
   hallucinations just erased included, and left out hands and masks.)*
+- **A nose layer that holds the face** *(added after the kemonomimi
+  sample: See-through drew her nose as a copy of the whole face's skin,
+  outline and forehead included, which the matte above keeps wherever the
+  picture shows skin; slid by `nose_turn`, it drew a second chin line
+  beside the face's own on every head turn)* is confined to its mark
+  (`confine_nose`). A nose can lie in a band along the face's middle: from
+  the height between the eyes' centres down to the mouth's centre (0.9 eye
+  distances below the eyes with no mouth), within 0.3 eye distances of the
+  line joining the two, so the band tilts and turns with the head. With
+  more than 25 % of the nose's alpha outside the band (the sample: 99 %;
+  silver and the first sample: 0 %), only the pieces of mark inside stay:
+  paint at least RGB distance 16 from the opaque face beneath, not under
+  the parts drawn above, not reaching the band's edge, and at least a
+  quarter of the largest such piece. Everything else is composited onto
+  the face, the layer drawn right beneath, so the picture at rest is
+  unchanged and that paint turns with the face.
 
 - **Hair painted grey where the picture does not show it** *(added after
   the first visual review: the sample's back hair was grey below the face
@@ -1952,8 +2002,10 @@ Layer mapping (3.1): nose or mouth shading that See-through also left baked
 into `face.png` makes the matte fade the feature there, so the shading stays
 on the plate instead of moving with the feature; a closed or hidden eye (a
 wink, an eyepatch) leaves no second eye white, and both are required; an
-accessory the bangs partly hide in the picture keeps only its visible part,
-drawn over the bangs, where an occlusion part could keep it behind them.
+accessory the bangs partly hide in the picture, when what shows of it lies
+over the bangs' own paint or the face, keeps only its visible part, drawn
+over the bangs, where an occlusion part could keep it behind them (one
+whose visible part lies clear of them goes behind, into `hair_back`).
 Recolouring hidden hair (3.1) tells See-through's grey fill from hair by
 colour alone: a white or grey ornament the picture hides (a ribbon, pearls,
 a silver pin) is as neutral as the fill and takes the hair's colours, and

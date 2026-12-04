@@ -19,6 +19,8 @@
 
 use image::{Rgba, RgbaImage};
 
+use crate::ops::{Rect, over_pixel};
+
 /// Features smaller than this many source pixels on their longer side are
 /// left alone: decomposed layers sit up to a few pixels off the picture, so
 /// a feature that small cannot be compared reliably.
@@ -253,6 +255,467 @@ fn explained_and_sure(n: [f32; 3], f: [f32; 3], source: &RgbaImage, x: i64, y: i
         }
     }
     (explained, sure)
+}
+
+/// A nose mark lies in a band along the face's middle: from the height
+/// between the eyes' centres down to the mouth's centre, within this share
+/// of the distance between the eyes' centres of the line joining the two
+/// (so a tilted or turned head moves the band with it) ...
+const NOSE_BAND: f32 = 0.3;
+/// ... or, with no mouth, down to this many eye distances below the eyes.
+const NOSE_DEPTH: f32 = 0.9;
+/// A nose layer with more than this share of its alpha mass outside the
+/// band holds more than its mark: See-through drew the kemonomimi sample's
+/// nose as a copy of the whole face's skin, outline and forehead included,
+/// 99 % of it outside the band (the silver and sample sets' noses lie wholly
+/// inside it). Slid by the nose's turn, that copy drew a second chin line
+/// beside the face's own.
+const NOSE_SPILL: f32 = 0.25;
+/// Nose paint within this RGB distance of the opaque face beneath it is the
+/// face's skin, not the mark.
+const FACE_ALIKE: f32 = 16.0;
+/// Of the pieces of mark left in the band, those with under this share of
+/// the largest one's alpha mass are specks, not the mark.
+const MARK_SPECK: f32 = 0.25;
+
+/// What [`confine_nose`] did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Confined {
+    /// The band's box `(x0, y0, x1, y1)`, ends exclusive.
+    pub band: (i64, i64, i64, i64),
+    /// The share of the nose's alpha mass that lay outside the band.
+    pub outside: f32,
+    /// The share of the nose's alpha mass merged into the face.
+    pub merged: f32,
+    /// Pixels of mark left in the nose at alpha `KEPT_ALPHA` or more.
+    pub kept_px: usize,
+}
+
+/// Confines a nose layer that holds more than its mark to the mark, when
+/// most of its paint lies outside the band where a nose can be (see
+/// `NOSE_BAND`): everything but the pieces of mark inside the band (paint
+/// unlike the face beneath it, not hidden under `guard`, the alpha of the
+/// parts drawn above, and not reaching the band's edge) is composited onto
+/// `face`, the layer drawn right beneath the nose, so the layers look the
+/// same at rest and that paint turns with the face instead of sliding over
+/// it with the nose. `eyes` and `mouth` are the boxes of those layers;
+/// `None` when the nose is left as it was. All images share one size.
+pub(crate) fn confine_nose(
+    nose: &mut RgbaImage,
+    face: &mut RgbaImage,
+    eyes: [Rect; 2],
+    mouth: Option<Rect>,
+    guard: &[u8],
+) -> Option<Confined> {
+    let (cl, cr) = ((eyes[0].center_x(), eyes[0].center_y()), (eyes[1].center_x(), eyes[1].center_y()));
+    let span = ((cl.0 - cr.0).powi(2) + (cl.1 - cr.1).powi(2)).sqrt();
+    let top = ((cl.0 + cr.0) / 2.0, (cl.1 + cr.1) / 2.0);
+    let bottom = mouth.map_or((top.0, top.1 + NOSE_DEPTH * span), |m| (m.center_x(), m.center_y()));
+    if span < 1.0 || bottom.1 <= top.1 {
+        return None;
+    }
+    let half = NOSE_BAND * span;
+    let in_band = |x: i64, y: i64| {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        if py < top.1 || py >= bottom.1 {
+            return false;
+        }
+        let t = (py - top.1) / (bottom.1 - top.1);
+        (px - (top.0 + t * (bottom.0 - top.0))).abs() <= half
+    };
+
+    let (w, h) = (i64::from(nose.width()), i64::from(nose.height()));
+    let (mut total, mut outside) = (0.0f64, 0.0f64);
+    for (x, y, p) in nose.enumerate_pixels() {
+        let a = f64::from(p[3]);
+        total += a;
+        if !in_band(x.into(), y.into()) {
+            outside += a;
+        }
+    }
+    if total <= 0.0 || outside / total <= f64::from(NOSE_SPILL) {
+        return None;
+    }
+
+    // The mark: band paint unlike the face beneath and not hidden at rest.
+    let idx = |x: i64, y: i64| (y * w + x) as usize;
+    let mark = |x: i64, y: i64| -> bool {
+        let Some(n) = at(nose, x, y).filter(|n| n[3] > 0) else { return false };
+        if !in_band(x, y) || guard.get(idx(x, y)).is_some_and(|&g| g >= GUARD_ALPHA) {
+            return false;
+        }
+        let f = at(face, x, y).expect("same size");
+        let d = sub(rgb(n), rgb(f));
+        !(f[3] >= FACE_OPAQUE && dot(d, d).sqrt() < FACE_ALIKE)
+    };
+    // Its pieces (8-connected); one reaching the band's edge is paint that
+    // runs on past where a nose can be.
+    let mut seen = vec![false; (w * h) as usize];
+    let mut pieces: Vec<(f64, Vec<(i64, i64)>)> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            if seen[idx(x, y)] || !mark(x, y) {
+                continue;
+            }
+            seen[idx(x, y)] = true;
+            let (mut stack, mut members, mut mass, mut edge) = (vec![(x, y)], Vec::new(), 0.0f64, false);
+            while let Some((px, py)) = stack.pop() {
+                members.push((px, py));
+                mass += f64::from(nose.get_pixel(px as u32, py as u32)[3]);
+                for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                    let (nx, ny) = (px + dx, py + dy);
+                    if !(0..w).contains(&nx) || !(0..h).contains(&ny) || !in_band(nx, ny) {
+                        edge = true;
+                        continue;
+                    }
+                    if !seen[idx(nx, ny)] && mark(nx, ny) {
+                        seen[idx(nx, ny)] = true;
+                        stack.push((nx, ny));
+                    }
+                }
+            }
+            if !edge {
+                pieces.push((mass, members));
+            }
+        }
+    }
+    let largest = pieces.iter().map(|(m, _)| *m).fold(0.0, f64::max);
+    let mut keep = vec![false; (w * h) as usize];
+    for (mass, members) in &pieces {
+        if *mass >= f64::from(MARK_SPECK) * largest {
+            for &(x, y) in members {
+                keep[idx(x, y)] = true;
+            }
+        }
+    }
+
+    // Everything else goes onto the face, composited as it was drawn.
+    let mut merged = 0.0f64;
+    for y in 0..h {
+        for x in 0..w {
+            let n = *nose.get_pixel(x as u32, y as u32);
+            if n[3] == 0 || keep[idx(x, y)] {
+                continue;
+            }
+            merged += f64::from(n[3]);
+            over_pixel(face.get_pixel_mut(x as u32, y as u32), &n);
+            nose.get_pixel_mut(x as u32, y as u32)[3] = 0;
+        }
+    }
+    let band = (
+        (top.0.min(bottom.0) - half).floor() as i64,
+        top.1.floor() as i64,
+        (top.0.max(bottom.0) + half).ceil() as i64,
+        bottom.1.ceil() as i64,
+    );
+    Some(Confined {
+        band,
+        outside: (outside / total) as f32,
+        merged: (merged / total) as f32,
+        kept_px: nose.pixels().filter(|p| p[3] >= KEPT_ALPHA).count(),
+    })
+}
+
+/// A decomposition can lose part of an accessory: See-through drew the
+/// kemonomimi sample's bow up to a straight cut, its outer third in no
+/// layer at all. An island grows into picture pixels no layer covers whose
+/// colour is within this RGB distance of a colour the picture shows of the
+/// island, ...
+const GROW_DISTANCE: f32 = 24.0;
+/// ... when the picture shows at least this many of its opaque pixels (the
+/// colours to grow by) and at least this share of them (an island the
+/// picture mostly lacks is not in it: the sample's hallucinated grey strip
+/// would have grown by the 87 px of the picture that happen to match it), ...
+const GROW_MIN_PX: usize = 64;
+const GROW_MIN_SEEN: f32 = 0.5;
+/// ... and gains at least this many pixels and at most as many as its own
+/// opaque ones: more is a leak into something else of its colour, and none
+/// of it is taken.
+const GROW_MIN_GAIN: usize = 16;
+/// When one colour (16 levels a channel) makes up at least this share of
+/// the picture where no layer covers it, it is a flat background, and
+/// nothing grows into pixels within `SEEN_DISTANCE` of it.
+const FLAT_BACKGROUND: f32 = 0.3;
+/// The grown part's edge: a pixel beside it that the picture shows as at
+/// least this much of its colour over what lies beyond joins it at that
+/// opacity, where the two colours are at least `GROW_EDGE_CONTRAST` apart.
+const GROW_EDGE_ALPHA: f32 = 0.15;
+const GROW_EDGE_CONTRAST: f32 = 30.0;
+
+/// What [`grow_accessory`] added to one island.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Grown {
+    /// The grown island's box in source pixels `(x0, y0, x1, y1)`, ends
+    /// exclusive.
+    pub bbox: (i64, i64, i64, i64),
+    /// Its opaque pixels before.
+    pub pixels: usize,
+    /// The pixels it gained from the picture.
+    pub gained: usize,
+}
+
+const NEIGHBOURS: [(i64, i64); 8] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
+
+/// The picture's flat background colour where no layer covers it
+/// (`claimed` under `SHOWN`), if it has one (`FLAT_BACKGROUND`).
+fn flat_background(source: &RgbaImage, claimed: &[u8]) -> Option<[f32; 3]> {
+    let mut bins: std::collections::HashMap<[u8; 3], (usize, [f64; 3])> = std::collections::HashMap::new();
+    let mut total = 0usize;
+    for (s, &c) in source.pixels().zip(claimed) {
+        if c >= SHOWN || s[3] < SHOWN {
+            continue;
+        }
+        total += 1;
+        let bin = bins.entry([s[0] >> 4, s[1] >> 4, s[2] >> 4]).or_insert((0, [0.0; 3]));
+        bin.0 += 1;
+        for i in 0..3 {
+            bin.1[i] += f64::from(s[i]);
+        }
+    }
+    let (count, sum) = bins.into_values().max_by_key(|(count, _)| *count)?;
+    (count as f32 >= FLAT_BACKGROUND * total as f32).then(|| sum.map(|v| (v / count as f64) as f32))
+}
+
+/// Grows each island of an accessory layer into the part of it the picture
+/// shows but no layer holds: picture pixels 8-connected to the island that
+/// no layer covers (`claimed`, the highest alpha of every layer, this one
+/// included, row by row) and that have one of the island's colours
+/// (`GROW_DISTANCE`), painted as the picture shows them, with a soft edge.
+/// Returns a note per island that grew. All images share one size.
+pub(crate) fn grow_accessory(layer: &mut RgbaImage, source: &RgbaImage, claimed: &[u8]) -> Vec<Grown> {
+    let (w, h) = (i64::from(layer.width()), i64::from(layer.height()));
+    let index = |x: i64, y: i64| (y * w + x) as usize;
+    let free = |x: i64, y: i64| {
+        (0..w).contains(&x) && (0..h).contains(&y) && claimed.get(index(x, y)).is_some_and(|&c| c < SHOWN)
+    };
+    let picture = |x: i64, y: i64| at(source, x, y).filter(|s| s[3] >= SHOWN).map(rgb);
+    let apart = |a: [f32; 3], b: [f32; 3]| {
+        let d = sub(a, b);
+        dot(d, d).sqrt()
+    };
+    let background = flat_background(source, claimed);
+
+    let mut labelled = vec![false; (w * h) as usize];
+    let mut notes = Vec::new();
+    for sy in 0..h {
+        for sx in 0..w {
+            if labelled[index(sx, sy)] || layer.get_pixel(sx as u32, sy as u32)[3] == 0 {
+                continue;
+            }
+            let members = flood(layer, &mut labelled, (sx, sy), |p| p[3] > 0);
+            // The island's colours, as far as the picture shows them.
+            let (mut opaque, mut shown) = (0usize, 0usize);
+            let mut bins = std::collections::HashSet::new();
+            let mut palette: Vec<[f32; 3]> = Vec::new();
+            for &(x, y) in &members {
+                let p = layer.get_pixel(x as u32, y as u32);
+                if p[3] < SHOWN {
+                    continue;
+                }
+                opaque += 1;
+                if shows(source, rgb(p), x, y, (0, 0)) {
+                    shown += 1;
+                    if bins.insert([p[0] >> 3, p[1] >> 3, p[2] >> 3]) {
+                        palette.push(rgb(p));
+                    }
+                }
+            }
+            if shown < GROW_MIN_PX || (shown as f32) < GROW_MIN_SEEN * opaque as f32 {
+                continue;
+            }
+            let like = |c: [f32; 3]| {
+                background.is_none_or(|b| apart(c, b) > SEEN_DISTANCE)
+                    && palette.iter().any(|&p| apart(c, p) <= GROW_DISTANCE)
+            };
+            // Ordered maps: the same picture gives the same layer every run.
+            let mut taken = std::collections::BTreeMap::new();
+            let mut stack = members.clone();
+            'grow: while let Some((x, y)) = stack.pop() {
+                for (dx, dy) in NEIGHBOURS {
+                    let n = (x + dx, y + dy);
+                    if !free(n.0, n.1) || taken.contains_key(&n) {
+                        continue;
+                    }
+                    let Some(c) = picture(n.0, n.1).filter(|&c| like(c)) else { continue };
+                    taken.insert(n, c);
+                    stack.push(n);
+                    if taken.len() > opaque {
+                        break 'grow;
+                    }
+                }
+            }
+            if taken.len() < GROW_MIN_GAIN || taken.len() > opaque {
+                continue;
+            }
+            // The soft edge, before the gain is painted: each free pixel
+            // beside a gained one, as much of that one's colour as the
+            // picture shows there over what lies one pixel further out.
+            let mut edge: std::collections::BTreeMap<(i64, i64), (f32, [f32; 3])> = std::collections::BTreeMap::new();
+            for (&(x, y), &n) in &taken {
+                for (dx, dy) in NEIGHBOURS {
+                    let (p, beyond) = ((x + dx, y + dy), (x + 2 * dx, y + 2 * dy));
+                    if !free(p.0, p.1) || taken.contains_key(&p) || !free(beyond.0, beyond.1) {
+                        continue;
+                    }
+                    if taken.contains_key(&beyond) {
+                        continue;
+                    }
+                    let (Some(s), Some(b)) = (picture(p.0, p.1), picture(beyond.0, beyond.1)) else { continue };
+                    let d = sub(n, b);
+                    let len = dot(d, d).sqrt();
+                    if len < GROW_EDGE_CONTRAST {
+                        continue;
+                    }
+                    let t = (dot(sub(s, b), d) / (len * len)).clamp(0.0, 1.0);
+                    if t >= GROW_EDGE_ALPHA && edge.get(&p).is_none_or(|(best, _)| t > *best) {
+                        edge.insert(p, (t, n));
+                    }
+                }
+            }
+            let paint = |layer: &mut RgbaImage, (x, y): (i64, i64), c: [f32; 3], a: f32| {
+                let alpha = ((a * 255.0).round() as u8).max(layer.get_pixel(x as u32, y as u32)[3]);
+                layer.put_pixel(x as u32, y as u32, Rgba([c[0] as u8, c[1] as u8, c[2] as u8, alpha]));
+            };
+            // The seam: the island's own soft edge, where the gain now
+            // continues it, is no edge any more (left translucent, it drew
+            // a pale line down the bow where See-through had cut it). Its
+            // pixels within two of a gained one take the picture's colour,
+            // opaque, where the picture shows the island there.
+            let mut seam = std::collections::BTreeMap::new();
+            for &(x, y) in taken.keys() {
+                for dy in -2..=2 {
+                    for dx in -2..=2 {
+                        let q = (x + dx, y + dy);
+                        if taken.contains_key(&q) || at(layer, q.0, q.1).is_none_or(|p| p[3] == 0 || p[3] == 255) {
+                            continue;
+                        }
+                        if let Some(c) = picture(q.0, q.1).filter(|&c| like(c)) {
+                            seam.insert(q, c);
+                        }
+                    }
+                }
+            }
+            for (&p, &c) in taken.iter().chain(&seam) {
+                paint(layer, p, c, 1.0);
+                labelled[index(p.0, p.1)] = true;
+            }
+            for (&p, &(t, c)) in &edge {
+                paint(layer, p, c, t);
+                labelled[index(p.0, p.1)] = true;
+            }
+            let bbox = members
+                .iter()
+                .chain(taken.keys())
+                .chain(edge.keys())
+                .fold((i64::MAX, i64::MAX, i64::MIN, i64::MIN), |b, &(x, y)| {
+                    (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1))
+                });
+            notes.push(Grown { bbox, pixels: opaque, gained: taken.len() });
+        }
+    }
+    notes
+}
+
+/// An island of an accessory that the picture shows partly hidden lies
+/// behind what hides it when at least this share of the opaque pixels its
+/// cleanup erased are under the back hair or the parts drawn over it, ...
+const BEHIND_MIN: f32 = 0.6;
+/// ... and at most this share of the opaque pixels it kept are under the
+/// parts drawn over the back hair (behind them, those would be hidden
+/// though the picture shows them).
+const BEHIND_SHOWN_MAX: f32 = 0.02;
+
+/// The islands [`split_behind`] took out of an accessory layer.
+#[derive(Debug, Clone)]
+pub(crate) struct Behind {
+    /// The islands with all the paint the decomposition gave them.
+    pub paint: RgbaImage,
+    /// Per pixel, row by row: the picture shows the island there.
+    pub shown: Vec<bool>,
+    pub islands: Vec<BehindIsland>,
+}
+
+/// One island [`split_behind`] moved.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BehindIsland {
+    /// Source pixels `(x0, y0, x1, y1)`, ends exclusive.
+    pub bbox: (i64, i64, i64, i64),
+    /// How many opaque pixels of it the picture does not show.
+    pub hidden: usize,
+    /// The share of those under the back hair or the parts drawn over it.
+    pub covered: f32,
+}
+
+/// Takes out of `cleaned`, an accessory layer after [`clean_accessory`],
+/// the islands the picture shows partly hidden behind the head: `raw` is
+/// the layer before its cleanup, `above` the alpha of the parts drawn over
+/// the back hair (the face, the ears, the bangs, the body) and `back` the
+/// back hair's, row by row. Such an island was left with a hole where the
+/// hair or an ear covers it in the picture, which opened beside that part
+/// on a head turn (the kemonomimi sample's bow, behind a tuft of hair);
+/// drawn behind them with all its paint it has none. `None` when no island
+/// lies behind. All images share one size.
+pub(crate) fn split_behind(raw: &RgbaImage, cleaned: &mut RgbaImage, above: &[u8], back: &[u8]) -> Option<Behind> {
+    let (w, h) = (i64::from(raw.width()), i64::from(raw.height()));
+    let index = |x: i64, y: i64| (y * w + x) as usize;
+    let under = |cover: &[u8], x: i64, y: i64| cover.get(index(x, y)).is_some_and(|&a| a >= SHOWN);
+    let mut labelled = vec![false; (w * h) as usize];
+    let mut out = Behind { paint: RgbaImage::new(raw.width(), raw.height()), shown: Vec::new(), islands: Vec::new() };
+    for sy in 0..h {
+        for sx in 0..w {
+            if labelled[index(sx, sy)] || raw.get_pixel(sx as u32, sy as u32)[3] == 0 {
+                continue;
+            }
+            let members = flood(raw, &mut labelled, (sx, sy), |p| p[3] > 0);
+            let opaque = |&&(x, y): &&(i64, i64)| raw.get_pixel(x as u32, y as u32)[3] >= SHOWN;
+            let kept_at = |x: i64, y: i64| cleaned.get_pixel(x as u32, y as u32)[3] > 0;
+            let (kept, hidden): (Vec<_>, Vec<_>) = members.iter().filter(opaque).partition(|&&(x, y)| kept_at(x, y));
+            if hidden.len() < HIDDEN_MIN_PX || kept.is_empty() {
+                continue;
+            }
+            let covered = hidden.iter().filter(|&&&(x, y)| under(above, x, y) || under(back, x, y)).count() as f32
+                / hidden.len() as f32;
+            let kept_under = kept.iter().filter(|&&&(x, y)| under(above, x, y)).count() as f32 / kept.len() as f32;
+            if covered < BEHIND_MIN || kept_under > BEHIND_SHOWN_MAX {
+                continue;
+            }
+            if out.shown.is_empty() {
+                out.shown = vec![false; (w * h) as usize];
+            }
+            let bbox = members.iter().fold((i64::MAX, i64::MAX, i64::MIN, i64::MIN), |b, &(x, y)| {
+                (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1))
+            });
+            out.islands.push(BehindIsland { bbox, hidden: hidden.len(), covered });
+            for &(x, y) in &members {
+                let (ux, uy) = (x as u32, y as u32);
+                out.paint.put_pixel(ux, uy, *raw.get_pixel(ux, uy));
+                out.shown[index(x, y)] = cleaned.get_pixel(ux, uy)[3] > 0;
+                cleaned.get_pixel_mut(ux, uy)[3] = 0;
+            }
+        }
+    }
+    (!out.islands.is_empty()).then_some(out)
+}
+
+/// The back hair with the islands of `behind` in it: in front of the hair
+/// where the picture shows them and under it where the picture shows the
+/// hair, so the layer looks as the picture does at rest and the islands
+/// move with the hair.
+pub(crate) fn lay_behind(behind: &Behind, back: Option<&RgbaImage>) -> RgbaImage {
+    let mut out = back.cloned().unwrap_or_else(|| RgbaImage::new(behind.paint.width(), behind.paint.height()));
+    for ((o, p), &shown) in out.pixels_mut().zip(behind.paint.pixels()).zip(&behind.shown) {
+        if p[3] == 0 {
+            continue;
+        }
+        if shown {
+            over_pixel(o, p);
+        } else {
+            let mut under = *p;
+            over_pixel(&mut under, o);
+            *o = under;
+        }
+    }
+    out
 }
 
 /// What [`clean_accessory`] did to one island of an accessory layer
@@ -1105,6 +1568,183 @@ mod tests {
         let m = matte_feature(&mut nose, &face, &face, &[]);
         assert!(matches!(m, Matte::TooSmall { side: 4 }), "{m:?}");
         assert_eq!(nose, before);
+    }
+
+    /// Eyes centred at (24, 22) and (40, 22) and a mouth at (32, 43): the
+    /// nose band runs from y 22 to 43 within 4.8 px of x 32.
+    const EYES: [Rect; 2] = [Rect { x0: 36, y0: 20, x1: 44, y1: 24 }, Rect { x0: 20, y0: 20, x1: 28, y1: 24 }];
+    const MOUTH: Rect = Rect { x0: 28, y0: 42, x1: 36, y1: 44 };
+
+    /// See-through's kemonomimi nose: a copy of the face's skin with its
+    /// outline, the mark in it, and a stroke running across the band.
+    fn face_copy_nose() -> (RgbaImage, RgbaImage) {
+        let face = fill(64, 64, SKIN);
+        let mut nose = fill(64, 64, [252, 226, 212]);
+        disc(&mut nose, 32.0, 56.0, 3.0, [90, 60, 60, 255]); // the chin line, below the mouth
+        rect(&mut nose, 10, 36, 54, 37, [120, 90, 90, 255]); // a stroke across the band
+        rect(&mut nose, 31, 30, 34, 33, [MARK[0], MARK[1], MARK[2], 255]); // the mark
+        (face, nose)
+    }
+
+    #[test]
+    fn a_nose_holding_the_face_keeps_only_its_mark_and_the_face_takes_the_rest() {
+        let (mut face, mut nose) = face_copy_nose();
+        let at_rest = composite(&face, &nose);
+        let c = confine_nose(&mut nose, &mut face, EYES, Some(MOUTH), &[]).expect("confined");
+        assert!(c.outside > 0.9, "{c:?}");
+        assert_eq!(c.kept_px, 9, "the 3 x 3 mark alone stays");
+        assert_eq!(nose.get_pixel(32, 31)[3], 255, "the mark stays");
+        assert_eq!(nose.get_pixel(32, 56)[3], 0, "the chin line goes to the face");
+        assert_eq!(nose.get_pixel(32, 36)[3], 0, "a stroke running past the band goes to the face");
+        assert_eq!(nose.get_pixel(32, 26)[3], 0, "skin like the face's goes to the face");
+        let after = composite(&face, &nose);
+        for (a, b) in at_rest.pixels().zip(after.pixels()) {
+            assert!((0..4).all(|i| a[i].abs_diff(b[i]) <= 1), "{a:?} became {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_mark_hidden_under_the_parts_above_goes_to_the_face_too() {
+        let (mut face, mut nose) = face_copy_nose();
+        let mut guard = vec![0u8; 64 * 64];
+        for y in 30..33 {
+            for x in 31..34 {
+                guard[y * 64 + x] = 255;
+            }
+        }
+        let c = confine_nose(&mut nose, &mut face, EYES, Some(MOUTH), &guard).expect("confined");
+        assert_eq!(c.kept_px, 0, "{c:?}");
+        assert!(nose.pixels().all(|p| p[3] == 0));
+    }
+
+    #[test]
+    fn a_nose_inside_the_band_is_left_alone() {
+        let mut face = fill(64, 64, SKIN);
+        let mut nose = RgbaImage::new(64, 64);
+        disc(&mut nose, 32.0, 32.0, 4.0, [235, 205, 190, 255]);
+        rect(&mut nose, 31, 30, 34, 33, [MARK[0], MARK[1], MARK[2], 255]);
+        let (face_before, nose_before) = (face.clone(), nose.clone());
+        assert_eq!(confine_nose(&mut nose, &mut face, EYES, Some(MOUTH), &[]), None);
+        assert_eq!((face, nose), (face_before, nose_before));
+    }
+
+    const TEAL: [u8; 4] = [60, 160, 170, 255];
+    const PINK: [u8; 3] = [250, 225, 220];
+    const HAIR: [u8; 4] = [150, 100, 70, 255];
+
+    /// A picture of a 20 x 20 bow on a flat background, and a layer that
+    /// holds only its left half (See-through's straight cut).
+    fn half_bow() -> (RgbaImage, RgbaImage) {
+        let mut source = fill(64, 64, PINK);
+        rect(&mut source, 20, 20, 40, 40, TEAL);
+        let mut layer = RgbaImage::new(64, 64);
+        rect(&mut layer, 20, 20, 30, 40, TEAL);
+        (layer, source)
+    }
+
+    fn alphas(img: &RgbaImage) -> Vec<u8> {
+        img.pixels().map(|p| p[3]).collect()
+    }
+
+    #[test]
+    fn an_accessory_cut_short_grows_into_what_the_picture_shows_of_it() {
+        let (mut layer, source) = half_bow();
+        let claimed = alphas(&layer);
+        let notes = grow_accessory(&mut layer, &source, &claimed);
+        assert_eq!(notes, [Grown { bbox: (20, 20, 40, 40), pixels: 200, gained: 200 }]);
+        assert_eq!(*layer.get_pixel(39, 39), Rgba(TEAL), "the lost half is back");
+        assert_eq!(layer.get_pixel(40, 30)[3], 0, "and it ends where the picture's bow does");
+        assert_eq!(layer.pixels().filter(|p| p[3] > 0).count(), 400);
+    }
+
+    #[test]
+    fn an_accessory_does_not_grow_into_another_layer_or_a_background_of_its_colour() {
+        // The picture's other half is claimed by another layer.
+        let (mut layer, source) = half_bow();
+        let before = layer.clone();
+        let mut claimed = alphas(&layer);
+        for y in 20..40 {
+            for x in 30..40 {
+                claimed[y * 64 + x] = 255;
+            }
+        }
+        assert_eq!(grow_accessory(&mut layer, &source, &claimed), []);
+        assert_eq!(layer, before);
+        // A background of the bow's own colour is not the bow.
+        let source = fill(64, 64, [TEAL[0], TEAL[1], TEAL[2]]);
+        let claimed = alphas(&layer);
+        assert_eq!(grow_accessory(&mut layer, &source, &claimed), []);
+        assert_eq!(layer, before);
+    }
+
+    #[test]
+    fn an_island_the_picture_mostly_lacks_does_not_grow() {
+        // A grey strip of which the picture shows a quarter, with more grey
+        // beside it that no layer holds.
+        let grey = [128, 128, 128, 255];
+        let mut source = fill(64, 64, PINK);
+        rect(&mut source, 15, 20, 25, 40, grey);
+        let mut layer = RgbaImage::new(64, 64);
+        rect(&mut layer, 20, 20, 40, 40, grey);
+        let before = layer.clone();
+        let claimed = alphas(&layer);
+        assert_eq!(grow_accessory(&mut layer, &source, &claimed), []);
+        assert_eq!(layer, before);
+    }
+
+    /// A bow whose left 8 columns the picture shows under the back hair:
+    /// the bow as drawn, as cleaned (those columns erased), and the back
+    /// hair's alpha.
+    fn bow_behind_hair() -> (RgbaImage, RgbaImage, Vec<u8>) {
+        let mut raw = RgbaImage::new(64, 64);
+        rect(&mut raw, 20, 20, 40, 30, TEAL);
+        let mut cleaned = raw.clone();
+        rect(&mut cleaned, 20, 20, 28, 30, [0, 0, 0, 0]);
+        let mut back = RgbaImage::new(64, 64);
+        rect(&mut back, 0, 0, 28, 64, HAIR);
+        (raw, cleaned, alphas(&back))
+    }
+
+    #[test]
+    fn an_island_hidden_behind_the_hair_keeps_its_paint_and_goes_behind_it() {
+        let (raw, mut cleaned, back) = bow_behind_hair();
+        let behind = split_behind(&raw, &mut cleaned, &[], &back).expect("behind");
+        assert_eq!(behind.islands, [BehindIsland { bbox: (20, 20, 40, 30), hidden: 80, covered: 1.0 }]);
+        assert!(cleaned.pixels().all(|p| p[3] == 0), "it left the layer drawn in front");
+        assert_eq!(*behind.paint.get_pixel(22, 25), Rgba(TEAL), "with the paint the picture hides");
+        let mut hair = RgbaImage::new(64, 64);
+        rect(&mut hair, 0, 0, 34, 64, HAIR);
+        let laid = lay_behind(&behind, Some(&hair));
+        assert_eq!(*laid.get_pixel(22, 25), Rgba(HAIR), "the hair covers it where the picture shows hair");
+        assert_eq!(*laid.get_pixel(30, 25), Rgba(TEAL), "and it covers hair painted where the picture shows it");
+        assert_eq!(*laid.get_pixel(38, 25), Rgba(TEAL));
+        assert_eq!(*lay_behind(&behind, None).get_pixel(22, 25), Rgba(TEAL), "without back hair it is the layer");
+    }
+
+    #[test]
+    fn an_island_cut_over_the_background_or_shown_over_the_face_stays_in_front() {
+        // Nothing covers what was erased: paint the picture never had.
+        let (raw, mut cleaned, _) = bow_behind_hair();
+        let before = cleaned.clone();
+        assert!(split_behind(&raw, &mut cleaned, &[], &[]).is_none());
+        assert_eq!(cleaned, before);
+        // The picture shows the rest of it over the face: behind the face
+        // it would be hidden.
+        let (raw, mut cleaned, back) = bow_behind_hair();
+        let mut face = RgbaImage::new(64, 64);
+        rect(&mut face, 28, 0, 64, 64, [250, 225, 210, 255]);
+        assert!(split_behind(&raw, &mut cleaned, &alphas(&face), &back).is_none());
+        assert_eq!(cleaned, before);
+    }
+
+    #[test]
+    fn without_a_mouth_the_band_reaches_below_the_eyes() {
+        let (mut face, mut nose) = face_copy_nose();
+        let c = confine_nose(&mut nose, &mut face, EYES, None, &[]).expect("confined");
+        // 0.9 of the 16 px between the eyes below them: y 22 to 36.4.
+        assert_eq!(c.band.1, 22);
+        assert_eq!(c.band.3, 37);
+        assert_eq!(nose.get_pixel(32, 31)[3], 255);
     }
 
     fn rect(img: &mut RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]) {

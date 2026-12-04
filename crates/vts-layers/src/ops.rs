@@ -1,6 +1,6 @@
 //! Pixel operations on straight-alpha RGBA images.
 
-use image::{Rgba32FImage, RgbaImage, imageops};
+use image::{Rgba, Rgba32FImage, RgbaImage, imageops};
 
 /// An axis-aligned box in pixels, `x0..x1` by `y0..y1` (ends exclusive).
 /// Coordinates may lie outside an image, as a crop box can.
@@ -34,18 +34,23 @@ impl Rect {
 pub(crate) fn over(dst: &mut RgbaImage, src: &RgbaImage) {
     debug_assert_eq!(dst.dimensions(), src.dimensions());
     for (d, s) in dst.pixels_mut().zip(src.pixels()) {
-        let sa = f32::from(s[3]) / 255.0;
-        if sa == 0.0 {
-            continue;
-        }
-        let da = f32::from(d[3]) / 255.0;
-        let oa = sa + da * (1.0 - sa);
-        for c in 0..3 {
-            let v = (f32::from(s[c]) * sa + f32::from(d[c]) * da * (1.0 - sa)) / oa;
-            d[c] = to_u8(v / 255.0);
-        }
-        d[3] = to_u8(oa);
+        over_pixel(d, s);
     }
+}
+
+/// Composites the pixel `s` over `d` in place.
+pub(crate) fn over_pixel(d: &mut Rgba<u8>, s: &Rgba<u8>) {
+    let sa = f32::from(s[3]) / 255.0;
+    if sa == 0.0 {
+        return;
+    }
+    let da = f32::from(d[3]) / 255.0;
+    let oa = sa + da * (1.0 - sa);
+    for c in 0..3 {
+        let v = (f32::from(s[c]) * sa + f32::from(d[c]) * da * (1.0 - sa)) / oa;
+        d[c] = to_u8(v / 255.0);
+    }
+    d[3] = to_u8(oa);
 }
 
 /// The tight box of the pixels whose alpha is at least `threshold`.

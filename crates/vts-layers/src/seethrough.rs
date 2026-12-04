@@ -14,6 +14,7 @@
 //! and the glasses' lenses, and recolours hidden hair (see [`crate::clean`]
 //! and [`crate::recolour`]); `mapping.json` lists what it did.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -58,6 +59,33 @@ const ORDER_MARGIN: f32 = 8.0;
 /// A picture pixel this opaque shows something (the source has a
 /// transparent letterbox).
 const SHOWN: u8 = 128;
+
+/// Every tag See-through writes a layer for.
+const ALL_TAGS: [&str; 23] = [
+    "front hair",
+    "back hair",
+    "headwear",
+    "face",
+    "eyebrow",
+    "eyelash",
+    "irides",
+    "eyewhite",
+    "eyewear",
+    "ears",
+    "earwear",
+    "nose",
+    "mouth",
+    "neck",
+    "neckwear",
+    "topwear",
+    "handwear",
+    "bottomwear",
+    "legwear",
+    "footwear",
+    "tail",
+    "wings",
+    "objects",
+];
 
 /// Tags merged into the single `body` role, back to front.
 const BODY_TAGS: [&str; 10] =
@@ -128,6 +156,13 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         cleaned.push("nothing checked: no usable src_img.png to compare the layers with".to_owned());
     }
 
+    // The headwear grows into what the picture shows of it and no layer
+    // holds (`claimed`: every layer's alpha), and is kept as grown, before
+    // its cleanup, for the islands that lie behind the head.
+    let claimed = if source.is_some() { tags.coverage(ALL_TAGS)? } else { Vec::new() };
+    let headwear_grown: RefCell<Option<RgbaImage>> = RefCell::new(None);
+    let grown: RefCell<Vec<String>> = RefCell::new(Vec::new());
+
     // `under`: for an accessory judged over the parts beneath it (the
     // glasses), those parts composited.
     let mut merge =
@@ -136,6 +171,17 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
             let mut used = Vec::new();
             for name in names {
                 if let Some(mut img) = tags.load(name)? {
+                    if let Some(src) = source.as_ref().filter(|_| *name == "headwear") {
+                        for g in clean::grow_accessory(&mut img, src, &claimed) {
+                            let ((x0, y0), (x1, y1)) = (to_canvas(g.bbox.0, g.bbox.1), to_canvas(g.bbox.2, g.bbox.3));
+                            grown.borrow_mut().push(format!(
+                                "{name}: the island at x {x0}..{x1}, y {y0}..{y1} (canvas px) gained {} source px \
+                                 (it had {}) that the source picture shows of it and no layer held",
+                                g.gained, g.pixels
+                            ));
+                        }
+                        *headwear_grown.borrow_mut() = Some(img.clone());
+                    }
                     if let Some(src) = source.as_ref().filter(|_| ACCESSORY_TAGS.contains(name)) {
                         // Earwear lies in the face and the glasses over the
                         // eyes, both under the bangs and any hand raised in
@@ -194,6 +240,20 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
     merge(Role::HairFront, &["front hair"], &tags, &mut roles, None)?;
     let bangs = roles.remove(&Role::HairFront);
     merge(Role::HairFront, &["headwear"], &tags, &mut roles, None)?;
+    // An island of it the picture shows partly hidden behind the hair, an
+    // ear or the body is drawn behind them: it leaves the bangs' role for
+    // the back hair's, below.
+    let mut behind = None;
+    if let Some(raw) = headwear_grown.borrow_mut().take()
+        && let Some(mut kept) = roles.remove(&Role::HairFront)
+    {
+        let above = tags.coverage(["face", "ears", "earwear", "front hair"].into_iter().chain(BODY_TAGS))?;
+        behind = clean::split_behind(&raw, &mut kept, &above, &tags.coverage(["back hair"])?);
+        if !ops::is_empty(&kept) {
+            roles.insert(Role::HairFront, kept);
+        }
+    }
+    let headwear_in_front = roles.contains_key(&Role::HairFront);
     if let Some(mut bangs) = bangs {
         if let Some(src) = &source {
             let mut front = tags.coverage(["handwear", "objects"])?;
@@ -250,8 +310,33 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         for (_, img) in roles.iter().filter(|(r, _)| **r != Role::HairBack) {
             cover(&mut front, img);
         }
+        if let Some(b) = &behind {
+            let mut shown = b.paint.clone();
+            for (p, &s) in shown.pixels_mut().zip(&b.shown) {
+                if !s {
+                    p[3] = 0;
+                }
+            }
+            cover(&mut front, &shown);
+        }
         if let Some(img) = roles.get_mut(&Role::HairBack) {
             note_recolour(Role::HairBack, recolour_unseen(img, src, &front), &mut cleaned);
+        }
+    }
+    if let Some(b) = &behind {
+        let back = roles.remove(&Role::HairBack);
+        roles.insert(Role::HairBack, clean::lay_behind(b, back.as_ref()));
+        for island in &b.islands {
+            let (x0, y0, x1, y1) = island.bbox;
+            let ((cx0, cy0), (cx1, cy1)) = (to_canvas(x0, y0), to_canvas(x1, y1));
+            cleaned.push(format!(
+                "headwear: the island at x {cx0}..{cx1}, y {cy0}..{cy1} (canvas px) lies behind the head in the \
+                 source picture ({:.0} % of the {} source px it hides of it are under the hair, the face or the \
+                 body): it keeps all its paint and goes into hair_back, in front of the back hair where the \
+                 picture shows it, so no hole opens beside it on a head turn",
+                island.covered * 100.0,
+                island.hidden
+            ));
         }
     }
 
@@ -281,6 +366,20 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
         under_glasses = Some(composite);
     }
     merge(Role::Eyewear, &["eyewear"], &tags, &mut roles, under_glasses.as_ref())?;
+    cleaned.extend(grown.take());
+    if let Some(b) = &behind {
+        // Those islands were not cut after all, and are the back hair's now.
+        for island in &b.islands {
+            let ((x0, y0), (x1, y1)) =
+                (to_canvas(island.bbox.0, island.bbox.1), to_canvas(island.bbox.2, island.bbox.3));
+            let at = format!("an island at x {x0}..{x1}, y {y0}..{y1} (canvas px)");
+            dropped.retain(|note| !(note.starts_with("headwear: ") && note.contains(&at)));
+        }
+        merged.entry(Role::HairBack.to_string()).or_default().push("headwear".to_owned());
+        if !headwear_in_front && let Some(tags) = merged.get_mut(&Role::HairFront.to_string()) {
+            tags.retain(|t| t != "headwear");
+        }
+    }
 
     // What lies in front of the features: the cleaned bangs, the cleaned
     // glasses where they are at least half opaque (the picture shows a
@@ -331,6 +430,30 @@ pub fn map_dir(dir: &Path, opts: Options) -> Result<(LayerSet, Report), LayersEr
                 }
                 if role == Role::Mouth {
                     cover(&mut guard, &img);
+                }
+                if role == Role::Nose {
+                    let eye = |side| roles.get(&Role::Eye(side)).and_then(|e| ops::alpha_bbox(e, 128));
+                    let eyes = eye(Side::Left).zip(eye(Side::Right));
+                    let mouth = roles.get(&Role::Mouth).and_then(|m| ops::alpha_bbox(m, 128));
+                    if let Some((left, right)) = eyes
+                        && let Some(face) = roles.get_mut(&Role::Face)
+                        && let Some(c) = clean::confine_nose(&mut img, face, [left, right], mouth, &guard)
+                    {
+                        let ((x0, y0), (x1, y1)) = (to_canvas(c.band.0, c.band.1), to_canvas(c.band.2, c.band.3));
+                        let left = if c.kept_px == 0 {
+                            "no mark of its own is left, so the nose stays on the face".to_owned()
+                        } else {
+                            format!("{} source px of mark are left", c.kept_px)
+                        };
+                        cleaned.push(format!(
+                            "nose: {:.0} % of it lay outside where a nose can be (between the eyes and the mouth, \
+                             x {x0}..{x1}, y {y0}..{y1} canvas px) and would slide over the face on a head turn: \
+                             {:.0} % of it, everything but the mark, is merged into the face, which looks the same \
+                             at rest; {left}",
+                            c.outside * 100.0,
+                            c.merged * 100.0
+                        ));
+                    }
                 }
                 roles.insert(role, img);
             }
