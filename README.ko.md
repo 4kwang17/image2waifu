@@ -1,4 +1,4 @@
-# image2vtuber
+# image2waifu
 
 [English](./README.md) | 한국어
 

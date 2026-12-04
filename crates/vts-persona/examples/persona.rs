@@ -24,7 +24,7 @@ use vts_persona::llm::{ApiKey, Client, Endpoint, Provider, StreamEvent, Timeouts
 use vts_persona::{Card, DraftHints, DraftOptions, Language, PersonaError, Refine, prepare_image};
 
 #[derive(Parser)]
-#[command(about = "Draft, refine and chat with an image2vtuber character card")]
+#[command(about = "Draft, refine and chat with an image2waifu character card")]
 struct Args {
     /// The server's API root, e.g. http://localhost:11434/v1 [env: VTS_LLM_BASE_URL]
     #[arg(long, global = true)]

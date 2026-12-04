@@ -1,6 +1,6 @@
 [package]
 name = "vts-render"
-description = "Renderer for image2vtuber models (wgpu, native and wasm)."
+description = "Renderer for image2waifu models (wgpu, native and wasm)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

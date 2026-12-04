@@ -10,7 +10,7 @@ mod voice;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-/// image2vtuber: turn one character picture into a VTuber.
+/// image2waifu: turn one character picture into a VTuber.
 #[derive(Parser)]
 #[command(name = "vts", version)]
 struct Cli {

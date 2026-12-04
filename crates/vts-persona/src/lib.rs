@@ -1,4 +1,4 @@
-//! The persona stage of image2vtuber and the language core of its chat
+//! The persona stage of image2waifu and the language core of its chat
 //! runtime.
 //!
 //! - [`Card`]: the character card, one JSON file: name in Korean and

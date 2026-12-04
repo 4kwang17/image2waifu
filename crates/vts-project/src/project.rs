@@ -38,7 +38,7 @@ pub enum ProjectError {
     Outputs { stage: Stage, expected: Vec<String>, got: Vec<String> },
     #[error("feedback is empty")]
     EmptyFeedback,
-    #[error("not an image2vtuber project: {0}")]
+    #[error("not an image2waifu project: {0}")]
     Format(String),
     #[error("project.json: {0}")]
     Parse(String),
@@ -863,10 +863,7 @@ mod tests {
         assert!(matches!(error, ProjectError::Format(_)), "{error}");
         let error =
             Project::from_json(r#"{"format": "vts-project", "version": 2, "name": "x", "new": 1}"#).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "not an image2vtuber project: unsupported version 2 (this build reads version 1)"
-        );
+        assert_eq!(error.to_string(), "not an image2waifu project: unsupported version 2 (this build reads version 1)");
         for version in [r#""1""#, "-1", "1.5", "null"] {
             let json = format!(r#"{{"format": "vts-project", "version": {version}, "name": "x"}}"#);
             let error = Project::from_json(&json).unwrap_err();

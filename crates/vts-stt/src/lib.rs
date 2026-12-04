@@ -1,4 +1,4 @@
-//! Speech recognition for image2vtuber characters.
+//! Speech recognition for image2waifu characters.
 //!
 //! Whisper (OpenAI, MIT; transformers' port, Apache-2.0, is the reference)
 //! runs on our own candle code: a log-mel front end ([`mel`]), the encoder

@@ -1,4 +1,4 @@
-# image2vtuber
+# image2waifu
 
 English | [한국어](./README.ko.md)
 

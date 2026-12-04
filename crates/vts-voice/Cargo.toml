@@ -1,6 +1,6 @@
 [package]
 name = "vts-voice"
-description = "Speech for image2vtuber characters: Qwen3-TTS weights run on our own candle code (voice design, voice reuse, Korean and Japanese)."
+description = "Speech for image2waifu characters: Qwen3-TTS weights run on our own candle code (voice design, voice reuse, Korean and Japanese)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

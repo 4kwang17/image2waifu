@@ -1,6 +1,6 @@
 [package]
 name = "vts-engine"
-description = "Host-agnostic CPU evaluation of image2vtuber models: parameters, deformers, physics, idle motion and expressions."
+description = "Host-agnostic CPU evaluation of image2waifu models: parameters, deformers, physics, idle motion and expressions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,4 +1,4 @@
-//! The image2vtuber model format: a rigged 2D puppet in one JSON file.
+//! The image2waifu model format: a rigged 2D puppet in one JSON file.
 //!
 //! A [`Model`] is a list of textured triangle meshes ([`Part`]s) drawn back to
 //! front, the [`Parameter`]s that move them, and what connects the two:

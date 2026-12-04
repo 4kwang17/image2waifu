@@ -1,6 +1,6 @@
 [package]
 name = "vts-rig"
-description = "Auto-rigger: turns an image2vtuber layer set into a rigged model."
+description = "Auto-rigger: turns an image2waifu layer set into a rigged model."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

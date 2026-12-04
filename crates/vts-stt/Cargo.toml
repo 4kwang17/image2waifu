@@ -1,6 +1,6 @@
 [package]
 name = "vts-stt"
-description = "Speech recognition for image2vtuber characters: Whisper on our own candle code (Korean and Japanese), a voice activity detector that finds turns, and a listener for the microphone or a file."
+description = "Speech recognition for image2waifu characters: Whisper on our own candle code (Korean and Japanese), a voice activity detector that finds turns, and a listener for the microphone or a file."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "vts-persona"
-description = "The persona stage of image2vtuber: character cards drafted by a vision LLM, an OpenAI-compatible client, and the language core of the chat runtime (Korean and Japanese)."
+description = "The persona stage of image2waifu: character cards drafted by a vision LLM, an OpenAI-compatible client, and the language core of the chat runtime (Korean and Japanese)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

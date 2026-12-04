@@ -238,7 +238,7 @@ which peak is which.
   five vowels in the voice's language (`아아아아.` ... or `ああああ。` ...), one
   clip at a time, each abandoned when a turn comes (and spoken again
   later), and sends the templates to the conductor. They are kept in the
-  user's cache (`image2vtuber/lipsync/<voice>.txt` in `$XDG_CACHE_HOME`
+  user's cache (`image2waifu/lipsync/<voice>.txt` in `$XDG_CACHE_HOME`
   or `~/.cache`, `~/Library/Caches`, `%LOCALAPPDATA%`; `VTS_LIVE_CACHE`
   names another), named by an FNV-1a hash of the checkpoint, the clip's
   transcript, its codec frames and the checkpoint's speaker embedding (two
