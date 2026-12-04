@@ -14,6 +14,7 @@ use crate::detect::{self, Readiness};
 use crate::guard::Guard;
 use crate::jobs::Jobs;
 use crate::library::Library;
+use crate::local::{self, LocalLlm};
 use crate::settings::Settings;
 use crate::stages::{Llm, Take, VoiceCache};
 use crate::talk::Talks;
@@ -43,6 +44,8 @@ pub struct App {
     drafts: Mutex<HashMap<String, Unfinished>>,
     takes: Mutex<HashMap<String, Vec<Arc<Take>>>>,
     pub talks: Talks,
+    /// The language model the app runs itself, when the settings ask.
+    pub local: LocalLlm,
     /// What a first look at the machine set up without being asked, to
     /// tell the user once.
     pub adopted: Mutex<Vec<String>>,
@@ -64,6 +67,7 @@ impl App {
             drafts: Mutex::default(),
             takes: Mutex::default(),
             talks: Talks::default(),
+            local: LocalLlm::default(),
             adopted: Mutex::default(),
         }
     }
@@ -89,14 +93,40 @@ impl App {
         Library { dir: settings.characters_dir(), others: settings.other_characters.clone() }
     }
 
-    /// The LLM server the settings choose, with its key.
+    /// The LLM server the settings choose, with its key: for a model the
+    /// app runs itself, where it answers (nowhere until it is ready).
     pub fn llm(&self) -> Llm {
         let settings = self.settings();
+        if settings.llm.is_local() {
+            return match self.local.status() {
+                local::Status::Ready { model, base_url } => Llm { base_url, model, key: None },
+                _ => Llm { base_url: String::new(), model: String::new(), key: None },
+            };
+        }
         Llm {
             base_url: settings.llm.base_url.clone(),
             model: settings.llm.model.clone(),
             key: detect::api_key(&settings),
         }
+    }
+
+    /// Starts the model the settings choose to run on this computer,
+    /// unless it runs already.
+    pub fn start_local(&self) -> Result<(), String> {
+        let settings = self.settings();
+        let model = local::Model::parse(&settings.llm.local_model)?;
+        let program = detect::llama_server(&settings)?;
+        self.local.start(&program, &model).map_err(|error| format!("{error:#}"))
+    }
+
+    /// The LLM server for a job: a model the app runs is started if it
+    /// is not running and waited for, with `progress` saying how far.
+    pub fn llm_when_ready(&self, progress: &crate::jobs::Progress) -> anyhow::Result<Llm> {
+        if self.settings().llm.is_local() {
+            self.start_local().map_err(anyhow::Error::msg)?;
+            self.local.wait_ready(progress)?;
+        }
+        Ok(self.llm())
     }
 
     /// What the machine has; looked at again when the last look is old or
@@ -108,7 +138,7 @@ impl App {
             && let Some((at, readiness)) = &*lock(&self.readiness)
             && at.elapsed() < READINESS_AGE
         {
-            return readiness.clone();
+            return self.with_local(readiness.clone());
         }
         let mut readiness = detect::readiness(&self.settings());
         if self.adopt(&readiness) {
@@ -116,13 +146,32 @@ impl App {
         }
         let readiness = Arc::new(readiness);
         *lock(&self.readiness) = Some((Instant::now(), readiness.clone()));
-        readiness
+        self.with_local(readiness)
+    }
+
+    /// `readiness` with how the model the app runs is now: it changes
+    /// faster than a look at the machine is kept.
+    fn with_local(&self, readiness: Arc<Readiness>) -> Arc<Readiness> {
+        let settings = self.settings();
+        if !settings.llm.is_local() {
+            return readiness;
+        }
+        let llm = match self.local.status() {
+            local::Status::Ready { model, .. } => Ok(vec![model]),
+            local::Status::Starting { model, .. } => Err(format!("{model} is starting")),
+            local::Status::Failed { why, .. } => Err(why),
+            local::Status::Stopped => Err("the model is not started".to_owned()),
+        };
+        Arc::new(Readiness { llm: Some(llm), ..(*readiness).clone() })
     }
 
     /// Takes over what a look found for settings the user has not made;
     /// whether anything changed.
     fn adopt(&self, readiness: &Readiness) -> bool {
         let settings = self.settings();
+        if settings.llm.is_local() {
+            return false;
+        }
         let mut notes = Vec::new();
         let mut llm = settings.llm.clone();
         if llm.base_url.trim().is_empty()

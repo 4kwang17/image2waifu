@@ -29,7 +29,8 @@ const LINE_LIMIT: usize = 4096;
 /// The last lines kept for the error when the program fails.
 const TAIL_LINES: usize = 8;
 
-type Tail = Arc<Mutex<VecDeque<String>>>;
+/// The last lines a program printed.
+pub(crate) type Tail = Arc<Mutex<VecDeque<String>>>;
 
 /// Runs `command` (called `what` in messages) to its end. An exit status
 /// other than 0 is an error that carries the program's last lines.
@@ -43,11 +44,11 @@ pub fn run(mut command: Command, what: &str, progress: &Progress) -> anyhow::Res
     let (done, finished) = mpsc::channel();
     let mut readers = 0;
     if let Some(stdout) = running.child.stdout.take() {
-        forward(stdout, progress.clone(), tail.clone(), done.clone());
+        forward(stdout, progress.clone(), tail.clone(), done.clone(), says_how_far);
         readers += 1;
     }
     if let Some(stderr) = running.child.stderr.take() {
-        forward(stderr, progress.clone(), tail.clone(), done.clone());
+        forward(stderr, progress.clone(), tail.clone(), done.clone(), says_how_far);
         readers += 1;
     }
     drop(done);
@@ -109,7 +110,15 @@ fn says_how_far(line: &str) -> bool {
     !(line.contains("Warning:") || line.starts_with("warnings.warn(") || line.starts_with("warn("))
 }
 
-fn forward(mut stream: impl Read + Send + 'static, progress: Progress, tail: Tail, done: mpsc::Sender<()>) {
+/// Reads `stream` to its end on a thread of its own: each line becomes
+/// `progress`'s line (if `shows` says so) and joins `tail`; `done` hears of the end.
+pub(crate) fn forward(
+    mut stream: impl Read + Send + 'static,
+    progress: Progress,
+    tail: Tail,
+    done: mpsc::Sender<()>,
+    shows: fn(&str) -> bool,
+) {
     std::thread::spawn(move || {
         let mut buffer = [0u8; 8192];
         let mut line = Vec::new();
@@ -122,7 +131,7 @@ fn forward(mut stream: impl Read + Send + 'static, progress: Progress, tail: Tai
                 }
                 tail.push_back(text.clone());
                 drop(tail);
-                if says_how_far(&text) {
+                if shows(&text) {
                     progress.line(text);
                 }
             }

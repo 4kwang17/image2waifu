@@ -55,6 +55,22 @@ pub struct LlmSettings {
     /// The environment variable holding the API key (empty: none, as
     /// local servers need).
     pub api_key_env: String,
+    /// Where the model runs: `local` (a model from Hugging Face that the
+    /// app runs with llama.cpp) or `api` (also when empty: a server at
+    /// `base_url`).
+    pub source: String,
+    /// The local model: a Hugging Face repository of GGUF files
+    /// (`owner/name`, or `owner/name:quant`) or the path of a `.gguf`.
+    pub local_model: String,
+    /// Where `llama-server` is; empty: looked for in the usual places.
+    pub llama_server: String,
+}
+
+impl LlmSettings {
+    /// Whether the app runs the model itself.
+    pub fn is_local(&self) -> bool {
+        self.source.trim() == "local"
+    }
 }
 
 impl Settings {
@@ -260,6 +276,7 @@ mod tests {
             base_url: "http://127.0.0.1:8081/v1".into(),
             model: "qwen3-vl-8b".into(),
             api_key_env: String::new(),
+            ..LlmSettings::default()
         };
         settings.seethrough_dir = Some(dir.join("see-through"));
         settings.voice_base = "1.7b".into();

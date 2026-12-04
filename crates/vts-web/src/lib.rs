@@ -16,6 +16,7 @@ pub mod html;
 pub mod http;
 pub mod jobs;
 pub mod library;
+pub mod local;
 pub mod pages;
 pub mod process;
 pub mod routes;

@@ -11,6 +11,7 @@ use vts_persona::llm::ApiKey;
 use vts_stt::ModelId;
 use vts_voice::Checkpoint;
 
+use crate::local::Program;
 use crate::settings::Settings;
 use crate::stages::{Llm, SeeThrough};
 
@@ -49,8 +50,12 @@ pub struct Readiness {
     /// Local servers answering now.
     pub servers: Vec<Server>,
     /// The chosen server's models, or why it does not answer; `None`: no
-    /// server is chosen.
+    /// server is chosen. For a model the app runs itself: the model once
+    /// it answers, or how far it is.
     pub llm: Option<Result<Vec<String>, String>>,
+    /// llama.cpp's server, which runs a local model, or why none was
+    /// found.
+    pub llama: Result<Program, String>,
     /// The voice checkpoints, and whether each is downloaded.
     pub voice: Vec<(Checkpoint, bool)>,
     /// The speech recognition checkpoints, and whether each is downloaded.
@@ -60,7 +65,11 @@ pub struct Readiness {
 impl Readiness {
     /// Whether the persona can be drafted and the character can answer.
     pub fn llm_ready(&self, settings: &Settings) -> bool {
-        matches!(&self.llm, Some(Ok(models)) if models.contains(&settings.llm.model))
+        match &self.llm {
+            Some(Ok(_)) if settings.llm.is_local() => true,
+            Some(Ok(models)) => models.contains(&settings.llm.model),
+            _ => false,
+        }
     }
 
     pub fn has_voice(&self, checkpoint: Checkpoint) -> bool {
@@ -77,7 +86,8 @@ impl Readiness {
 /// asked at once, each with a short patience.
 pub fn readiness(settings: &Settings) -> Readiness {
     let key = api_key(settings);
-    let chosen = settings.llm.base_url.trim().to_owned();
+    // A model the app runs is not asked for here: the app knows how it is.
+    let chosen = if settings.llm.is_local() { String::new() } else { settings.llm.base_url.trim().to_owned() };
     let probes: Vec<_> = LOCAL_SERVERS
         .iter()
         .map(|(name, url)| {
@@ -100,6 +110,7 @@ pub fn readiness(settings: &Settings) -> Readiness {
         seethrough: seethrough(settings),
         servers,
         llm,
+        llama: llama_server(settings),
         voice: Checkpoint::ALL.iter().map(|c| (*c, c.locate().is_ok())).collect(),
         ears: [ModelId::Small, ModelId::LargeV3Turbo, ModelId::KotobaV2]
             .iter()
@@ -162,6 +173,49 @@ fn seethrough(settings: &Settings) -> Result<SeeThrough, String> {
         .iter()
         .find_map(|dir| SeeThrough::at(dir).ok())
         .ok_or_else(|| "no See-through checkout was found: tell the app where it is".to_owned())
+}
+
+/// llama.cpp's `llama-server`: the one the settings name, one on the
+/// `PATH`, or one in the places a download is usually unpacked (a source
+/// checkout keeps its tools beside the repository).
+pub fn llama_server(settings: &Settings) -> Result<Program, String> {
+    let name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+    let named = settings.llm.llama_server.trim();
+    if !named.is_empty() {
+        let path = Path::new(named);
+        // A folder: the program in it.
+        return Program::at(&if path.is_dir() { path.join(name) } else { path.to_owned() });
+    }
+    let on_path = std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file());
+    let mut roots = Vec::new();
+    if let Some(home) = crate::settings::home() {
+        roots.extend([home.join("llama.cpp"), home.join("tools/llama.cpp")]);
+    }
+    if let Ok(here) = std::env::current_dir() {
+        roots.extend(here.ancestors().take(3).map(|dir| dir.join("tools/llama.cpp")));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        roots.extend(exe.ancestors().skip(1).take(5).map(|dir| dir.join("tools/llama.cpp")));
+    }
+    let unpacked = || {
+        roots.iter().find_map(|root| {
+            let mut places = vec![root.join(name), root.join("build/bin").join(name)];
+            // A release unpacks into a folder named after its build.
+            let mut builds: Vec<PathBuf> =
+                std::fs::read_dir(root).ok()?.filter_map(|entry| Some(entry.ok()?.path().join(name))).collect();
+            builds.sort();
+            places.extend(builds.into_iter().rev());
+            places.into_iter().find(|path| path.is_file())
+        })
+    };
+    match on_path.or_else(unpacked) {
+        Some(path) => Program::at(&path),
+        None => Err("llama-server was not found: tell the app where it is".to_owned()),
+    }
 }
 
 /// Where the player's files (the web build of vts-studio) are: the

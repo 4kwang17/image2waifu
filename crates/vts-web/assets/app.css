@@ -1124,3 +1124,43 @@ button.pick {
   text-decoration: underline;
   text-underline-offset: 0.18em;
 }
+
+.picks > span {
+  white-space: nowrap;
+}
+
+/* The language model's two ways to run: the fields of the one chosen. */
+.source {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0 0 1rem;
+  padding: 0;
+  border: 0;
+}
+
+.source legend {
+  padding: 0;
+  margin-bottom: 0.3rem;
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--blue-ink);
+}
+
+.source label {
+  font-size: 1rem;
+  font-weight: 400;
+  color: var(--graphite);
+}
+
+.source label:has(:checked) {
+  font-weight: 700;
+}
+
+form:has([name="source"][value="api"]:checked) .when-local,
+form:has([name="source"][value="local"]:checked) .when-api {
+  display: none;
+}
+
+.hint.lack {
+  color: var(--stamp);
+}

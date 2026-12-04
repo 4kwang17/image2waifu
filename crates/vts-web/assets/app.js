@@ -15,6 +15,34 @@
     }
   });
 
+  // A model the app runs itself, while it starts: its line is kept up to
+  // date, and the page shown again when it is ready or has failed, unless
+  // something was typed into the page.
+  const local = document.querySelector("[data-local]");
+  if (local && local.dataset.local === "starting") {
+    let typed = false;
+    document.addEventListener("input", () => {
+      typed = true;
+    });
+    const look = async () => {
+      try {
+        const answer = await fetch("/local", { cache: "no-store" });
+        const now = await answer.json();
+        local.textContent = now.text;
+        if (now.state !== "starting") {
+          if (!typed) {
+            location.replace(location.pathname + location.hash);
+          }
+          return;
+        }
+      } catch {
+        // The app was stopped, or is busy: ask again.
+      }
+      setTimeout(look, 1000);
+    };
+    setTimeout(look, 1000);
+  }
+
   const bench = document.querySelector("[data-character]");
   if (!bench || bench.dataset.running !== "true") {
     return;

@@ -21,6 +21,9 @@ base64 = "0.22.1"
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# Asks the local model's server whether it is ready, and Hugging Face for
+# model names to complete from.
+ureq = { version = "3.5.0", default-features = false, features = ["rustls"] }
 vts-layers.workspace = true
 vts-live.workspace = true
 vts-model.workspace = true

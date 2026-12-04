@@ -20,6 +20,7 @@ use crate::html::{Place, esc, page};
 use crate::http::encode;
 use crate::jobs::Running;
 use crate::library::Entry;
+use crate::local;
 use crate::settings::Settings;
 
 /// What a stage is called in a sentence.
@@ -469,20 +470,67 @@ fn language_options(chosen: Language) -> String {
 
 /// What the machine has, looked at again when the language model was not
 /// ready at the last look: starting a server and reloading the page is
-/// enough, no button to find.
+/// enough, no button to find. A model the app runs itself is started
+/// when a page needs it and nothing else has the graphics card.
 fn ready_for_llm(app: &App) -> Arc<Readiness> {
+    let settings = app.settings();
+    if settings.llm.is_local() {
+        if app.local.status() == local::Status::Stopped && app.jobs.running().is_none() {
+            let _ = app.start_local();
+        }
+        return app.readiness(false);
+    }
     let ready = app.readiness(false);
-    if ready.llm_ready(&app.settings()) { ready } else { app.readiness(true) }
+    if ready.llm_ready(&settings) { ready } else { app.readiness(true) }
+}
+
+/// How the model the app runs is, in a sentence.
+pub fn local_line(status: &local::Status) -> String {
+    match status {
+        local::Status::Stopped => "The model is not started.".to_owned(),
+        local::Status::Starting { model, line, seconds } => {
+            let line = if line.trim().is_empty() { "starting" } else { line.trim() };
+            format!("{model} is getting ready ({}): {line}", clock(*seconds))
+        }
+        local::Status::Ready { model, .. } => format!("{model} runs on this computer."),
+        local::Status::Failed { model, why } => format!("{model} did not start: {why}."),
+    }
+}
+
+/// [`local_line`] as the part of a page that follows the model while it
+/// starts (`app.js`).
+fn local_span(status: &local::Status) -> String {
+    format!("<span data-local=\"{}\" aria-live=\"polite\">{}</span>", status.word(), esc(&local_line(status)))
 }
 
 /// What the language model server lacks, as a slip; empty when it is
 /// ready. `need` is what cannot go on without it: "Talking needs a
-/// language model".
-fn llm_slip(settings: &Settings, ready: &Readiness, need: &str) -> String {
+/// language model". `back` is the page to return to.
+fn llm_slip(app: &App, ready: &Readiness, need: &str, back: &str) -> String {
+    let settings = &app.settings();
     if ready.llm_ready(settings) {
         return String::new();
     }
     let setup = "<a href=\"/setup#llm\">Setup</a>";
+    if settings.llm.is_local() {
+        let status = app.local.status();
+        let start = |label: &str| {
+            format!(
+                "<form method=\"post\" action=\"/setup/local-start\"><input type=\"hidden\" name=\"back\" value=\"{}\"><button>{label}</button></form>",
+                esc(back)
+            )
+        };
+        let then = match (&status, &ready.llama) {
+            (local::Status::Starting { .. }, _) => {
+                "<p>A first start downloads the model, which takes a while. This page goes on by itself when it is ready.</p>".to_owned()
+            }
+            (_, Err(why)) => format!("<p>It cannot start: {}. See {setup}.</p>", esc(why)),
+            (local::Status::Failed { .. }, _) => format!("{}<p>Or choose another in {setup}.</p>", start("Start it again")),
+            _ if settings.llm.local_model.trim().is_empty() => format!("<p>Choose a model in {setup}.</p>"),
+            _ => start("Start the model"),
+        };
+        return slip(&format!("<p>{need}. {}</p>{then}", local_span(&status)));
+    }
     let (why, then) = match &ready.llm {
         None => ("none is set up yet".to_owned(), format!("Choose one in {setup}, then come back.")),
         Some(Err(why)) => (
@@ -501,12 +549,11 @@ fn llm_slip(settings: &Settings, ready: &Readiness, need: &str) -> String {
 }
 
 fn persona_sheet(app: &App, id: &str, project: &ProjectDir, ready: &Readiness) -> String {
-    let settings = app.settings();
     let status = project.project().status(Stage::Persona);
     let name = &project.project().name;
     let mut out = String::new();
     let waiting = waiting_on(id, project, Stage::Persona);
-    let llm = llm_slip(&settings, ready, "Drafting needs a language model that reads pictures");
+    let llm = llm_slip(app, ready, "Drafting needs a language model that reads pictures", &format!("/c/{id}/persona"));
     let saved: Option<Value> =
         std::fs::read(project.layout().persona()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let unfinished = app.draft(id);
@@ -764,7 +811,7 @@ pub fn talk(app: &App, id: &str, project: &ProjectDir, stamped: Option<Stage>) -
         )));
         return bench(app, id, project, None, stamped, &format!("Talk to {name}"), &sheet, &[]);
     }
-    sheet.push_str(&llm_slip(&settings, &ready, "Talking needs a language model"));
+    sheet.push_str(&llm_slip(app, &ready, "Talking needs a language model", &format!("/c/{id}/talk")));
     let can_reply = ready.llm_ready(&settings);
     if !ready.has_voice(settings.voice_base()) {
         sheet.push_str(&slip(&format!(
@@ -971,8 +1018,11 @@ pub fn setup(app: &App, saved: Option<&str>, problem: Option<&str>) -> String {
 
     // The language model.
     let llm_ok = ready.llm_ready(&settings);
+    let is_local = settings.llm.is_local();
+    let local_status = app.local.status();
     let llm_state = match &ready.llm {
-        None => "No language model server is chosen.".to_owned(),
+        _ if is_local => local_span(&local_status),
+        None => "No language model is chosen yet.".to_owned(),
         Some(Err(why)) => format!("The server at {} does not answer: {}.", esc(&settings.llm.base_url), esc(why)),
         Some(Ok(models)) if llm_ok => {
             let others = match models.len().saturating_sub(1) {
@@ -995,7 +1045,7 @@ pub fn setup(app: &App, saved: Option<&str>, problem: Option<&str>) -> String {
         .map(|s| format!("<option value=\"{}\">{}</option>", esc(&s.base_url), esc(&s.name)))
         .collect();
     let chosen_models: Vec<String> = match &ready.llm {
-        Some(Ok(models)) => models.clone(),
+        Some(Ok(models)) if !is_local => models.clone(),
         _ => ready
             .servers
             .iter()
@@ -1017,7 +1067,7 @@ pub fn setup(app: &App, saved: Option<&str>, problem: Option<&str>) -> String {
         .iter()
         .map(|model| format!("<button type=\"button\" class=\"pick\">{}</button>", esc(model)))
         .collect();
-    let found = if ready.servers.is_empty() && llm_ok {
+    let found = if ready.servers.is_empty() && llm_ok && !is_local {
         // The chosen server is elsewhere and answers: nothing to start.
         String::new()
     } else if ready.servers.is_empty() {
@@ -1048,21 +1098,83 @@ pub fn setup(app: &App, saved: Option<&str>, problem: Option<&str>) -> String {
             esc(key_name)
         )
     };
+    // The model the app runs itself.
+    let suggested_options: String =
+        local::SUGGESTED.iter().map(|(name, size)| format!("<option value=\"{name}\" label=\"{size}\">")).collect();
+    let suggested_picks: String = local::SUGGESTED
+        .iter()
+        .map(|(name, size)| format!("<span><button type=\"button\" class=\"pick\">{name}</button> {size}</span>"))
+        .collect();
+    let llama_state = match &ready.llama {
+        Ok(_) => String::new(),
+        Err(why) => format!(
+            "<p class=\"hint lack\">{}. It is part of llama.cpp: unpack a release from \
+             <code>https://github.com/ggml-org/llama.cpp/releases</code> (or <code>brew install llama.cpp</code>), \
+             then write here where <code>llama-server</code> is.</p>",
+            esc(&why.replacen("llama-server", "The program llama-server", 1))
+        ),
+    };
+    let local_buttons = match &local_status {
+        _ if !is_local => "",
+        local::Status::Starting { .. } | local::Status::Ready { .. } => {
+            "<button class=\"quiet\" formaction=\"/setup/local-stop\">Stop the model</button>"
+        }
+        _ if ready.llama.is_ok() => {
+            "<button class=\"quiet\" formaction=\"/setup/local-start\">Start the model</button>"
+        }
+        _ => "",
+    };
+    // A new user, with no server chosen or found: a model run here, with
+    // the model to start with and the program found already written in.
+    let offer_local = is_local || (settings.llm.source.trim().is_empty() && settings.llm.base_url.trim().is_empty());
+    let checked = |local: bool| if local == offer_local { " checked" } else { "" };
+    let local_model = match settings.llm.local_model.trim() {
+        "" => local::SUGGESTED[0].0.to_owned(),
+        chosen => chosen.to_owned(),
+    };
+    let llama_path = match (settings.llm.llama_server.trim(), &ready.llama) {
+        ("", Ok(program)) => program.path.display().to_string(),
+        (written, _) => written.to_owned(),
+    };
     let llm_form = format!(
         "<form method=\"post\" action=\"/setup/llm\" class=\"stack\" data-llm>\
+         <fieldset class=\"source\"><legend>Where the model runs</legend>\
+         <label><input type=\"radio\" name=\"source\" value=\"local\"{local_checked}> On this computer \
+         <small>a model from Hugging Face, which the app downloads and runs</small></label>\
+         <label><input type=\"radio\" name=\"source\" value=\"api\"{api_checked}> On a server \
+         <small>Ollama, LM Studio and the like, or an online service with a key</small></label></fieldset>\n\
+         <div class=\"when-local\">\
+         <p class=\"field\"><label for=\"local-model\">Model <small>one that reads pictures, in GGUF form: its name on Hugging Face, or the path of a .gguf file</small></label>\
+         <input id=\"local-model\" name=\"local_model\" value=\"{local_model}\" list=\"hf-models\" placeholder=\"{first}\" autocomplete=\"off\">\
+         <datalist id=\"hf-models\">{suggested_options}</datalist>\
+         <span class=\"picks\" data-hf data-fills=\"local-model\" aria-live=\"polite\">{suggested_picks}</span></p>\
+         <p class=\"field\"><label for=\"llama-server\">llama-server <small>the program that runs the model</small></label>\
+         <input id=\"llama-server\" name=\"llama_server\" value=\"{llama}\" placeholder=\"where llama-server is\"></p>\
+         {llama_state}\
+         <p class=\"hint\">Saving starts the model. A first start downloads it (several GB); it is stopped while the picture is split or a voice is designed, and started again when it is needed.</p>\
+         </div>\n\
+         <div class=\"when-api\">\
          <p class=\"field\"><label for=\"llm-url\">Server address</label>\
          <input id=\"llm-url\" name=\"base_url\" value=\"{url}\" list=\"llm-servers\" placeholder=\"http://127.0.0.1:11434/v1\">\
          <datalist id=\"llm-servers\">{servers}</datalist></p>\
          <p class=\"field\"><label for=\"llm-model\">Model <small>one that reads pictures</small></label>\
          <input id=\"llm-model\" name=\"model\" value=\"{model}\" list=\"llm-models\" placeholder=\"qwen2.5vl:7b\" autocomplete=\"off\">\
          <datalist id=\"llm-models\">{model_options}</datalist>\
-         <span class=\"picks\" data-models aria-live=\"polite\">{model_picks}</span></p>\
+         <span class=\"picks\" data-models data-fills=\"llm-model\" aria-live=\"polite\">{model_picks}</span></p>\
          <p class=\"field\"><label for=\"llm-key\">API key <small>only for online servers</small></label>\
          <input id=\"llm-key\" name=\"api_key\" type=\"password\" autocomplete=\"off\" placeholder=\"{key_hint}\"></p>\
          <p class=\"field\"><label for=\"llm-key-env\">Key's variable <small>the name the key is saved under, or of a variable that already holds it</small></label>\
          <input id=\"llm-key-env\" name=\"api_key_env\" value=\"{key}\" placeholder=\"{default_name}\" autocomplete=\"off\"></p>\
-         <button>Save</button>\n{key_state}</form>\n{found}\n\
-         <p class=\"hint\">The model drafts the persona from the picture and writes the replies when you talk. A key you paste is saved on this computer only{keys_place}, and is sent only to the server above.</p>\n",
+         {key_state}{found}\
+         <p class=\"hint\">A key you paste is saved on this computer only{keys_place}, and is sent only to the server above.</p>\
+         </div>\n\
+         <p class=\"actions\"><button>Save</button> {local_buttons}</p></form>\n\
+         <p class=\"hint\">The model drafts the persona from the picture and writes the replies when you talk.</p>\n",
+        local_checked = checked(true),
+        api_checked = checked(false),
+        local_model = esc(&local_model),
+        first = local::SUGGESTED[0].0,
+        llama = esc(&llama_path),
         url = esc(&settings.llm.base_url),
         model = esc(&settings.llm.model),
         key = esc(&settings.llm.api_key_env),

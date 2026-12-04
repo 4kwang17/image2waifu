@@ -5222,6 +5222,7 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
+ "ureq",
  "vts-layers",
  "vts-live",
  "vts-model",

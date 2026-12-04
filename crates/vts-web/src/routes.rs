@@ -17,7 +17,7 @@ use crate::guard::Guard;
 use crate::http::{Form, Handler, Method, Request, Response, part};
 use crate::stages::{self, Drafted, VoiceRequest};
 use crate::talk::TalkSetup;
-use crate::{card_form, detect, pages, settings};
+use crate::{card_form, detect, local, pages, settings};
 
 /// The handler a server runs with.
 pub fn handler(app: Arc<App>) -> Handler {
@@ -62,6 +62,10 @@ fn route(app: &Arc<App>, request: &Request) -> Response {
         ["setup"] if get => Response::html(pages::setup(app, request.query("saved"), None)),
         ["setup", what] if post => setup(app, request, what),
         ["job"] if get => job(app),
+        ["local"] if get => {
+            let status = app.local.status();
+            Response::json(&json!({"state": status.word(), "text": pages::local_line(&status)}))
+        }
         ["job", "stop"] if post => {
             app.jobs.stop();
             Response::see(local(request.form().text("back")))
@@ -222,6 +226,41 @@ fn setup(app: &App, request: &Request, what: &str) -> Response {
             app.update_settings(|s| s.seethrough_dir = dir)
         }
         "models" => return models(app, &form),
+        "hf-models" => return hf_models(form.text("q")),
+        "local-start" | "local-stop" => {
+            if what == "local-stop" {
+                app.local.stop();
+            } else if let Err(why) = app.start_local() {
+                return setup_problem(app, &format!("The model was not started: {why}."));
+            }
+            // Back to the page that asked, which is one of the app's own.
+            let back = form.text("back");
+            let own = back.starts_with('/') && !back.starts_with("//") && !back.contains('\\');
+            return Response::see(if own { back } else { "/setup#llm" });
+        }
+        "llm" if form.text("source") == "local" => {
+            let (model, program) = (form.text("local_model"), form.text("llama_server"));
+            if let Err(why) = local::Model::parse(model) {
+                return setup_problem(app, &format!("Not saved: {why}."));
+            }
+            let mut asked = app.settings();
+            asked.llm.llama_server = program.to_owned();
+            if !program.is_empty()
+                && let Err(why) = detect::llama_server(&asked)
+            {
+                return setup_problem(app, &format!("Not saved: {why}."));
+            }
+            let saved = app.update_settings(|s| {
+                s.llm.source = "local".to_owned();
+                s.llm.local_model = model.to_owned();
+                s.llm.llama_server = program.to_owned();
+            });
+            // Without llama-server the page says how to get it.
+            if saved.is_ok() {
+                let _ = app.start_local();
+            }
+            saved
+        }
         "llm" => {
             let (url, model) = (form.text("base_url"), form.text("model"));
             let (key, name) = (form.text("api_key"), form.text("api_key_env"));
@@ -262,7 +301,9 @@ fn setup(app: &App, request: &Request, what: &str) -> Response {
             if let Err(error) = kept {
                 return setup_problem(app, &format!("Not saved: {error:#}."));
             }
+            app.local.stop();
             app.update_settings(|s| {
+                s.llm.source = "api".to_owned();
                 // Another server: its models are not this one's.
                 let moved = s.llm.base_url != url;
                 s.llm.base_url = url.to_owned();
@@ -339,6 +380,42 @@ fn models(app: &App, form: &Form) -> Response {
     }
 }
 
+/// GGUF models on Hugging Face whose names match `query`, the most
+/// downloaded first, for the local model's field to complete from.
+fn hf_models(query: &str) -> Response {
+    if query.len() < 2 || query.len() > 96 {
+        return Response::json(&json!({"models": []}));
+    }
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(8))).build().into();
+    let found = agent
+        .get("https://huggingface.co/api/models")
+        .query("search", query)
+        .query("filter", "gguf")
+        .query("sort", "downloads")
+        .query("direction", "-1")
+        .query("limit", "12")
+        .call()
+        .map_err(|e| e.to_string())
+        .and_then(|mut answer| answer.body_mut().read_to_string().map_err(|e| e.to_string()))
+        .and_then(|body| serde_json::from_str::<Vec<serde_json::Value>>(&body).map_err(|e| e.to_string()));
+    match found {
+        Ok(list) => {
+            let models: Vec<serde_json::Value> = list
+                .iter()
+                .filter_map(|model| {
+                    let id = model.get("id")?.as_str()?;
+                    local::Model::parse(id).ok()?;
+                    let reads = model.get("pipeline_tag").and_then(|t| t.as_str()) == Some("image-text-to-text");
+                    Some(json!({"id": id, "reads": reads || detect::looks_like_vision(id)}))
+                })
+                .collect();
+            Response::json(&json!({"models": models}))
+        }
+        Err(why) => json_error(502, &format!("Hugging Face did not answer: {why}")),
+    }
+}
+
 fn setup_problem(app: &App, problem: &str) -> Response {
     let mut response = Response::html(pages::setup(app, None, Some(problem)));
     response.status = 400;
@@ -408,8 +485,9 @@ fn character(app: &Arc<App>, request: &Request, id: &str, root: &Path, rest: &[&
                 app.jobs.report(id, "Rewrite a part", false, "Write what to change first.");
                 return Response::see(&format!("/c/{id}/persona"));
             }
-            let (root, llm) = (root.to_owned(), app.llm());
-            start(app, id, Stage::Persona, "Rewrite a part of the persona", move |_, progress| {
+            let root = root.to_owned();
+            start(app, id, Stage::Persona, "Rewrite a part of the persona", move |app, progress| {
+                let llm = app.llm_when_ready(progress)?;
                 stages::refine(&root, &path, &feedback, &llm, progress)
             })
         }
@@ -500,6 +578,7 @@ fn split(app: &Arc<App>, id: &str, root: &Path) -> Response {
         app.talks.end_all();
         stages::unload_voice(&app.voice);
         app.talks.unload_ears();
+        app.local.stop();
         stages::split(&root, &seethrough, progress)
     })
 }
@@ -525,8 +604,9 @@ fn draft(app: &Arc<App>, request: &Request, id: &str, root: &Path, project: &Pro
         }
         vibe => DraftHints { vibe, ..hints },
     };
-    let (root, llm, character) = (root.to_owned(), app.llm(), id.to_owned());
+    let (root, character) = (root.to_owned(), id.to_owned());
     start(app, id, Stage::Persona, "Draft the persona", move |app, progress| {
+        let llm = app.llm_when_ready(progress)?;
         match stages::draft(&root, hints, &llm, progress)? {
             Drafted::Saved(message) => {
                 app.set_draft(&character, None);
@@ -596,6 +676,7 @@ fn design(app: &Arc<App>, request: &Request, id: &str, root: &Path) -> Response 
     start(app, id, Stage::Voice, "Design the voice", move |app, progress| {
         // The design model needs the room a conversation's voice takes.
         app.talks.end_all();
+        app.local.stop();
         let message = stages::design_voice(&root, &voice, &app.voice, progress)?;
         app.clear_takes(&character);
         Ok(message)
@@ -915,6 +996,59 @@ mod tests {
         // The models of an address being typed: nothing answers there.
         assert_eq!(post(&app, "/setup/models", "base_url=ftp%3A%2F%2Fx").status, 400);
         assert_eq!(post(&app, "/setup/models", "base_url=http%3A%2F%2F127.0.0.1%3A9%2Fv1").status, 502);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_model_run_here_is_saved_started_and_stopped_from_setup() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (app, scratch) = app("setup-local");
+        let page = get(&app, "/setup").body_text();
+        assert!(page.contains("value=\"api\" checked"), "a server is chosen: {page}");
+        assert!(page.contains("name=\"local_model\" value=\"Qwen/Qwen3-VL-8B-Instruct-GGUF\""), "{page}");
+        app.update_settings(|s| s.llm.base_url.clear()).unwrap();
+        assert!(get(&app, "/setup").body_text().contains("value=\"local\" checked"), "nothing chosen yet");
+        app.update_settings(|s| s.llm.base_url = "http://127.0.0.1:9/v1".into()).unwrap();
+        assert_eq!(post(&app, "/setup/llm", "source=local&local_model=not+a+model").status, 400);
+        assert_eq!(post(&app, "/setup/llm", "source=local&local_model=a%2Fb&llama_server=%2Fno%2Fsuch").status, 400);
+        assert!(!app.settings().llm.is_local());
+
+        // A stand-in for llama-server that never gets ready.
+        let program = scratch.0.join("llama-server");
+        std::fs::write(&program, "#!/bin/sh\necho \"downloading $2\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let body = format!(
+            "source=local&local_model=a%2Fb&llama_server={}",
+            crate::http::encode(&program.display().to_string())
+        );
+        assert_eq!(post(&app, "/setup/llm", &body).status, 303);
+        let llm = app.settings().llm;
+        assert_eq!(
+            (llm.source.as_str(), llm.local_model.as_str(), llm.base_url.as_str()),
+            ("local", "a/b", "http://127.0.0.1:9/v1")
+        );
+        assert_eq!(app.local.status().word(), "starting");
+        assert!(app.llm().base_url.is_empty(), "nowhere to ask until it is ready");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !get(&app, "/local").body_text().contains("downloading a/b") && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let status = get(&app, "/local").body_text();
+        assert!(status.contains("\"state\":\"starting\"") && status.contains("downloading a/b"), "{status}");
+        let page = get(&app, "/setup").body_text();
+        assert!(page.contains("value=\"local\" checked") && page.contains("data-local=\"starting\""), "{page}");
+        assert!(page.contains("Stop the model") && !page.contains("setup-row approved\" id=\"llm\""), "{page}");
+
+        let back = post(&app, "/setup/local-stop", "back=%2F%2Fevil.example");
+        assert_eq!(back.get_header("location"), Some("/setup#llm"), "only the app's own pages");
+        assert_eq!(app.local.status().word(), "stopped");
+        let back = post(&app, "/setup/local-start", "back=%2Fc%2Fab%2Fpersona");
+        assert_eq!(back.get_header("location"), Some("/c/ab/persona"));
+        assert_eq!(app.local.status().word(), "starting");
+        // Choosing a server again stops the model the app ran.
+        assert_eq!(post(&app, "/setup/llm", "source=api&base_url=http%3A%2F%2F127.0.0.1%3A9%2Fv1&model=m").status, 303);
+        assert_eq!((app.local.status().word(), app.settings().llm.is_local()), ("stopped", false));
+        assert_eq!(app.settings().llm.local_model, "a/b", "kept for the next time");
     }
 
     #[test]

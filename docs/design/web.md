@@ -20,8 +20,10 @@ What it adds over the desktop wizard is for a first-time user:
 - **Setup** looks at the machine and says in plain words what each step
   still needs (the layer splitter, a language model server, the voice and
   speech recognition models, the GPU build) and how to get it;
-- a language model server that answers on a usual local port (Ollama,
-  LM Studio, llama.cpp, vLLM) is found and chosen without being asked;
+- the language model is either one from Hugging Face that the app
+  downloads and runs itself, or a server: one that answers on a usual
+  local port (Ollama, LM Studio, llama.cpp, vLLM) is found and chosen
+  without being asked;
 - talking works in the browser, which the web player alone does not do.
 
 ```
@@ -56,7 +58,8 @@ Approving the layers starts the rig by itself.
 Pages are HTML written by the server (`pages.rs`, `card_form.rs`), with
 five small scripts: `app.js` (follow a running job), `rig.js` (try the
 rig), `talk.js` and `mic.js` (the conversation), `setup.js` (complete the
-model's name). Everything works with
+model's name). While a model the app runs is starting, `app.js` follows
+it. Everything works with
 scripts off except following a job without reloading, trying the rig and
 talking.
 
@@ -183,6 +186,38 @@ changes, and fills in a model that reads pictures when the field is empty.
 The typed key goes to the typed address; the saved key only to the server
 it was saved for.
 
+### 5.1 A model run on this computer (`local.rs`)
+
+Setup's language model has two ways to run: **on this computer** or **on a
+server**. A new user, with no server chosen or found, is offered the first
+with the model to start with (`Qwen/Qwen3-VL-8B-Instruct-GGUF`) and the
+`llama-server` that was found already written in.
+
+The model is a Hugging Face repository of GGUF files (`owner/name`, or
+`owner/name:quant`), or the path of a `.gguf` file (the `mmproj…gguf`
+beside it is what reads pictures). The field completes from a short list
+of models that read pictures and from Hugging Face's search
+(`POST /setup/hf-models`, which asks `huggingface.co/api/models` for GGUF
+models matching what is typed; nothing else is sent).
+
+The app runs llama.cpp's `llama-server` itself: `-hf <repo>` (the server
+downloads the model on its first start) or `-m <file>`, `--alias`,
+`-ngl 99 -c 8192 --jinja`, on a free port of the loopback address. It is
+started directly, never through a shell, in the app's own process group,
+so stopping the app from its terminal stops the model. `llama-server` is
+the one named in Setup, one on the `PATH`, or one under `llama.cpp` or
+`tools/llama.cpp` in the home folder or beside a source checkout; a
+release's libraries (its folder, and a `cudart…` folder beside it) are put
+on the library path.
+
+Its state is stopped, starting (with the server's last line, as download
+progress), ready (it answers `/health`) or failed (with its last lines).
+Saving starts it; the persona and talk pages start it when it is stopped
+and no job runs, and follow it (`GET /local`, each second) until it is
+ready; a draft or a rewrite waits for it inside its job. The layer split
+and the voice design stop it first: they need the graphics card's memory.
+Choosing a server stops it.
+
 ## 6. Talking (`talk.rs`, `talk.js`)
 
 The conversation is `vts-live` (`docs/design/live.md`) with the browser as
@@ -254,8 +289,11 @@ and `vts talk`, which were), and the microphone in a person's hands.
 
 ## 9. Deferred
 
-- Downloading missing checkpoints, and installing See-through, from Setup
-  (it shows the commands for now).
+- Downloading missing checkpoints, and installing See-through and
+  llama.cpp, from Setup (it shows the commands for now).
+- The local model with the real `llama-server` was not run by the tests
+  or the browser check (a stand-in program was): a first real start is
+  still to be watched.
 - Always-listening in the browser (hold-to-speak only); choosing the
   microphone; echo while the character speaks without headphones.
 - Layer editing in the page; several voice candidates side by side.
