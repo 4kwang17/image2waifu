@@ -14,8 +14,8 @@ default = []
 # Voices (and Whisper, when asked) on an NVIDIA GPU (building needs the CUDA
 # toolkit's nvcc) or on an Apple GPU; without either they run on the CPU
 # (docs/design/voice.md, GPU; docs/design/stt.md).
-cuda = ["vts-voice/cuda", "vts-stt/cuda", "vts-live/cuda"]
-metal = ["vts-voice/metal", "vts-stt/metal", "vts-live/metal"]
+cuda = ["vts-voice/cuda", "vts-stt/cuda", "vts-live/cuda", "vts-web/cuda"]
+metal = ["vts-voice/metal", "vts-stt/metal", "vts-live/metal", "vts-web/metal"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -35,6 +35,8 @@ vts-rig.workspace = true
 # `vts listen`: Whisper and the microphone.
 vts-stt.workspace = true
 vts-voice.workspace = true
+# `vts serve`: the app in the browser.
+vts-web.workspace = true
 
 [lints]
 workspace = true

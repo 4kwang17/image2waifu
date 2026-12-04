@@ -1,0 +1,871 @@
+//! Which request does what. Reading is `GET`; everything that changes
+//! something is a `POST` from one of the app's own pages (the guard checks
+//! where it comes from), answered with a redirect to the page that shows
+//! the result. A character is named by its id, never by a path.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::json;
+use vts_persona::{DraftHints, Language};
+use vts_project::{ProjectDir, Stage, Status};
+
+use crate::app::{App, Unfinished};
+use crate::guard::Guard;
+use crate::http::{Handler, Method, Request, Response, part};
+use crate::stages::{self, Drafted, VoiceRequest};
+use crate::talk::TalkSetup;
+use crate::{card_form, pages};
+
+/// The handler a server runs with.
+pub fn handler(app: Arc<App>) -> Handler {
+    Arc::new(move |request| handle(&app, &request))
+}
+
+/// Answers `request`: refused unless it comes from the app's own pages,
+/// and sent with the headers that keep the pages to themselves.
+pub fn handle(app: &Arc<App>, request: &Request) -> Response {
+    if let Err(refused) = app.guard.check(request) {
+        return Guard::seal(refused, false);
+    }
+    let player = request.segments().first() == Some(&"player");
+    Guard::seal(route(app, request), player)
+}
+
+fn not_found() -> Response {
+    let mut response = Response::html(pages::problem("Not found", "There is no such page."));
+    response.status = 404;
+    response
+}
+
+fn bad(message: &str) -> Response {
+    let mut response = Response::html(pages::problem("That did not work", message));
+    response.status = 400;
+    response
+}
+
+fn json_error(status: u16, message: &str) -> Response {
+    let mut response = Response::json(&json!({"error": message}));
+    response.status = status;
+    response
+}
+
+fn route(app: &Arc<App>, request: &Request) -> Response {
+    let segments = request.segments();
+    let get = matches!(request.method, Method::Get | Method::Head);
+    let post = request.method == Method::Post;
+    match segments.as_slice() {
+        [] if get => Response::html(pages::home(app, None)),
+        ["characters"] if post => create(app, request),
+        ["setup"] if get => Response::html(pages::setup(app, request.query("saved"), None)),
+        ["setup", what] if post => setup(app, request, what),
+        ["job"] if get => job(app),
+        ["job", "stop"] if post => {
+            app.jobs.stop();
+            Response::see(local(request.form().text("back")))
+        }
+        ["static", name] if get => asset(name),
+        ["player", rest @ ..] if get => player_file(app, rest),
+        ["c", id, rest @ ..] => match app.library().find(id) {
+            Some(root) => character(app, request, id, &root, rest),
+            None => not_found(),
+        },
+        _ => not_found(),
+    }
+}
+
+/// `path` if it is a path on this site, else the home page.
+fn local(path: &str) -> &str {
+    let safe = path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains(['\\', '\r', '\n'])
+        && !path.chars().any(char::is_control);
+    if safe { path } else { "/" }
+}
+
+fn job(app: &App) -> Response {
+    let running = app.jobs.running().map(|r| {
+        json!({"character": r.character, "label": r.label, "line": r.line, "seconds": r.seconds, "stopping": r.stopping})
+    });
+    Response::json(&json!({"running": running, "finished": app.jobs.finished()}))
+}
+
+fn asset(name: &str) -> Response {
+    let (kind, body): (&str, &str) = match name {
+        "app.css" => ("text/css; charset=utf-8", include_str!("../assets/app.css")),
+        "app.js" => ("text/javascript; charset=utf-8", include_str!("../assets/app.js")),
+        "rig.js" => ("text/javascript; charset=utf-8", include_str!("../assets/rig.js")),
+        "talk.js" => ("text/javascript; charset=utf-8", include_str!("../assets/talk.js")),
+        "mic.js" => ("text/javascript; charset=utf-8", include_str!("../assets/mic.js")),
+        _ => return not_found(),
+    };
+    Response::new(200, kind, body)
+}
+
+fn content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        Some("wasm") => "application/wasm",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
+        Some("wav") => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The file at `path`, or 404.
+fn file(path: &Path) -> Response {
+    match std::fs::read(path) {
+        Ok(bytes) => Response::new(200, content_type(path), bytes),
+        Err(_) => not_found(),
+    }
+}
+
+/// A layer as a small picture of the part it holds: the canvas is the
+/// whole character's, and an eye is a speck on it.
+fn cel(path: &Path) -> Response {
+    let Ok(layer) = image::open(path) else {
+        return not_found();
+    };
+    let layer = layer.to_rgba8();
+    let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, pixel) in layer.enumerate_pixels() {
+        if pixel[3] > 8 {
+            (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x), bottom.max(y));
+        }
+    }
+    let part = if left > right {
+        image::DynamicImage::ImageRgba8(layer)
+    } else {
+        let margin = ((right - left).max(bottom - top) / 12).max(4);
+        let (x, y) = (left.saturating_sub(margin), top.saturating_sub(margin));
+        let width = (right + margin + 1).min(layer.width()) - x;
+        let height = (bottom + margin + 1).min(layer.height()) - y;
+        image::DynamicImage::ImageRgba8(image::imageops::crop_imm(&layer, x, y, width, height).to_image())
+    };
+    let small = if part.width().max(part.height()) > 320 { part.thumbnail(320, 320) } else { part };
+    let mut bytes = Vec::new();
+    match small.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png) {
+        Ok(()) => Response::new(200, "image/png", bytes),
+        Err(_) => not_found(),
+    }
+}
+
+/// A file of the player. The request's segments are never `..` or hold a
+/// separator (`http`), so they only name files under the player's folder.
+fn player_file(app: &App, rest: &[&str]) -> Response {
+    let Some(dir) = &app.player else {
+        return not_found();
+    };
+    if rest.is_empty() {
+        return not_found();
+    }
+    let path = rest.iter().fold(dir.clone(), |path, segment| path.join(segment));
+    if path.is_file() { file(&path) } else { not_found() }
+}
+
+/// Makes a character from the home page's form and takes its picture.
+fn create(app: &App, request: &Request) -> Response {
+    let Some(parts) = request.multipart() else {
+        return bad("The form did not arrive whole. Try again.");
+    };
+    let name = part(&parts, "name").map(|p| p.text()).unwrap_or_default();
+    let Some(picture) = part(&parts, "picture").filter(|p| !p.bytes.is_empty()) else {
+        return home_problem(app, "Choose a picture for the character.");
+    };
+    // Checked before a folder is made for it.
+    if image::load_from_memory(&picture.bytes).is_err() {
+        return home_problem(app, "That file is not a picture the app reads. Use a PNG, JPEG or WebP.");
+    }
+    let library = app.library();
+    let root = match library.create(&name) {
+        Ok(root) => root,
+        Err(error) => return home_problem(app, &format!("The character was not made: {error:#}.")),
+    };
+    let file_name = picture.file_name.as_deref().unwrap_or("picture");
+    if let Err(error) = stages::set_picture(&root, file_name, &picture.bytes) {
+        return home_problem(app, &format!("The character was made, but its picture was not taken: {error:#}."));
+    }
+    Response::see(&format!("/c/{}/picture", crate::library::id_of(&root)))
+}
+
+fn home_problem(app: &App, problem: &str) -> Response {
+    let mut response = Response::html(pages::home(app, Some(problem)));
+    response.status = 400;
+    response
+}
+
+fn setup(app: &App, request: &Request, what: &str) -> Response {
+    let form = request.form();
+    let path = |name: &str| Some(form.text(name)).filter(|t| !t.is_empty()).map(PathBuf::from);
+    let saved = match what {
+        "look" => {
+            app.readiness(true);
+            return Response::see("/setup");
+        }
+        "layers" => {
+            let dir = path("seethrough_dir");
+            if let Some(dir) = &dir
+                && let Err(why) = stages::SeeThrough::at(dir)
+            {
+                return setup_problem(app, &format!("Not saved: {why}."));
+            }
+            app.update_settings(|s| s.seethrough_dir = dir)
+        }
+        "llm" => {
+            let (url, model, key) = (form.text("base_url"), form.text("model"), form.text("api_key_env"));
+            if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
+                return setup_problem(app, "Not saved: the server address starts with http:// or https://.");
+            }
+            if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return setup_problem(
+                    app,
+                    "Not saved: write the name of the environment variable that holds the key, not the key itself.",
+                );
+            }
+            app.update_settings(|s| {
+                // Another server: its models are not this one's.
+                let moved = s.llm.base_url != url;
+                s.llm.base_url = url.to_owned();
+                s.llm.model = if moved && model == s.llm.model { String::new() } else { model.to_owned() };
+                s.llm.api_key_env = key.to_owned();
+            })
+        }
+        "voice" => {
+            let (base, device) = (form.text("voice_base"), form.text("voice_device"));
+            if !matches!(base, "0.6b" | "1.7b") || !matches!(device, "auto" | "cpu" | "gpu") {
+                return setup_problem(app, "Not saved: choose one of the listed options.");
+            }
+            stages::unload_voice(&app.voice);
+            app.update_settings(|s| {
+                s.voice_base = base.to_owned();
+                s.voice_device = device.to_owned();
+            })
+        }
+        "characters" => {
+            let Some(dir) = path("characters_dir") else {
+                return setup_problem(app, "Not saved: write the folder to keep characters in.");
+            };
+            if !dir.is_absolute() {
+                return setup_problem(app, "Not saved: write the whole path of the folder, from the top.");
+            }
+            app.update_settings(|s| s.characters_dir = Some(dir))
+        }
+        "open" => {
+            let Some(dir) = path("folder") else {
+                return setup_problem(app, "Write the folder of the character to open.");
+            };
+            if !ProjectDir::is_project(&dir) {
+                return setup_problem(
+                    app,
+                    &format!("{} is not a character's folder (it has no project.json).", dir.display()),
+                );
+            }
+            let dir = std::path::absolute(&dir).unwrap_or(dir);
+            let id = crate::library::id_of(&dir);
+            return match app.update_settings(|s| {
+                if !s.other_characters.contains(&dir) {
+                    s.other_characters.push(dir.clone());
+                }
+            }) {
+                Ok(()) => Response::see(&format!("/c/{id}")),
+                Err(error) => setup_problem(app, &format!("Not saved: {error:#}.")),
+            };
+        }
+        _ => return not_found(),
+    };
+    match saved {
+        Ok(()) => {
+            app.readiness(true);
+            Response::see(&format!("/setup?saved=Saved#{}", if what == "characters" { "characters" } else { what }))
+        }
+        Err(error) => setup_problem(app, &format!("Not saved: {error:#}.")),
+    }
+}
+
+fn setup_problem(app: &App, problem: &str) -> Response {
+    let mut response = Response::html(pages::setup(app, None, Some(problem)));
+    response.status = 400;
+    response
+}
+
+/// Where a character's page goes next: its first step not approved, or
+/// talking.
+fn next_page(id: &str, project: &ProjectDir) -> String {
+    match project.project().next_stage() {
+        Some(stage) => format!("/c/{id}/{}", stage.name()),
+        None => format!("/c/{id}/talk"),
+    }
+}
+
+fn character(app: &Arc<App>, request: &Request, id: &str, root: &Path, rest: &[&str]) -> Response {
+    let get = matches!(request.method, Method::Get | Method::Head);
+    let post = request.method == Method::Post;
+    let project = match stages::open(root) {
+        Ok(project) => project,
+        Err(error) => return bad(&format!("{error:#}")),
+    };
+    let stamped = request.query("stamped").and_then(|s| s.parse::<Stage>().ok());
+    match rest {
+        [] if get => Response::see(&next_page(id, &project)),
+        ["talk"] if get => Response::html(pages::talk(app, id, &project, stamped)),
+        // Opened by the talk page's script only: an address followed as a
+        // link starts no conversation.
+        ["talk", "events"] if get && request.header("sec-fetch-mode") != Some("navigate") => talk_events(app, id, root),
+        ["talk", action] if post => talk_action(app, request, id, action),
+        ["file", "picture"] if get => match project.picture_path() {
+            Some(path) => file(&path),
+            None => not_found(),
+        },
+        ["file", "preview.png"] if get => file(&project.layout().layer_preview()),
+        ["file", "voice.wav"] if get => file(&project.layout().voice_clip()),
+        ["file", "layer", name] if get && name.ends_with(".png") => file(&project.layout().layers_dir().join(name)),
+        ["file", "cel", name] if get && name.ends_with(".png") => cel(&project.layout().layers_dir().join(name)),
+        ["model.vts.json"] if get => file(&project.layout().model()),
+        ["take", name] if get => {
+            let index = name.strip_suffix(".wav").and_then(|n| n.parse::<usize>().ok());
+            match index.and_then(|i| app.takes(id).get(i).cloned()) {
+                Some(take) => Response::new(200, "audio/wav", take.wav.clone()),
+                None => not_found(),
+            }
+        }
+        ["picture"] if post => replace_picture(app, request, id, root),
+        [stage, "approve"] if post => match stage.parse::<Stage>() {
+            Ok(stage) => approve(app, id, root, stage),
+            Err(_) => not_found(),
+        },
+        ["layers", "split"] if post => split(app, id, root),
+        ["layers", "import"] if post => {
+            let folder = PathBuf::from(request.form().text("folder"));
+            let root = root.to_owned();
+            start(app, id, Stage::Layers, "Import the layers", move |_, progress| {
+                stages::import(&root, &folder, progress)
+            })
+        }
+        ["rig", "run"] if post => start_rig(app, id, root),
+        ["persona", "draft"] if post => draft(app, request, id, root, &project),
+        ["persona", "save"] if post => save_card(app, request, id, root),
+        ["persona", "refine"] if post => {
+            let form = request.form();
+            let (path, feedback) = (form.text("path").to_owned(), form.text("feedback").to_owned());
+            if feedback.is_empty() {
+                app.jobs.report(id, "Rewrite a part", false, "Write what to change first.");
+                return Response::see(&format!("/c/{id}/persona"));
+            }
+            let (root, llm) = (root.to_owned(), app.llm());
+            start(app, id, Stage::Persona, "Rewrite a part of the persona", move |_, progress| {
+                stages::refine(&root, &path, &feedback, &llm, progress)
+            })
+        }
+        ["voice", "design"] if post => design(app, request, id, root),
+        ["voice", "say"] if post => say(app, request, id, root),
+        [stage] if get => match stage.parse::<Stage>() {
+            Ok(stage) => Response::html(pages::stage(app, id, &project, stage, stamped)),
+            Err(_) => not_found(),
+        },
+        _ => not_found(),
+    }
+}
+
+/// Starts a job for `stage` of the character and goes to the stage's
+/// page, which shows it running (or why it did not start).
+fn start(
+    app: &Arc<App>,
+    id: &str,
+    stage: Stage,
+    label: &str,
+    work: impl FnOnce(&Arc<App>, &crate::jobs::Progress) -> anyhow::Result<String> + Send + 'static,
+) -> Response {
+    let shared = app.clone();
+    if let Err(busy) = app.jobs.start(id, label, move |progress| work(&shared, progress)) {
+        app.jobs.report(id, label, false, busy);
+    }
+    Response::see(&format!("/c/{id}/{}", stage.name()))
+}
+
+fn replace_picture(app: &App, request: &Request, id: &str, root: &Path) -> Response {
+    let back = Response::see(&format!("/c/{id}/picture"));
+    if app.jobs.running().is_some_and(|r| r.character == id) {
+        app.jobs.report(id, "Replace the picture", false, "Wait for the running step to finish, or stop it.");
+        return back;
+    }
+    let picture =
+        request.multipart().and_then(|parts| part(&parts, "picture").cloned()).filter(|p| !p.bytes.is_empty());
+    let Some(picture) = picture else {
+        app.jobs.report(id, "Replace the picture", false, "Choose a picture first.");
+        return back;
+    };
+    if let Err(error) = stages::set_picture(root, picture.file_name.as_deref().unwrap_or("picture"), &picture.bytes) {
+        app.jobs.report(id, "Replace the picture", false, format!("{error:#}"));
+    }
+    back
+}
+
+fn approve(app: &Arc<App>, id: &str, root: &Path, stage: Stage) -> Response {
+    let approved = stages::open(root).and_then(|mut project| {
+        project.approve(stage)?;
+        Ok(project)
+    });
+    let project = match approved {
+        Ok(project) => project,
+        Err(error) => {
+            app.jobs.report(id, &format!("Approve the {}", stage.label().to_lowercase()), false, format!("{error:#}"));
+            return Response::see(&format!("/c/{id}/{}", stage.name()));
+        }
+    };
+    // Approved layers are rigged at once: it takes no choice and under a
+    // minute.
+    if stage == Stage::Layers
+        && project.project().status(Stage::Rig) != Status::Approved
+        && app.jobs.running().is_none()
+    {
+        let _ = start_rig(app, id, root);
+        return Response::see(&format!("/c/{id}/rig?stamped=layers"));
+    }
+    Response::see(&format!("{}?stamped={}", next_page(id, &project), stage.name()))
+}
+
+fn start_rig(app: &Arc<App>, id: &str, root: &Path) -> Response {
+    let root = root.to_owned();
+    start(app, id, Stage::Rig, "Rig the layers", move |_, progress| stages::rig(&root, progress))
+}
+
+fn split(app: &Arc<App>, id: &str, root: &Path) -> Response {
+    let seethrough = match &app.readiness(true).seethrough {
+        Ok(found) => found.clone(),
+        Err(why) => {
+            app.jobs.report(id, "Split into layers", false, format!("See-through is not set up: {why}"));
+            return Response::see(&format!("/c/{id}/layers"));
+        }
+    };
+    let root = root.to_owned();
+    start(app, id, Stage::Layers, "Split the picture into layers", move |app, progress| {
+        // The split needs the graphics card's memory to itself.
+        app.talks.end_all();
+        stages::unload_voice(&app.voice);
+        app.talks.unload_ears();
+        stages::split(&root, &seethrough, progress)
+    })
+}
+
+fn draft(app: &Arc<App>, request: &Request, id: &str, root: &Path, project: &ProjectDir) -> Response {
+    let form = request.form();
+    let text = Some(form.text("vibe").to_owned()).filter(|t| !t.is_empty());
+    let hints = DraftHints {
+        name: Some(form.text("name").to_owned()).filter(|n| !n.is_empty()),
+        vibe: None,
+        language: Language::parse(form.text("language")),
+    };
+    // On a card already drafted the text is feedback on it, which the
+    // draft reads from the project; on a first draft it is the hint.
+    let drafted = project.project().status(Stage::Persona) != Status::Pending;
+    let hints = match text {
+        Some(text) if drafted => {
+            if let Err(error) = stages::open(root).and_then(|mut p| Ok(p.feedback(Stage::Persona, &text)?)) {
+                app.jobs.report(id, "Draft the persona", false, format!("{error:#}"));
+                return Response::see(&format!("/c/{id}/persona"));
+            }
+            hints
+        }
+        vibe => DraftHints { vibe, ..hints },
+    };
+    let (root, llm, character) = (root.to_owned(), app.llm(), id.to_owned());
+    start(app, id, Stage::Persona, "Draft the persona", move |app, progress| {
+        match stages::draft(&root, hints, &llm, progress)? {
+            Drafted::Saved(message) => {
+                app.set_draft(&character, None);
+                Ok(message)
+            }
+            Drafted::Unfinished { value, issues } => {
+                let count = issues.len();
+                app.set_draft(&character, Some(Unfinished { value, issues }));
+                Ok(format!(
+                    "The model's card breaks {count} of the card's rules: fix the marked fields and save it, or draft again"
+                ))
+            }
+        }
+    })
+}
+
+fn save_card(app: &Arc<App>, request: &Request, id: &str, root: &Path) -> Response {
+    let form = request.form();
+    let value = card_form::value(&form);
+    let back = Response::see(&format!("/c/{id}/persona"));
+    match stages::save_card(root, &value) {
+        Ok(Ok(())) => {
+            app.set_draft(id, None);
+            if form.text("then") == "approve" {
+                return approve(app, id, root, Stage::Persona);
+            }
+            app.jobs.report(id, "Save the card", true, "Saved. Approve the persona when it reads right.");
+            back
+        }
+        Ok(Err(issues)) => {
+            // Kept as the user wrote it, to finish.
+            let count = issues.len();
+            app.set_draft(id, Some(Unfinished { value, issues }));
+            app.jobs.report(
+                id,
+                "Save the card",
+                false,
+                format!("The card breaks {count} of its rules; they are marked below."),
+            );
+            back
+        }
+        Err(error) => {
+            app.jobs.report(id, "Save the card", false, format!("{error:#}"));
+            back
+        }
+    }
+}
+
+fn design(app: &Arc<App>, request: &Request, id: &str, root: &Path) -> Response {
+    let form = request.form();
+    let settings = app.settings();
+    let feedback = form.text("feedback");
+    if !feedback.is_empty()
+        && let Err(error) = stages::open(root).and_then(|mut p| Ok(p.feedback(Stage::Voice, feedback)?))
+    {
+        app.jobs.report(id, "Design the voice", false, format!("{error:#}"));
+        return Response::see(&format!("/c/{id}/voice"));
+    }
+    let voice = VoiceRequest {
+        text: form.text("text").to_owned(),
+        language: Language::parse(form.text("language")),
+        seed: form.text("seed").parse().unwrap_or(1),
+        base: settings.voice_base(),
+        device: settings.voice_device(),
+    };
+    let (root, character) = (root.to_owned(), id.to_owned());
+    start(app, id, Stage::Voice, "Design the voice", move |app, progress| {
+        // The design model needs the room a conversation's voice takes.
+        app.talks.end_all();
+        let message = stages::design_voice(&root, &voice, &app.voice, progress)?;
+        app.clear_takes(&character);
+        Ok(message)
+    })
+}
+
+fn say(app: &Arc<App>, request: &Request, id: &str, root: &Path) -> Response {
+    let form = request.form();
+    let settings = app.settings();
+    let text = form.text("text").to_owned();
+    let language = Language::parse(form.text("language")).unwrap_or(Language::Korean);
+    let (root, character) = (root.to_owned(), id.to_owned());
+    start(app, id, Stage::Voice, "Say a line", move |app, progress| {
+        let take =
+            stages::say(&root, &text, language, settings.voice_base(), settings.voice_device(), &app.voice, progress)?;
+        let message = format!("Said it: {:.1} s of speech in {:.1} s", take.audio_seconds, take.seconds);
+        app.add_take(&character, take);
+        Ok(message)
+    })
+}
+
+/// The conversation's event stream: starts the conversation if it does
+/// not run, and plays it into the page until the page goes away.
+fn talk_events(app: &Arc<App>, id: &str, root: &Path) -> Response {
+    let settings = app.settings();
+    // The stage pages' voice model makes room for the conversation's.
+    stages::unload_voice(&app.voice);
+    let llm = app.llm().client(true).map(|client| Arc::new(client) as Arc<dyn vts_live::Llm>);
+    let voice = vts_live::VoiceSettings {
+        checkpoint: settings.voice_base(),
+        device: settings.voice_device(),
+        ..vts_live::VoiceSettings::default()
+    };
+    let started = app.talks.start(id, root, TalkSetup { llm, voice });
+    let app = app.clone();
+    let stream = Response::stream(
+        "text/event-stream",
+        Box::new(move |out| match started {
+            Ok(session) => session.stream(&app.talks, out),
+            Err(error) => {
+                let data = json!({"message": format!("{error:#}")});
+                write!(out, "event: failed\ndata: {data}\n\n")?;
+                out.flush()
+            }
+        }),
+    );
+    stream.header("x-accel-buffering", "no")
+}
+
+fn talk_action(app: &Arc<App>, request: &Request, id: &str, action: &str) -> Response {
+    if action == "end" {
+        app.talks.end(id);
+        return Response::json(&json!({}));
+    }
+    let Some(session) = app.talks.get(id) else {
+        return json_error(409, "The conversation is not running. Press Start.");
+    };
+    match action {
+        "say" => {
+            let form = request.form();
+            let text = form.text("text");
+            if text.is_empty() {
+                return json_error(400, "Write something first.");
+            }
+            session.say(text);
+            Response::json(&json!({}))
+        }
+        "stop" => {
+            session.interrupt();
+            Response::json(&json!({}))
+        }
+        "language" => match Language::parse(request.form().text("language")) {
+            Some(language) => {
+                session.set_language(language);
+                Response::json(&json!({"language": language.code()}))
+            }
+            None => json_error(400, "Choose Korean or Japanese."),
+        },
+        "hear" => {
+            let ended = Instant::now();
+            let rate = request.query("rate").and_then(|r| r.parse::<u32>().ok()).unwrap_or(vts_stt::SAMPLE_RATE);
+            let heard = crate::talk::decode_recording(&request.body, rate)
+                .and_then(|samples| app.talks.hear(&samples, session.language(), &app.settings().stt_model));
+            match heard {
+                Ok(text) if text.is_empty() => Response::json(&json!({"text": ""})),
+                Ok(text) => {
+                    session.heard(&text, ended);
+                    Response::json(&json!({"text": text}))
+                }
+                Err(error) => json_error(400, &format!("{error:#}")),
+            }
+        }
+        _ => not_found(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+
+    const PORT: u16 = 3939;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An app whose settings and characters live in a scratch folder.
+    fn app(name: &str) -> (Arc<App>, Scratch) {
+        let dir = std::env::temp_dir().join(format!("vts-web-routes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::load_from(dir.join("web.json"));
+        settings.characters_dir = Some(dir.join("characters"));
+        // A server that is not there, so no look at the machine adopts one.
+        settings.llm.base_url = "http://127.0.0.1:9/v1".into();
+        settings.llm.model = "none".into();
+        (Arc::new(App::new(PORT, settings, Some(&dir))), Scratch(dir))
+    }
+
+    fn get(app: &Arc<App>, path: &str) -> Response {
+        handle(app, &Request::new(Method::Get, path).with_header("host", "127.0.0.1:3939"))
+    }
+
+    fn post(app: &Arc<App>, path: &str, body: &str) -> Response {
+        let request = Request::new(Method::Post, path)
+            .with_header("host", "127.0.0.1:3939")
+            .with_header("origin", "http://127.0.0.1:3939")
+            .with_header("content-type", "application/x-www-form-urlencoded")
+            .with_body(body.as_bytes().to_vec());
+        handle(app, &request)
+    }
+
+    fn png() -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(48, 64, image::Rgba([90, 120, 200, 255]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    fn upload(app: &Arc<App>, path: &str, name: &str, picture: &[u8]) -> Response {
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--B\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{name}\r\n").as_bytes(),
+        );
+        body.extend_from_slice(b"--B\r\nContent-Disposition: form-data; name=\"picture\"; filename=\"a.png\"\r\n\r\n");
+        body.extend_from_slice(picture);
+        body.extend_from_slice(b"\r\n--B--\r\n");
+        let request = Request::new(Method::Post, path)
+            .with_header("host", "127.0.0.1:3939")
+            .with_header("origin", "http://127.0.0.1:3939")
+            .with_header("content-type", "multipart/form-data; boundary=B")
+            .with_body(body);
+        handle(app, &request)
+    }
+
+    #[test]
+    fn requests_from_elsewhere_are_refused_and_pages_are_sealed() {
+        let (app, _scratch) = app("guard");
+        let home = get(&app, "/");
+        assert_eq!(home.status, 200);
+        assert!(home.get_header("content-security-policy").is_some_and(|p| p.contains("script-src 'self'")));
+        assert!(
+            home.body_text().contains("<h1>Characters</h1>") && home.body_text().contains("action=\"/characters\"")
+        );
+        // Another site's page, and a name that resolves here.
+        let foreign = Request::new(Method::Post, "/job/stop")
+            .with_header("host", "127.0.0.1:3939")
+            .with_header("origin", "https://example.com");
+        assert_eq!(handle(&app, &foreign).status, 403);
+        let rebound = Request::new(Method::Get, "/").with_header("host", "evil.example:3939");
+        assert_eq!(handle(&app, &rebound).status, 403);
+        assert_eq!(get(&app, "/nope").status, 404);
+        assert_eq!(get(&app, "/c/0123456789ab/picture").status, 404, "no such character");
+        assert_eq!(get(&app, "/static/app.css").get_header("content-type"), Some("text/css; charset=utf-8"));
+        assert_eq!(get(&app, "/static/secrets").status, 404);
+        let job = get(&app, "/job");
+        assert_eq!(job.body_text(), "{\"finished\":0,\"running\":null}");
+    }
+
+    #[test]
+    fn a_character_is_made_from_a_picture_and_approved_step_by_step() {
+        let (app, scratch) = app("flow");
+        assert_eq!(upload(&app, "/characters", "Luna", b"not a picture").status, 400);
+        assert!(!scratch.0.join("characters").exists(), "nothing is made for a file that is no picture");
+        let made = upload(&app, "/characters", "Luna <3", &png());
+        assert_eq!(made.status, 303);
+        let location = made.get_header("location").unwrap().to_owned();
+        let id = location.split('/').nth(2).unwrap().to_owned();
+        assert_eq!(location, format!("/c/{id}/picture"));
+        assert_eq!(get(&app, &format!("/c/{id}")).get_header("location"), Some(location.as_str()));
+
+        let page = get(&app, &location).body_text();
+        assert!(page.contains("Luna &lt;3") && !page.contains("Luna <3"), "the name is text");
+        assert!(page.contains(&format!("action=\"/c/{id}/picture/approve\"")));
+        assert_eq!(get(&app, &format!("/c/{id}/file/picture")).get_header("content-type"), Some("image/png"));
+        // Only layers are served as layers (a path that climbs out never
+        // reaches a route: `http` refuses it).
+        assert_eq!(get(&app, &format!("/c/{id}/file/layer/project.json")).status, 404);
+        assert_eq!(get(&app, &format!("/c/{id}/project.json")).status, 404);
+        assert_eq!(get(&app, &format!("/c/{id}/file/layer/face.png")).status, 404);
+
+        // Layers cannot be made before the picture is approved.
+        let layers = get(&app, &format!("/c/{id}/layers")).body_text();
+        assert!(layers.contains("approve the picture</a>") && !layers.contains("/layers/split"));
+        let approved = post(&app, &format!("/c/{id}/picture/approve"), "");
+        assert_eq!(approved.get_header("location"), Some(format!("/c/{id}/layers?stamped=picture").as_str()));
+        let layers = get(&app, &format!("/c/{id}/layers?stamped=picture")).body_text();
+        assert!(layers.contains("class=\"stamp pressed\""), "the new stamp is pressed");
+        assert!(layers.contains("I already have layers"));
+
+        // Approving what does not exist is told on the page, once.
+        assert_eq!(post(&app, &format!("/c/{id}/rig/approve"), "").status, 303);
+        let rig = get(&app, &format!("/c/{id}/rig")).body_text();
+        assert!(rig.contains("did not finish") && rig.contains("class=\"slip\""), "{rig}");
+        assert!(!get(&app, &format!("/c/{id}/rig")).body_text().contains("did not finish"));
+
+        // The other pages render for a character with only a picture.
+        for page in ["persona", "voice", "talk"] {
+            let response = get(&app, &format!("/c/{id}/{page}"));
+            assert_eq!(response.status, 200, "{page}");
+            assert!(response.body_text().contains("class=\"bag\""), "{page}");
+        }
+        assert_eq!(post(&app, &format!("/c/{id}/talk/say"), "text=hi").status, 409, "no conversation runs");
+        assert_eq!(get(&app, &format!("/c/{id}/take/0.wav")).status, 404);
+    }
+
+    #[test]
+    fn a_card_is_saved_from_the_form_or_kept_to_finish() {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workspace/e2e-1204/kemo-standin/persona.json");
+        let Ok(card) = std::fs::read(&sample) else {
+            return eprintln!("skipped: no sample card");
+        };
+        let card: serde_json::Value = serde_json::from_slice(&card).unwrap();
+        let (app, _scratch) = app("card");
+        let made = upload(&app, "/characters", "Ramiel", &png());
+        let id = made.get_header("location").unwrap().split('/').nth(2).unwrap().to_owned();
+        post(&app, &format!("/c/{id}/picture/approve"), "");
+
+        // The card as its own form would send it.
+        fn pairs(prefix: &str, value: &serde_json::Value, out: &mut Vec<(String, String)>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, child) in map {
+                        let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+                        pairs(&path, child, out);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    let lines: Vec<&str> = items.iter().filter_map(|i| i.as_str()).collect();
+                    out.push((prefix.to_owned(), lines.join("\n")));
+                }
+                serde_json::Value::String(text) => out.push((prefix.to_owned(), text.clone())),
+                _ => {}
+            }
+        }
+        let mut fields = Vec::new();
+        pairs("", &card, &mut fields);
+        let body = |fields: &[(String, String)]| {
+            fields
+                .iter()
+                .map(|(k, v)| format!("{}={}", crate::http::encode(k), crate::http::encode(v)))
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        let mut broken = fields.clone();
+        broken.retain(|(key, _)| key != "name.ko");
+        assert_eq!(post(&app, &format!("/c/{id}/persona/save"), &body(&broken)).status, 303);
+        let page = get(&app, &format!("/c/{id}/persona")).body_text();
+        assert!(
+            page.contains("class=\"field wrong\"") && page.contains("To fix:"),
+            "kept to finish, with the rule it breaks"
+        );
+        assert!(app.draft(&id).is_some());
+
+        let saved = post(&app, &format!("/c/{id}/persona/save"), &format!("{}&then=approve", body(&fields)));
+        assert_eq!(saved.get_header("location"), Some(format!("/c/{id}/layers?stamped=persona").as_str()));
+        assert!(app.draft(&id).is_none());
+        let page = get(&app, &format!("/c/{id}/persona")).body_text();
+        assert!(page.contains("Save and approve again") && page.contains("라미엘"));
+        let voice = get(&app, &format!("/c/{id}/voice")).body_text();
+        assert!(voice.contains("Described in the persona as:"), "{voice}");
+    }
+
+    #[test]
+    fn settings_are_checked_before_they_are_saved() {
+        let (app, scratch) = app("setup");
+        let page = get(&app, "/setup").body_text();
+        assert!(page.contains("<h2>Language model</h2>") && page.contains("id=\"layers\""));
+        assert_eq!(post(&app, "/setup/llm", "base_url=ftp%3A%2F%2Fx&model=m").status, 400);
+        assert_eq!(
+            post(&app, "/setup/llm", "base_url=http%3A%2F%2F127.0.0.1%3A9%2Fv1&model=m&api_key_env=sk-abc%2F123")
+                .status,
+            400,
+            "a key is not a variable's name"
+        );
+        let saved = post(&app, "/setup/llm", "base_url=http%3A%2F%2F127.0.0.1%3A9%2Fv1&model=qwen&api_key_env=MY_KEY");
+        assert_eq!(saved.get_header("location"), Some("/setup?saved=Saved#llm"));
+        assert_eq!((app.settings().llm.model.as_str(), app.settings().llm.api_key_env.as_str()), ("qwen", "MY_KEY"));
+        assert!(std::fs::read_to_string(scratch.0.join("web.json")).unwrap().contains("\"model\": \"qwen\""));
+        assert_eq!(post(&app, "/setup/layers", "seethrough_dir=%2Fno%2Fsuch%2Ffolder").status, 400);
+        assert_eq!(post(&app, "/setup/voice", "voice_base=9b&voice_device=auto").status, 400);
+        assert_eq!(post(&app, "/setup/voice", "voice_base=1.7b&voice_device=cpu").status, 303);
+        assert_eq!(app.settings().voice_base(), vts_voice::Checkpoint::Base1_7B);
+        assert_eq!(post(&app, "/setup/open", "folder=%2Fno%2Fsuch").status, 400);
+        assert_eq!(post(&app, "/setup/other", "").status, 404);
+    }
+
+    #[test]
+    fn a_way_back_never_leaves_the_site() {
+        assert_eq!(local("/c/ab/layers"), "/c/ab/layers");
+        for path in ["", "https://example.com", "//example.com", "/\\example.com", "/a\r\nSet-Cookie: x"] {
+            assert_eq!(local(path), "/", "{path:?}");
+        }
+    }
+}

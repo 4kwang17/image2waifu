@@ -4,6 +4,7 @@ mod persona;
 mod project;
 mod render;
 mod rig;
+mod serve;
 mod talk;
 mod voice;
 
@@ -40,6 +41,9 @@ enum Command {
     /// Talk to a character project: typed or spoken turns, her replies
     /// spoken to the speakers or into a WAV file.
     Talk(Box<talk::TalkArgs>),
+    /// The app in your browser: make a character from one picture, step
+    /// by step, and talk to it.
+    Serve(serve::ServeArgs),
 }
 
 fn main() -> Result<()> {
@@ -52,6 +56,7 @@ fn main() -> Result<()> {
         Command::Project(args) => project::run(args),
         Command::Listen(args) => listen::run(args),
         Command::Talk(args) => talk::run(*args),
+        Command::Serve(args) => serve::run(&args),
     }
 }
 

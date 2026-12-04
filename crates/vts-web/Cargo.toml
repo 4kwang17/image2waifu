@@ -1,0 +1,34 @@
+[package]
+name = "vts-web"
+description = "image2waifu in the browser: a local server whose pages walk through creating a character and talking to it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# The voice and speech recognition on an NVIDIA GPU (building needs the
+# CUDA toolkit's nvcc) or an Apple GPU; without either they run on the CPU
+# (docs/design/voice.md, GPU).
+cuda = ["vts-voice/cuda", "vts-stt/cuda", "vts-live/cuda"]
+metal = ["vts-voice/metal", "vts-stt/metal", "vts-live/metal"]
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.22.1"
+# An uploaded picture is decoded before it is taken: PNG, JPEG or WebP.
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+vts-layers.workspace = true
+vts-live.workspace = true
+vts-model.workspace = true
+vts-persona.workspace = true
+vts-project.workspace = true
+vts-rig.workspace = true
+vts-stt.workspace = true
+vts-voice.workspace = true
+
+[lints]
+workspace = true

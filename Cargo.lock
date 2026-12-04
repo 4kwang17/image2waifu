@@ -5037,6 +5037,7 @@ dependencies = [
  "vts-rig",
  "vts-stt",
  "vts-voice",
+ "vts-web",
 ]
 
 [[package]]
@@ -5210,6 +5211,25 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "unicode-normalization",
+]
+
+[[package]]
+name = "vts-web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "image",
+ "serde",
+ "serde_json",
+ "vts-layers",
+ "vts-live",
+ "vts-model",
+ "vts-persona",
+ "vts-project",
+ "vts-rig",
+ "vts-stt",
+ "vts-voice",
 ]
 
 [[package]]

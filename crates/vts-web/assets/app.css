@@ -1,0 +1,1102 @@
+/* image2waifu in the browser.
+   An animation desk: a character is a cut bag whose checks are stamped as
+   each step is approved; the step itself lies on a light table, on the
+   pegs. One type family, the system's CJK gothic: names and lines are
+   Korean and Japanese as often as Latin. */
+
+:root {
+  --desk: #1f2a2b;
+  --desk-ink: #e6ece9;
+  --desk-hint: #a9b8b4;
+  --table: #eef4f1;
+  --paper: #fafaf4;
+  --graphite: #26282b;
+  --pencil: #5a6462;
+  --rule: #c9d3cf;
+  --blue: #86c5de;
+  --blue-ink: #3e6878;
+  --stamp: #cf3a24;
+  --correction: #f4de7a;
+  --metal: #3a484a;
+  font-family: "Hiragino Sans", "Yu Gothic UI", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR",
+    "Noto Sans KR", "Noto Sans CJK JP", "Noto Sans JP", system-ui, sans-serif;
+  font-size: 100%;
+  line-height: 1.55;
+  color-scheme: light;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--desk);
+  color: var(--desk-ink);
+}
+
+h1 {
+  margin: 0 0 0.6rem;
+  font-size: 2rem;
+  line-height: 1.15;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+h2 {
+  margin: 0 0 0.3rem;
+  font-size: 1.2rem;
+  line-height: 1.25;
+  font-weight: 700;
+}
+
+p {
+  margin: 0 0 0.7rem;
+}
+
+a {
+  color: inherit;
+  text-underline-offset: 0.18em;
+}
+
+img {
+  max-width: 100%;
+}
+
+code {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 0.86em;
+  padding: 0.1em 0.35em;
+  background: var(--table);
+  color: var(--graphite);
+  overflow-wrap: anywhere;
+}
+
+:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The rail across the top of the desk. */
+
+.rail {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.9rem clamp(1rem, 3vw, 2.2rem) 0.7rem;
+}
+
+.rail-name {
+  font-weight: 700;
+  font-size: 1.05rem;
+  text-decoration: none;
+}
+
+.rail nav {
+  display: flex;
+  gap: 1.4rem;
+}
+
+.rail nav a {
+  text-decoration: none;
+  padding-bottom: 0.15rem;
+  color: var(--desk-hint);
+}
+
+.rail nav a:hover,
+.rail nav a[aria-current] {
+  color: var(--desk-ink);
+  box-shadow: 0 2px 0 var(--blue);
+}
+
+/* Pages that lie straight on the desk: the shelf of characters, Setup. */
+
+.desk {
+  max-width: 74rem;
+  margin: 0 auto;
+  padding: 1.6rem clamp(1rem, 3vw, 2.2rem) 4rem;
+}
+
+.desk > .lead {
+  max-width: 44rem;
+  color: var(--desk-ink);
+}
+
+.desk > .hint {
+  color: var(--desk-hint);
+}
+
+.lead {
+  max-width: 44rem;
+  font-size: 1.05rem;
+}
+
+.hint,
+small {
+  font-size: 0.86rem;
+  color: var(--pencil);
+}
+
+label small {
+  font-weight: 400;
+}
+
+/* A cut bag: the printed form a character's work travels in. */
+
+.bag {
+  display: block;
+  position: relative;
+  background: var(--paper);
+  color: var(--graphite);
+  border: 1.5px solid var(--graphite);
+  padding: 0.9rem 1rem 1rem;
+  text-decoration: none;
+}
+
+.bag-label {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--blue-ink);
+}
+
+.bag-name {
+  margin: 0 0 0.7rem;
+  padding-bottom: 0.3rem;
+  border-bottom: 1.5px solid var(--graphite);
+  font-size: 1.45rem;
+  line-height: 1.2;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.bag-picture {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 5;
+  object-fit: cover;
+  object-position: 50% 12%;
+  margin: 0 0 0.8rem;
+  background: var(--table);
+  border: 1px solid var(--rule);
+}
+
+.bag-picture.empty {
+  display: grid;
+  place-items: center;
+  color: var(--pencil);
+  font-size: 0.9rem;
+}
+
+.checks {
+  list-style: none;
+  counter-reset: check;
+  margin: 0 0 0.9rem;
+  padding: 0;
+  border-top: 1px solid var(--graphite);
+}
+
+.check {
+  counter-increment: check;
+  position: relative;
+  border-bottom: 1px solid var(--graphite);
+}
+
+.check > a,
+.checks.compact .check {
+  display: grid;
+  grid-template-columns: 1.7rem 1fr;
+  column-gap: 0.6rem;
+  align-items: baseline;
+  padding: 0.5rem 3rem 0.5rem 0;
+  text-decoration: none;
+  min-height: 3.1rem;
+}
+
+.check > a::before,
+.checks.compact .check::before {
+  content: counter(check);
+  grid-row: 1 / span 2;
+  align-self: stretch;
+  display: grid;
+  place-items: center;
+  border-right: 1px solid var(--graphite);
+  font-size: 0.9rem;
+  color: var(--blue-ink);
+}
+
+.check-name {
+  font-weight: 700;
+}
+
+.check-state {
+  grid-column: 2;
+  font-size: 0.82rem;
+  color: var(--pencil);
+}
+
+.check.stale .check-state,
+.check.ready .check-state {
+  color: var(--graphite);
+}
+
+.check.stale > a {
+  background: linear-gradient(var(--correction), var(--correction)) no-repeat 2.3rem 100% / calc(100% - 2.3rem) 0.34rem;
+}
+
+.check > a[aria-current] {
+  background-color: var(--table);
+  box-shadow: inset 0.3rem 0 0 var(--graphite);
+}
+
+.check > a:hover .check-name {
+  text-decoration: underline;
+}
+
+.checks.compact .check {
+  min-height: 0;
+  padding: 0.28rem 2.2rem 0.28rem 0;
+  font-size: 0.9rem;
+}
+
+.checks.compact .check::before {
+  grid-row: auto;
+}
+
+/* The approval stamp: the one loud thing on the desk. */
+
+.stamp {
+  position: absolute;
+  right: 0.25rem;
+  top: 50%;
+  display: grid;
+  place-items: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  margin-top: -1.25rem;
+  border-radius: 50%;
+  color: var(--stamp);
+  box-shadow:
+    inset 0 0 0 2px var(--stamp),
+    inset 0 0 0 3.5px var(--paper),
+    inset 0 0 0 4.5px var(--stamp);
+  font-size: 0.86rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  transform: rotate(-9deg);
+  mix-blend-mode: multiply;
+  pointer-events: none;
+}
+
+.stamp.small {
+  width: 1.7rem;
+  height: 1.7rem;
+  margin-top: -0.85rem;
+  font-size: 0.6rem;
+  box-shadow: inset 0 0 0 1.5px var(--stamp);
+}
+
+.stamp.pressed {
+  animation: press 0.32s cubic-bezier(0.2, 0.9, 0.3, 1.25) both;
+}
+
+@keyframes press {
+  from {
+    opacity: 0;
+    transform: rotate(-2deg) scale(1.9);
+  }
+  60% {
+    opacity: 1;
+  }
+  to {
+    opacity: 1;
+    transform: rotate(-9deg) scale(1);
+  }
+}
+
+.bag-talk {
+  display: block;
+  padding: 0.6rem 0.8rem;
+  border: 1.5px solid var(--graphite);
+  font-weight: 700;
+  text-align: center;
+  text-decoration: none;
+}
+
+a.bag-talk:hover,
+a.bag-talk[aria-current] {
+  background: var(--graphite);
+  color: var(--paper);
+}
+
+.bag-talk.waiting {
+  margin: 0;
+  border-style: dashed;
+  border-color: var(--rule);
+  font-weight: 400;
+  font-size: 0.86rem;
+  color: var(--pencil);
+}
+
+/* The shelf: every character's bag, and a blank one. */
+
+.shelf {
+  list-style: none;
+  margin: 1.4rem 0 1.6rem;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  gap: 1.5rem;
+  align-items: start;
+}
+
+.bag.shelved:hover,
+.bag.shelved:focus-visible {
+  outline: 3px solid var(--blue);
+  outline-offset: 0;
+}
+
+.bag.blank {
+  border-style: dashed;
+}
+
+.bag.blank .bag-label {
+  margin-bottom: 0.6rem;
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: var(--graphite);
+}
+
+/* A character's page: the bag beside the light table. */
+
+.bench {
+  display: grid;
+  grid-template-columns: minmax(14rem, 17rem) minmax(0, 1fr);
+  gap: clamp(1rem, 2.4vw, 2rem);
+  align-items: start;
+  padding: 1rem clamp(1rem, 3vw, 2.2rem) 4rem;
+  max-width: 96rem;
+  margin: 0 auto;
+}
+
+.bench > .bag {
+  position: sticky;
+  top: 1rem;
+}
+
+.table {
+  position: relative;
+  background: var(--table);
+  padding: clamp(0.8rem, 1.8vw, 1.6rem);
+  border: 0.55rem solid var(--metal);
+}
+
+.pegbar {
+  position: absolute;
+  z-index: 1;
+  top: clamp(0.8rem, 1.8vw, 1.6rem);
+  left: 50%;
+  transform: translate(-50%, 0.75rem);
+  display: flex;
+  align-items: center;
+  gap: 3.2rem;
+  padding: 0.3rem 1.6rem;
+  background: var(--metal);
+}
+
+.pegbar i {
+  display: block;
+  width: 1.9rem;
+  height: 0.42rem;
+  border-radius: 0.21rem;
+  background: var(--rule);
+}
+
+.pegbar i:nth-child(2) {
+  width: 0.62rem;
+  height: 0.62rem;
+  border-radius: 50%;
+}
+
+.sheet {
+  position: relative;
+  background: var(--paper);
+  color: var(--graphite);
+  padding: 3.6rem clamp(1rem, 2.6vw, 2.4rem) 2.2rem;
+  min-height: 60vh;
+  border: 1px solid var(--rule);
+}
+
+.sheet > h1 {
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--blue);
+}
+
+.sheet a {
+  color: var(--blue-ink);
+}
+
+/* Notes on the sheet. */
+
+.slip {
+  max-width: 44rem;
+  margin: 1rem 0;
+  padding: 0.75rem 1rem 0.2rem;
+  background: var(--correction);
+  color: var(--graphite);
+  transform: rotate(-0.25deg);
+  border: 1px solid #d9c25b;
+}
+
+.slip a,
+.sheet .slip a {
+  color: var(--graphite);
+  font-weight: 700;
+}
+
+.slip ul {
+  margin: 0 0 0.7rem;
+  padding-left: 1.2rem;
+}
+
+.slip .why {
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.commands {
+  list-style: none;
+  padding-left: 0 !important;
+}
+
+.commands code {
+  background: var(--paper);
+}
+
+.done {
+  max-width: 44rem;
+  padding-left: 0.7rem;
+  border-left: 0.25rem solid var(--blue);
+}
+
+.desk > .done {
+  color: var(--desk-ink);
+}
+
+.approved-line {
+  font-weight: 700;
+}
+
+.approved-line .next {
+  margin-left: 0.4rem;
+}
+
+/* A job under way. */
+
+.job {
+  position: relative;
+  max-width: 44rem;
+  margin: 1rem 0 1.4rem;
+  padding: 0.9rem 1rem 0.8rem;
+  background: var(--table);
+  border: 1px solid var(--blue);
+  overflow: hidden;
+}
+
+.job::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 30%;
+  height: 3px;
+  background: var(--blue-ink);
+  animation: working 1.6s linear infinite;
+}
+
+@keyframes working {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+
+.job-label {
+  margin: 0;
+  font-weight: 700;
+}
+
+.job-line {
+  margin: 0.2rem 0;
+  min-height: 1.5em;
+  font-size: 0.92rem;
+  overflow-wrap: anywhere;
+}
+
+.job-time,
+.job-stopping {
+  margin: 0 0 0.4rem;
+  font-size: 0.86rem;
+  color: var(--pencil);
+}
+
+/* Buttons and fields: a form to fill in, not an app to tap. */
+
+button {
+  font: inherit;
+  font-weight: 700;
+  padding: 0.5rem 0.95rem;
+  background: var(--paper);
+  color: var(--graphite);
+  border: 1.5px solid var(--graphite);
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--table);
+}
+
+button.primary {
+  background: var(--graphite);
+  color: var(--paper);
+}
+
+button.primary:hover {
+  background: #3b3f43;
+}
+
+button.approve {
+  border: 2px solid var(--stamp);
+  color: var(--stamp);
+  background: var(--paper);
+}
+
+button.approve:hover {
+  background: var(--stamp);
+  color: var(--paper);
+}
+
+button.quiet {
+  border-color: transparent;
+  background: none;
+  padding-inline: 0.2rem;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+
+button[aria-pressed="true"] {
+  background: var(--graphite);
+  color: var(--paper);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+input,
+select,
+textarea {
+  font: inherit;
+  width: 100%;
+  padding: 0.45rem 0.55rem;
+  background: #fff;
+  color: var(--graphite);
+  border: 1px solid #8d9895;
+  border-radius: 0;
+}
+
+textarea {
+  resize: vertical;
+  line-height: 1.5;
+}
+
+input[type="file"] {
+  padding: 0.35rem;
+  background: var(--table);
+}
+
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--blue-ink);
+  outline-offset: 2px;
+}
+
+label {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--blue-ink);
+}
+
+.field {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0 0 0.85rem;
+}
+
+.field.wrong {
+  padding: 0.4rem 0.6rem;
+  background: #fbf2c4;
+  border-left: 0.3rem solid var(--correction);
+}
+
+.noted {
+  display: block;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.8rem;
+  margin: 1.3rem 0 0.4rem;
+}
+
+.actions > .slip,
+.actions > details,
+.actions > .hint {
+  flex-basis: 100%;
+}
+
+/* A line of its own: its width limit would let it sit beside a button. */
+.actions > details {
+  max-width: none;
+}
+
+.actions > details > * {
+  max-width: 44rem;
+}
+
+.actions.sticky {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin: 0;
+  padding: 0.8rem 0;
+  background: var(--paper);
+  border-top: 1px solid var(--graphite);
+}
+
+form.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.3rem 0.6rem;
+  align-items: end;
+  max-width: 40rem;
+}
+
+form.row > label {
+  grid-column: 1 / -1;
+}
+
+form.row + form.row {
+  margin-top: 0.9rem;
+}
+
+.rig-notes ul {
+  margin: 0;
+  padding-left: 1.1rem;
+  font-size: 0.86rem;
+  color: var(--pencil);
+  overflow-wrap: anywhere;
+}
+
+form.stack {
+  max-width: 40rem;
+  margin: 0.8rem 0;
+}
+
+details {
+  max-width: 44rem;
+  margin: 1.1rem 0;
+  border-top: 1px solid var(--rule);
+  padding-top: 0.6rem;
+}
+
+summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+details[open] > summary {
+  margin-bottom: 0.7rem;
+}
+
+/* The picture, the layers as cels, the player. */
+
+figure {
+  margin: 0;
+}
+
+figcaption {
+  font-size: 0.86rem;
+  color: var(--pencil);
+}
+
+.picture img {
+  display: block;
+  max-height: 66vh;
+  margin-bottom: 0.9rem;
+  border: 1px solid var(--rule);
+  background: var(--table);
+}
+
+.compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 20rem));
+  gap: 1rem;
+  margin: 1rem 0;
+}
+
+.compare img {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--rule);
+  background: var(--table);
+}
+
+.cels {
+  list-style: none;
+  margin: 1rem 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(7.5rem, 1fr));
+  gap: 0.6rem;
+}
+
+.cels li {
+  background: var(--table);
+  border: 1px solid var(--blue);
+  padding: 0.4rem 0.4rem 0.3rem;
+}
+
+.cels img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: contain;
+}
+
+.cels figcaption {
+  margin-top: 0.3rem;
+  text-align: center;
+  color: var(--graphite);
+}
+
+.player {
+  display: block;
+  width: 100%;
+  max-width: 34rem;
+  aspect-ratio: 4 / 5;
+  max-height: 70vh;
+  border: 1px solid var(--rule);
+  background: var(--table);
+}
+
+/* The puppet with what is done about it beside it. */
+
+.stage {
+  display: grid;
+  grid-template-columns: minmax(16rem, 34rem) minmax(14rem, 1fr);
+  gap: 1.6rem;
+  align-items: start;
+  margin-top: 1rem;
+}
+
+.stage-side > :first-child {
+  margin-top: 0;
+}
+
+.tryout-label {
+  margin: 1rem 0 0.35rem;
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--blue-ink);
+}
+
+.tryout-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.tryout-list button {
+  padding: 0.3rem 0.65rem;
+  font-weight: 400;
+}
+
+/* The character card. */
+
+.card {
+  max-width: 62rem;
+}
+
+.card-part {
+  margin: 1.4rem 0 0;
+  padding: 0.8rem 0 0;
+  border: 0;
+  border-top: 1.5px solid var(--graphite);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 1.4rem;
+}
+
+.card-part > legend {
+  padding: 0 0.6rem 0 0;
+  font-size: 1.1rem;
+  font-weight: 700;
+}
+
+.card-part > .hint,
+.card-part > .card-part,
+.card-part > .field:has(textarea) {
+  grid-column: 1 / -1;
+}
+
+/* The voice. */
+
+.clip,
+.takes li {
+  max-width: 40rem;
+  margin: 0.9rem 0;
+}
+
+.takes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.takes li {
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--rule);
+}
+
+.takes p {
+  margin-bottom: 0.3rem;
+}
+
+audio {
+  display: block;
+  width: 100%;
+  max-width: 30rem;
+  margin: 0.3rem 0;
+}
+
+.described {
+  max-width: 44rem;
+  padding: 0.6rem 0.8rem;
+  background: var(--table);
+  border-left: 0.25rem solid var(--blue);
+}
+
+/* Talking: the puppet, and the lines as a script. */
+
+.talk {
+  display: grid;
+  grid-template-columns: minmax(16rem, 30rem) minmax(16rem, 1fr);
+  gap: 1.4rem;
+  align-items: start;
+  margin-top: 1rem;
+}
+
+.talk > .slip {
+  grid-column: 1 / -1;
+}
+
+.log {
+  list-style: none;
+  margin: 0 0 0.8rem;
+  padding: 0;
+  max-height: 46vh;
+  overflow-y: auto;
+  border-top: 1.5px solid var(--graphite);
+}
+
+.log li {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  gap: 0.7rem;
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.log .who {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--blue-ink);
+  overflow-wrap: anywhere;
+}
+
+.log .line {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.log .cut {
+  color: var(--pencil);
+}
+
+.talk-state {
+  min-height: 1.6em;
+  font-weight: 700;
+}
+
+.talk-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0.9rem 0;
+}
+
+.talk-language {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  white-space: nowrap;
+}
+
+.talk-controls select {
+  width: auto;
+}
+
+/* No rule over a script nobody has spoken yet. */
+.log:empty {
+  display: none;
+}
+
+[data-mic].hearing {
+  background: var(--stamp);
+  border-color: var(--stamp);
+  color: var(--paper);
+}
+
+/* Setup: one sheet of rows. */
+
+.setup-row {
+  position: relative;
+  background: var(--paper);
+  color: var(--graphite);
+  padding: 1.1rem 4.5rem 0.9rem 1.3rem;
+  border-bottom: 1px solid var(--graphite);
+  scroll-margin-top: 1rem;
+}
+
+.setup-row:first-of-type {
+  margin-top: 1.2rem;
+}
+
+.setup-row.missing {
+  box-shadow: inset 0.4rem 0 0 var(--correction);
+}
+
+.setup-row .stamp {
+  top: 1.1rem;
+  right: 1.1rem;
+  margin-top: 0;
+}
+
+.setup-row a {
+  color: var(--blue-ink);
+}
+
+.setup-state {
+  max-width: 46rem;
+}
+
+.setup > form {
+  margin: 0.8rem 0 0;
+}
+
+.setup > form button {
+  background: transparent;
+  color: var(--desk-ink);
+  border-color: var(--desk-hint);
+}
+
+.setup > form button:hover {
+  background: var(--metal);
+}
+
+.models {
+  list-style: none;
+  margin: 0 0 0.9rem;
+  padding: 0;
+  max-width: 46rem;
+}
+
+.models li {
+  padding: 0.35rem 0;
+  border-top: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+}
+
+.models .lack {
+  font-weight: 700;
+}
+
+.models .lack code {
+  display: block;
+  width: fit-content;
+  margin-top: 0.2rem;
+  font-weight: 400;
+}
+
+/* Narrow screens: the bag goes above the table. */
+
+@media (max-width: 54rem) {
+  .bench {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bench > .bag {
+    position: static;
+  }
+
+  .bench > .bag .bag-picture {
+    display: none;
+  }
+
+  .talk,
+  .stage,
+  .card-part {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .compare {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .table {
+    border-width: 0.3rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stamp.pressed,
+  .job::before {
+    animation: none;
+  }
+
+  .job::before {
+    width: 100%;
+  }
+}
