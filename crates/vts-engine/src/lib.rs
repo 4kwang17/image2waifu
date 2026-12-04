@@ -1,4 +1,4 @@
-//! Pure-CPU evaluation of vtuber-studio models, independent of any host.
+//! Pure-CPU evaluation of image2vtuber models, independent of any host.
 //!
 //! - [`Rig`]: a validated [`vts_model::Model`] compiled for evaluation.
 //!   [`Rig::evaluate_into`] turns a [`ParamStore`] into a [`Frame`]: every

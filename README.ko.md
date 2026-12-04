@@ -1,4 +1,4 @@
-# vtuber-studio
+# image2vtuber
 
 [English](./README.md) | 한국어
 

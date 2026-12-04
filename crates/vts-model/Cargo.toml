@@ -1,6 +1,6 @@
 [package]
 name = "vts-model"
-description = "The vtuber-studio 2D puppet model format: types, load/save and validation."
+description = "The image2vtuber 2D puppet model format: types, load/save and validation."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

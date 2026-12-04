@@ -36,7 +36,7 @@ pub fn fingerprint(parts: &[&[u8]]) -> String {
     format!("{hash:016x}")
 }
 
-/// The user's cache folder for vowel templates: `vtuber-studio/lipsync`
+/// The user's cache folder for vowel templates: `image2vtuber/lipsync`
 /// in `$XDG_CACHE_HOME` (or `~/.cache`), `~/Library/Caches` on macOS,
 /// `%LOCALAPPDATA%` on Windows; `VTS_LIVE_CACHE` names another.
 pub fn cache_dir() -> Option<PathBuf> {
@@ -51,7 +51,7 @@ pub fn cache_dir() -> Option<PathBuf> {
     } else {
         env("XDG_CACHE_HOME").or_else(|| Some(env("HOME")?.join(".cache")))?
     };
-    Some(base.join("vtuber-studio").join("lipsync"))
+    Some(base.join("image2vtuber").join("lipsync"))
 }
 
 /// The cached templates of the voice named `key`, if any.

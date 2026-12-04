@@ -1,4 +1,4 @@
-//! Renders vtuber-studio models with wgpu: back to front, premultiplied
+//! Renders image2vtuber models with wgpu: back to front, premultiplied
 //! alpha, clip masks through the stencil buffer. The same code runs on
 //! Vulkan, Metal and DX12 natively and on WebGPU or WebGL2 in the browser;
 //! only device creation and read-back differ.

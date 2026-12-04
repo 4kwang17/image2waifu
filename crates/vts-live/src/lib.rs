@@ -1,4 +1,4 @@
-//! The live conversation runtime of vtuber-studio: what makes the
+//! The live conversation runtime of image2vtuber: what makes the
 //! companion talk.
 //!
 //! ```text

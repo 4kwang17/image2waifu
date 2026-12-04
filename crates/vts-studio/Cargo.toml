@@ -1,6 +1,6 @@
 [package]
 name = "vts-studio"
-description = "vtuber-studio app: the character creation wizard, the viewer and the desktop companion; the player in the browser."
+description = "image2vtuber app: the character creation wizard, the viewer and the desktop companion; the player in the browser."
 version.workspace = true
 edition.workspace = true
 # eframe 0.37 needs Rust 1.95, newer than the workspace's 1.88 (see

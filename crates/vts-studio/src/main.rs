@@ -1,4 +1,4 @@
-//! vts-studio: the vtuber-studio app, one eframe app on the wgpu backend: on
+//! vts-studio: the image2vtuber app, one eframe app on the wgpu backend: on
 //! the desktop the character creation wizard, the viewer and the desktop
 //! companion; in the browser the player. The viewer's design is section 5
 //! of `docs/design/rig.md`; the wizard and the web build are

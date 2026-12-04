@@ -192,8 +192,8 @@ impl StudioApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn open_dialog(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let picked = rfd::FileDialog::new()
-            .set_title("Open a vtuber-studio model")
-            .add_filter("vtuber-studio model (.vts.json)", &["json"])
+            .set_title("Open an image2vtuber model")
+            .add_filter("image2vtuber model (.vts.json)", &["json"])
             .pick_file();
         if let Some(path) = picked {
             self.open_path(ctx, frame, &path);

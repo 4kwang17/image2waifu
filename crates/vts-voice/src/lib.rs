@@ -1,4 +1,4 @@
-//! Speech for vtuber-studio characters.
+//! Speech for image2vtuber characters.
 //!
 //! Qwen3-TTS (Apache-2.0, <https://github.com/QwenLM/Qwen3-TTS>) is the
 //! reference: its released weights run on our own candle code. Two halves

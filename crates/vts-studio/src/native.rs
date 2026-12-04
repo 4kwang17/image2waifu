@@ -21,7 +21,7 @@ use crate::wizard::{self, Wizard};
 use vts_live::Character;
 use vts_persona::Emotion;
 
-/// View a vtuber-studio model and run it as a desktop companion.
+/// View an image2vtuber model and run it as a desktop companion.
 #[derive(Debug, Parser)]
 #[command(name = "vts-studio", version)]
 pub struct Args {

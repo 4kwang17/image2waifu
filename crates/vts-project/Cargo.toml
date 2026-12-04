@@ -1,6 +1,6 @@
 [package]
 name = "vts-project"
-description = "Character projects for vtuber-studio: one folder per character with each stage's result, its review status and the feedback history."
+description = "Character projects for image2vtuber: one folder per character with each stage's result, its review status and the feedback history."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

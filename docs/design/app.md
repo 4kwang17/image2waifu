@@ -342,7 +342,7 @@ The layer split runs in Python (See-through) until it is ported to
 candle. Until then the wizard can run a command the user sets up:
 
 - The command line is kept in the user's own settings
-  (`vtuber-studio/wizard.json` in the platform's configuration folder, or
+  (`image2vtuber/wizard.json` in the platform's configuration folder, or
   the file `VTS_STUDIO_CONFIG` names), never in the project, so a project
   folder from someone else cannot bring a command along. Nothing runs
   until the user has set one and presses Run.

@@ -1,6 +1,6 @@
 [package]
 name = "vts-live"
-description = "The live conversation runtime of vtuber-studio: a user turn streams the character's reply from the LLM, speaks it sentence by sentence in the project's voice, and moves the puppet's mouth and face in time with what is heard."
+description = "The live conversation runtime of image2vtuber: a user turn streams the character's reply from the LLM, speaks it sentence by sentence in the project's voice, and moves the puppet's mouth and face in time with what is heard."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

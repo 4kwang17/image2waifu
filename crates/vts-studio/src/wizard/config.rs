@@ -5,7 +5,7 @@
 //! environment variable that holds it, and a key typed into the wizard is
 //! kept in memory for the session only.
 //!
-//! The file is `vtuber-studio/wizard.json` in the platform's configuration
+//! The file is `image2vtuber/wizard.json` in the platform's configuration
 //! folder (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application
 //! Support` on macOS, `%APPDATA%` on Windows), or the file
 //! `VTS_STUDIO_CONFIG` names. It is written through a temporary file, and
@@ -187,7 +187,7 @@ fn default_path() -> Option<PathBuf> {
     } else {
         env("XDG_CONFIG_HOME").or_else(|| Some(env("HOME")?.join(".config")))?
     };
-    Some(dir.join("vtuber-studio").join("wizard.json"))
+    Some(dir.join("image2vtuber").join("wizard.json"))
 }
 
 #[cfg(test)]

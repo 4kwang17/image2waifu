@@ -41,7 +41,7 @@ impl UreqTransport {
         let agent = |global: Option<Duration>, per_read: Option<Duration>| {
             ureq::Agent::config_builder()
                 .http_status_as_error(false)
-                .user_agent("vtuber-studio")
+                .user_agent("image2vtuber")
                 .timeout_connect(Some(timeouts.connect))
                 .timeout_global(global)
                 .timeout_per_read(per_read)
