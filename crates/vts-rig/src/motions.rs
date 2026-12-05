@@ -14,9 +14,9 @@ use vts_model::{Axis, Morph, MorphKey, param};
 use crate::geom::{Bounds, rotation_offset};
 use crate::profile::{
     BLUSH_REST, BROW_RAISE, BROW_TILT_DEG, EYE_L_SMILE, EYE_R_SMILE, GAZE_X, GAZE_Y, HEAD_STOPS, LASH_SAG, LASH_THIN,
-    LASH_UNDER, MOUTH_FORM_LIFT, MOUTH_FORM_PIVOT, MOUTH_FORM_WIDEN_FROWN, MOUTH_FORM_WIDEN_SMILE, MOUTH_INNER_SHOW,
-    MOUTH_NARROW, MOUTH_OPEN_TAPER, MOUTH_UPPER_SHARE, MOUTH_WIDE, MOUTH_WIDTH, SMILE_ARCH, SMILE_DROP, SMILE_LIFT,
-    SWAY, SWAY_CURVE,
+    LASH_UNDER, MOUTH_FORM_LIFT, MOUTH_FORM_LIFT_WIDE, MOUTH_FORM_PIVOT, MOUTH_FORM_WIDEN_FROWN,
+    MOUTH_FORM_WIDEN_SMILE, MOUTH_INNER_SHOW, MOUTH_NARROW, MOUTH_OPEN_TAPER, MOUTH_UPPER_SHARE, MOUTH_WIDE,
+    MOUTH_WIDTH, SMILE_ARCH, SMILE_DROP, SMILE_LIFT, SWAY, SWAY_CURVE,
 };
 
 pub(crate) fn axis(param: &str, stops: &[f32]) -> Axis {
@@ -119,6 +119,17 @@ impl Lids {
     /// lower iris there).
     pub fn lower_lash(&self, side: Side, pos: &[[f32; 2]]) -> Morph {
         self.white(side, pos)
+    }
+
+    /// A lid line the rigger painted (`lid.rs`): as the lower lash, and
+    /// shown only while the eye smiles open, so the model at rest is the
+    /// picture.
+    pub fn painted_lid(&self, side: Side, pos: &[[f32; 2]]) -> Morph {
+        let mut morph = self.white(side, pos);
+        for key in &mut morph.keys[..3] {
+            key.opacity = Some(0.0);
+        }
+        morph
     }
 
     /// Upper lash (`lash` its landmark box, `bottom(x)` its drawn lower edge
@@ -228,7 +239,8 @@ pub(crate) fn mouth_inner_open(pos: &[[f32; 2]], v: &[f32], mouth: Bounds, open:
 /// reverse. `u` is clamped to the landmark box, as in `lash_blink`: soft lip
 /// shading past it lifts as the corner does.
 pub(crate) fn mouth_form(pos: &[[f32; 2]], mouth: Bounds) -> Morph {
-    let (cx, half, lift) = (mouth.cx(), (mouth.w() / 2.0).max(1e-3), MOUTH_FORM_LIFT * mouth.h());
+    let lift = (MOUTH_FORM_LIFT * mouth.h()).max(MOUTH_FORM_LIFT_WIDE * mouth.w());
+    let (cx, half) = (mouth.cx(), (mouth.w() / 2.0).max(1e-3));
     morph_1d(param::MOUTH_FORM, &[-1.0, 0.0, 1.0], pos, |v, p| {
         if v == 0.0 {
             return [0.0, 0.0];

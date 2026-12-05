@@ -217,7 +217,17 @@ pub const LASH_SAG: f32 = 0.3;
 /// `SMILE_LIFT` of the eye's height.
 pub const SMILE_DROP: f32 = 0.1;
 pub const SMILE_ARCH: f32 = 0.35;
-pub const SMILE_LIFT: f32 = 0.3;
+pub const SMILE_LIFT: f32 = 0.35;
+/// Own: an eye whose lower lash spans less than `LID_DRAWN` of its width
+/// gets a lid line painted along its white's lower edge (`lid.rs`), shown
+/// while the eye smiles open: `LID_THICK` of the eye's height thick in the
+/// middle (at least `LID_THICK_MIN` px), at `LID_ALPHA`, in the upper
+/// lash's colour (`LID_INK` without one).
+pub const LID_DRAWN: f32 = 0.4;
+pub const LID_THICK: f32 = 0.05;
+pub const LID_THICK_MIN: f32 = 1.5;
+pub const LID_ALPHA: f32 = 0.9;
+pub const LID_INK: [u8; 3] = [70, 40, 45];
 /// The iris travels this many iris widths sideways, `GAZE_Y` up and down.
 pub const GAZE_X: f32 = 0.2;
 pub const GAZE_Y: f32 = 0.1;
@@ -270,9 +280,12 @@ pub const MOUTH_TOP_BAND: f32 = 0.45;
 /// `MouthForm`: the mouth widens by this share at a smile, `..._FROWN` at a
 /// frown, and its corners lift `MOUTH_FORM_LIFT` of its height (relative to
 /// `MOUTH_FORM_PIVOT`, the share of the lift the middle goes the other way).
-pub const MOUTH_FORM_WIDEN_SMILE: f32 = 0.05;
+/// Own: a mouth drawn as a line has almost no height, and its smile was
+/// 2 px: the lift is at least `MOUTH_FORM_LIFT_WIDE` of the mouth's width.
+pub const MOUTH_FORM_WIDEN_SMILE: f32 = 0.12;
 pub const MOUTH_FORM_WIDEN_FROWN: f32 = 0.03;
 pub const MOUTH_FORM_LIFT: f32 = 0.3;
+pub const MOUTH_FORM_LIFT_WIDE: f32 = 0.22;
 pub const MOUTH_FORM_PIVOT: f32 = 0.3;
 /// At `Cheek` 0 a blush shows at this opacity; at 1 as drawn.
 pub const BLUSH_REST: f32 = 0.4;

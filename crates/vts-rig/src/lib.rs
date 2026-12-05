@@ -37,6 +37,7 @@ mod expressions;
 mod geom;
 mod hair;
 mod inspect;
+mod lid;
 mod measure;
 mod mesh;
 mod motions;
@@ -151,6 +152,36 @@ pub fn rig(layers: &LayerSet, options: &Options) -> Result<Rigged, RigError> {
         None => layers,
     };
     let painted_blush = !report.added.is_empty();
+    // An eye without a lower lash gets a lid line for its smile (3.8).
+    let with_lids;
+    let mut painted_lids = Vec::new();
+    let layers = match lid::paint(layers) {
+        Some(sides) => {
+            let mut set = layers.clone();
+            for (side, img) in sides {
+                // A speck of a drawn lash stays under the line.
+                let img = match set.get(Role::LashLower(side)) {
+                    Some(drawn) => {
+                        let mut both = drawn.clone();
+                        image::imageops::overlay(&mut both, &img, 0, 0);
+                        both
+                    }
+                    None => img,
+                };
+                set.insert(Role::LashLower(side), img).expect("painted at the set's size");
+                painted_lids.push(side);
+            }
+            let ids: Vec<String> = painted_lids.iter().map(|side| Role::LashLower(*side).to_string()).collect();
+            report.added.push(format!(
+                "{}: the eye has no lower lash to speak of, so the rigger painted its lid line for the smile (shown \
+                 only while the eye smiles open)",
+                ids.join(", ")
+            ));
+            with_lids = set;
+            &with_lids
+        }
+        None => layers,
+    };
     let mut set = Layers::collect(layers, &mut report.dropped)?;
     if !set.has(Role::Body) {
         for side in Side::BOTH {
@@ -174,7 +205,15 @@ pub fn rig(layers: &LayerSet, options: &Options) -> Result<Rigged, RigError> {
     // Within a pixel of the edge, as hair (`parts.rs`) and the bottom.
     let cut = [body_crops.iter().any(|c| c.x0 <= 1.0), body_crops.iter().any(|c| c.x1 >= m.width - 1.0)];
     let torso = body::Torso::new(&m, &turn, cut);
-    let context = parts::Context { layers: &set, m: &m, turn: &turn, torso: &torso, has_body, painted_blush };
+    let context = parts::Context {
+        layers: &set,
+        m: &m,
+        turn: &turn,
+        torso: &torso,
+        has_body,
+        painted_blush,
+        painted_lids: &painted_lids,
+    };
     let mut built = parts::build(&context, &mut report.dropped);
     // A clip mask whose layer was skipped would dangle.
     let ids: BTreeSet<String> = built.iter().map(|p| p.id.clone()).collect();

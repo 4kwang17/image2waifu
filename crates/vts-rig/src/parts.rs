@@ -150,6 +150,9 @@ pub(crate) struct Context<'a> {
     pub has_body: bool,
     /// The blush layers are the rigger's own (`blush.rs`): hidden at rest.
     pub painted_blush: bool,
+    /// The sides whose lower lash is the rigger's own lid line (`lid.rs`):
+    /// shown only while the eye smiles open.
+    pub painted_lids: &'a [Side],
 }
 
 /// Builds every part, back to front. A layer whose mesh keeps no cell is
@@ -234,7 +237,12 @@ fn add_motions(part: &mut PartBuild, role: Role, layer: &Layer<'_>, cx: &Context
             part.closes = Closes::WithEye(s);
         }
         Role::LashLower(s) => {
-            part.morphs.push(lids(m, s).lower_lash(s, pos));
+            let lids = lids(m, s);
+            part.morphs.push(if cx.painted_lids.contains(&s) {
+                lids.painted_lid(s, pos)
+            } else {
+                lids.lower_lash(s, pos)
+            });
             part.closes = Closes::WithEye(s);
         }
         Role::Lash(s) => {

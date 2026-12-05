@@ -1399,6 +1399,29 @@ have no blush layer; until the rigger painted one, their models had no
 | `shy` | Cheek (1, overwrite), MouthForm (0.3, overwrite), EyeBallY (−0.3, add) |
 | `eyes_closed` | EyeL/ROpen (0, overwrite) |
 
+**How a smile reads.** Three things made the smile look unnatural on a
+See-through layer set, and the rigger answers each:
+
+- *The lid.* A smiling open eye lifts its lower lid (the white's lower
+  half rises into an arc, `SMILE_LIFT` 0.35 of the eye's height, and the
+  iris loses its bottom). Without a drawn lower lash that edge is nothing,
+  and the eye looked cut off. An eye whose lower lash is absent or spans
+  less than 0.4 of the eye's width gets a lid line painted along its
+  white's lower edge (`lid.rs`): 0.05 of the eye's height thick in the
+  middle, fading to the corners, in the upper lash's colour. It follows
+  the white as a lower lash does and shows only while the eye smiles open
+  (its opacity is 0 at the other three keys of `EyeOpen × EyeSmile`), so
+  the model at rest is still the picture. The report lists it as added.
+- *The mouth.* The corners' lift was 0.3 of the mouth's height, which on a
+  mouth drawn as a line is 2 px. It is now at least 0.22 of the mouth's
+  width, and the smile widens the mouth by 0.12 (was 0.05).
+- *The lift's limit.* 0.4 of the eye's height folds an eye's triangle when
+  the head is turned 30° (the fold check); 0.35 does not.
+
+What the rigger does not do: draw what the picture does not have. A mouth
+line with a faint middle stays so, and an open mouth shows the painted
+interior, not teeth.
+
 ### 3.9 Checks, report and tests
 
 - Morph offsets are rounded to 1/100 px (a smaller file, a byte-stable
