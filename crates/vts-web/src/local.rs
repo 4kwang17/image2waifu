@@ -26,13 +26,23 @@ const LOOK: Duration = Duration::from_millis(300);
 const CONTEXT: &str = "8192";
 
 /// Models that read pictures and run with llama.cpp, to start from, with
-/// about how much memory each takes.
+/// about how much graphics memory each takes while it runs.
 pub const SUGGESTED: [(&str, &str); 4] = [
     ("Qwen/Qwen3-VL-8B-Instruct-GGUF", "about 7 GB"),
     ("Qwen/Qwen3-VL-4B-Instruct-GGUF", "about 4 GB"),
     ("ggml-org/gemma-3-4b-it-GGUF", "about 4 GB"),
-    ("Qwen/Qwen3-VL-2B-Instruct-GGUF", "about 2 GB"),
+    ("Qwen/Qwen3-VL-2B-Instruct-GGUF", "about 2.5 GB"),
 ];
+
+/// The model to start with on a graphics card with `gpu_mib` of memory
+/// (none: the processor): the largest that leaves the voice its 3 GB.
+pub fn suggested_for(gpu_mib: Option<u32>) -> &'static str {
+    match gpu_mib {
+        Some(mib) if mib >= 11_000 => SUGGESTED[0].0,
+        Some(mib) if mib >= 7_000 => SUGGESTED[1].0,
+        _ => SUGGESTED[3].0,
+    }
+}
 
 /// The model to run: a Hugging Face repository of GGUF files, or a GGUF
 /// file on this computer.
@@ -394,7 +404,13 @@ fn watch(shared: &Mutex<Inner>, run: u64, port: u16, tail: &process::Tail) {
             inner.child = None;
             let said: Vec<String> = tail.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
             let said = if said.is_empty() { String::new() } else { format!(". Its last lines: {}", said.join(" / ")) };
-            inner.state = State::Failed(format!("llama-server ended ({status}){said}"));
+            // The usual reason, in plain words before the server's own.
+            let why = if said.to_ascii_lowercase().contains("out of memory") {
+                "the graphics card ran out of memory: choose a smaller model in Setup, or close what else uses the card. llama-server ended"
+            } else {
+                "llama-server ended"
+            };
+            inner.state = State::Failed(format!("{why} ({status}){said}"));
             return;
         }
         if matches!(inner.state, State::Starting { .. }) {
@@ -467,6 +483,14 @@ mod tests {
         let local = LocalLlm::default();
         assert_eq!(local.status(), Status::Stopped);
 
+        assert_eq!(
+            [None, Some(6_000), Some(8_151), Some(12_000)].map(suggested_for),
+            [SUGGESTED[3].0, SUGGESTED[3].0, SUGGESTED[1].0, SUGGESTED[0].0]
+        );
+        let full = stand_in(&dir.join("bin"), "echo \"cudaMalloc failed: out of memory\" >&2; exit 1");
+        local.start(&full, &model).unwrap();
+        let ended = local.wait_ready(&Progress::default()).unwrap_err().to_string();
+        assert!(ended.contains("choose a smaller model") && ended.contains("cudaMalloc"), "{ended}");
         let broken = stand_in(&dir.join("bin"), "echo \"no room for $2\" >&2; exit 3");
         assert_eq!(broken.libraries, [dir.join("bin"), dir.join("cudart-1")]);
         local.start(&broken, &model).unwrap();

@@ -1046,7 +1046,7 @@ mod tests {
         let (app, scratch) = app("setup-local");
         let page = get(&app, "/setup").body_text();
         assert!(page.contains("value=\"api\" checked"), "a server is chosen: {page}");
-        assert!(page.contains("name=\"local_model\" value=\"Qwen/Qwen3-VL-8B-Instruct-GGUF\""), "{page}");
+        assert!(page.contains("name=\"local_model\" value=\"Qwen/Qwen3-VL-"), "{page}");
         app.update_settings(|s| s.llm.base_url.clear()).unwrap();
         assert!(get(&app, "/setup").body_text().contains("value=\"local\" checked"), "nothing chosen yet");
         app.update_settings(|s| s.llm.base_url = "http://127.0.0.1:9/v1".into()).unwrap();

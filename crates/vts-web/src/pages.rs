@@ -1116,11 +1116,15 @@ pub fn setup(app: &App, saved: Option<&str>, problem: Option<&str>) -> String {
         )
     };
     // The model the app runs itself.
+    let fitting = local::suggested_for(ready.gpu.as_ref().map(|gpu| gpu.total_mib));
     let suggested_options: String =
         local::SUGGESTED.iter().map(|(name, size)| format!("<option value=\"{name}\" label=\"{size}\">")).collect();
     let suggested_picks: String = local::SUGGESTED
         .iter()
-        .map(|(name, size)| format!("<span><button type=\"button\" class=\"pick\">{name}</button> {size}</span>"))
+        .map(|(name, size)| {
+            let fits = if *name == fitting { ", fits this computer" } else { "" };
+            format!("<span><button type=\"button\" class=\"pick\">{name}</button> {size}{fits}</span>")
+        })
         .collect();
     let llama_state = match &ready.llama {
         Ok(_) => String::new(),
@@ -1146,7 +1150,7 @@ pub fn setup(app: &App, saved: Option<&str>, problem: Option<&str>) -> String {
     let offer_local = is_local || (settings.llm.source.trim().is_empty() && settings.llm.base_url.trim().is_empty());
     let checked = |local: bool| if local == offer_local { " checked" } else { "" };
     let local_model = match settings.llm.local_model.trim() {
-        "" => local::SUGGESTED[0].0.to_owned(),
+        "" => fitting.to_owned(),
         chosen => chosen.to_owned(),
     };
     let llama_path = match (settings.llm.llama_server.trim(), &ready.llama) {
@@ -1190,7 +1194,7 @@ pub fn setup(app: &App, saved: Option<&str>, problem: Option<&str>) -> String {
         local_checked = checked(true),
         api_checked = checked(false),
         local_model = esc(&local_model),
-        first = local::SUGGESTED[0].0,
+        first = fitting,
         llama = esc(&llama_path),
         url = esc(&settings.llm.base_url),
         model = esc(&settings.llm.model),

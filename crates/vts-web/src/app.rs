@@ -116,6 +116,13 @@ impl App {
         let settings = self.settings();
         let model = local::Model::parse(&settings.llm.local_model)?;
         let program = detect::llama_server(&settings)?;
+        // The model needs the room the app's own voice model takes on the
+        // graphics card; the voice is loaded again when it next speaks.
+        if !matches!(self.local.status(), local::Status::Starting { .. } | local::Status::Ready { .. })
+            && !self.talks.active()
+        {
+            crate::stages::unload_voice(&self.voice);
+        }
         self.local.start(&program, &model).map_err(|error| format!("{error:#}"))
     }
 

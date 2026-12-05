@@ -198,8 +198,10 @@ it was saved for.
 
 Setup's language model has two ways to run: **on this computer** or **on a
 server**. A new user, with no server chosen or found, is offered the first
-with the model to start with (`Qwen/Qwen3-VL-8B-Instruct-GGUF`) and the
-`llama-server` that was found already written in.
+with the model to start with and the `llama-server` that was found
+already written in. The model is chosen by the graphics card's memory, so
+that the voice still fits beside it: Qwen3-VL 8B from 11 GB, 4B from 7 GB,
+2B below that or on the processor.
 
 The model is a Hugging Face repository of GGUF files (`owner/name`, or
 `owner/name:quant`), or the path of a `.gguf` file (the `mmproj…gguf`
@@ -224,7 +226,9 @@ Saving starts it; the persona and talk pages start it when it is stopped
 and no job runs, and follow it (`GET /local`, each second) until it is
 ready; a draft or a rewrite waits for it inside its job. The layer split
 and the voice design stop it first: they need the graphics card's memory.
-Choosing a server stops it.
+Choosing a server stops it. Starting it unloads the app's own voice model
+unless a conversation is using it. A start that fails for lack of
+graphics memory says so in plain words before the server's last lines.
 
 ## 6. Talking (`talk.rs`, `talk.js`)
 
